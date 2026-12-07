@@ -1,0 +1,846 @@
+use crate::models::{
+    CastMember, MediaCategory, MediaItem, PaginatedResults, WatchProvider, WatchProvidersResult,
+};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, ACCEPT};
+use serde_json::Value;
+use std::sync::Once;
+use std::time::Duration;
+
+const TMDB_BASE_URL: &str = "https://api.themoviedb.org/3";
+static CRYPTO_INIT: Once = Once::new();
+
+pub fn install_rustls_provider() {
+    CRYPTO_INIT.call_once(|| {
+        // Use `ring` to avoid heavy CMake/NASM `aws-lc-sys` builds on Windows.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthMode<'a> {
+    Bearer(&'a str),
+    ApiKey(&'a str),
+}
+
+pub fn classify_auth(api_key: &str) -> AuthMode<'_> {
+    let trimmed = api_key.trim();
+    if trimmed.contains('.') && trimmed.len() > 60 {
+        AuthMode::Bearer(trimmed)
+    } else {
+        AuthMode::ApiKey(trimmed)
+    }
+}
+
+pub fn detect_is_anime(
+    genre_ids: &[i64],
+    origin_countries: &[String],
+    production_countries: &[String],
+    original_language: &str,
+) -> bool {
+    let has_animation_genre = genre_ids.contains(&16);
+    if !has_animation_genre {
+        return false;
+    }
+
+    let is_jp_origin = origin_countries
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("JP"));
+    let is_jp_prod = production_countries
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("JP"));
+    let is_ja_lang = original_language.eq_ignore_ascii_case("ja");
+
+    is_jp_origin || is_jp_prod || is_ja_lang
+}
+
+#[derive(Clone)]
+pub struct TmdbClient {
+    http: reqwest::Client,
+}
+
+impl TmdbClient {
+    pub fn new() -> Result<Self, String> {
+        install_rustls_provider();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+
+        let http = reqwest::Client::builder()
+            .default_headers(headers)
+            .user_agent("CineVault-Rust/0.1")
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(20))
+            .build()
+            .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
+
+        Ok(Self { http })
+    }
+
+    async fn get_json(
+        &self,
+        api_key: &str,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<Value, String> {
+        let trimmed_key = api_key.trim();
+        if trimmed_key.is_empty() {
+            return Err("TMDB API key is not configured. Open Settings to add your key.".to_string());
+        }
+
+        let url = format!("{TMDB_BASE_URL}{path}");
+        let mut req = self.http.get(&url).query(query);
+
+        match classify_auth(trimmed_key) {
+            AuthMode::Bearer(token) => {
+                req = req.header(AUTHORIZATION, format!("Bearer {token}"));
+            }
+            AuthMode::ApiKey(key) => {
+                req = req.query(&[("api_key", key)]);
+            }
+        }
+
+        let resp = req.send().await.map_err(|e| redact_reqwest_error(&e))?;
+        let status = resp.status();
+
+        if !status.is_success() {
+            let body_msg = resp
+                .json::<Value>()
+                .await
+                .ok()
+                .and_then(|v| {
+                    v.get("status_message")
+                        .and_then(|s| s.as_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| status.canonical_reason().unwrap_or("Request failed").to_string());
+
+            if status.as_u16() == 401 {
+                return Err(format!("TMDB authentication failed (401): {body_msg}"));
+            }
+            return Err(format!("TMDB API error ({}): {body_msg}", status.as_u16()));
+        }
+
+        resp.json::<Value>()
+            .await
+            .map_err(|e| format!("Failed to parse TMDB JSON response: {e}"))
+    }
+
+    pub async fn discover(
+        &self,
+        api_key: &str,
+        category: MediaCategory,
+        page: u32,
+    ) -> Result<PaginatedResults, String> {
+        let page_str = page.max(1).to_string();
+        match category {
+            MediaCategory::All => {
+                let val = self
+                    .get_json(api_key, "/trending/all/week", &[("page", page_str)])
+                    .await?;
+                parse_paginated_list(&val, None, false)
+            }
+            MediaCategory::Movies => {
+                let val = self
+                    .get_json(
+                        api_key,
+                        "/discover/movie",
+                        &[
+                            ("sort_by", "popularity.desc".to_string()),
+                            ("page", page_str),
+                        ],
+                    )
+                    .await?;
+                parse_paginated_list(&val, Some("movie"), false)
+            }
+            MediaCategory::WebSeries => {
+                let val = self
+                    .get_json(
+                        api_key,
+                        "/discover/tv",
+                        &[
+                            ("sort_by", "popularity.desc".to_string()),
+                            ("page", page_str),
+                        ],
+                    )
+                    .await?;
+                let mut res = parse_paginated_list(&val, Some("tv"), false)?;
+                res.items.retain(|item| !item.is_anime);
+                Ok(res)
+            }
+            MediaCategory::Anime => {
+                let val = self
+                    .get_json(
+                        api_key,
+                        "/discover/tv",
+                        &[
+                            ("with_genres", "16".to_string()),
+                            ("with_origin_country", "JP".to_string()),
+                            ("sort_by", "popularity.desc".to_string()),
+                            ("page", page_str),
+                        ],
+                    )
+                    .await?;
+                let mut res = parse_paginated_list(&val, Some("tv"), false)?;
+                for item in &mut res.items {
+                    item.is_anime = true;
+                }
+                Ok(res)
+            }
+        }
+    }
+
+    pub async fn search(
+        &self,
+        api_key: &str,
+        query: &str,
+        category: MediaCategory,
+        page: u32,
+    ) -> Result<PaginatedResults, String> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(PaginatedResults {
+                items: Vec::new(),
+                page: 1,
+                total_pages: 1,
+            });
+        }
+
+        let page_num = page.max(1);
+        let page_str = page_num.to_string();
+        let base_query = [("query", trimmed.to_string()), ("page", page_str)];
+
+        match category {
+            MediaCategory::All => {
+                let val = self.get_json(api_key, "/search/multi", &base_query).await?;
+                parse_paginated_list(&val, None, false)
+            }
+            MediaCategory::Movies => {
+                let val = self.get_json(api_key, "/search/movie", &base_query).await?;
+                parse_paginated_list(&val, Some("movie"), false)
+            }
+            MediaCategory::WebSeries => {
+                let val = self.get_json(api_key, "/search/tv", &base_query).await?;
+                let mut res = parse_paginated_list(&val, Some("tv"), false)?;
+                res.items.retain(|item| !item.is_anime);
+                Ok(res)
+            }
+            MediaCategory::Anime => {
+                let val = self.get_json(api_key, "/search/multi", &base_query).await?;
+                let mut res = parse_paginated_list(&val, None, true)?;
+                if page_num == 1 && res.items.is_empty() {
+                    let tv_val = self.get_json(api_key, "/search/tv", &base_query).await?;
+                    res = parse_paginated_list(&tv_val, Some("tv"), true)?;
+                }
+                Ok(res)
+            }
+        }
+    }
+
+    pub async fn autocomplete(
+        &self,
+        api_key: &str,
+        query: &str,
+        category: MediaCategory,
+    ) -> Result<Vec<MediaItem>, String> {
+        let mut res = self.search(api_key, query, category, 1).await?;
+        res.items.truncate(8);
+        Ok(res.items)
+    }
+
+    pub async fn details(
+        &self,
+        api_key: &str,
+        media_type: &str,
+        tmdb_id: i64,
+        region: &str,
+    ) -> Result<MediaItem, String> {
+        let normalized_type = if media_type == "tv" { "tv" } else { "movie" };
+        let path = format!("/{normalized_type}/{tmdb_id}");
+        let val = self
+            .get_json(
+                api_key,
+                &path,
+                &[(
+                    "append_to_response",
+                    "credits,videos,watch/providers,external_ids".to_string(),
+                )],
+            )
+            .await?;
+
+        parse_details_value(&val, normalized_type, region)
+            .ok_or_else(|| "TMDB returned invalid details payload".to_string())
+    }
+
+    pub async fn find_by_imdb_id(
+        &self,
+        api_key: &str,
+        imdb_id: &str,
+    ) -> Result<Option<(String, i64, MediaItem)>, String> {
+        let clean_id = imdb_id.trim();
+        if clean_id.is_empty() {
+            return Ok(None);
+        }
+        let path = format!("/find/{clean_id}");
+        let val = self
+            .get_json(
+                api_key,
+                &path,
+                &[("external_source", "imdb_id".to_string())],
+            )
+            .await?;
+
+        if let Some(movie) = val
+            .get("movie_results")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+        {
+            if let Some(mut item) = parse_summary_item(movie, Some("movie")) {
+                item.imdb_id = clean_id.to_string();
+                return Ok(Some(("movie".to_string(), item.tmdb_id, item)));
+            }
+        }
+
+        if let Some(tv) = val
+            .get("tv_results")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+        {
+            if let Some(mut item) = parse_summary_item(tv, Some("tv")) {
+                item.imdb_id = clean_id.to_string();
+                return Ok(Some(("tv".to_string(), item.tmdb_id, item)));
+            }
+        }
+
+        Ok(None)
+    }
+
+    pub async fn get_external_ids(
+        &self,
+        api_key: &str,
+        media_type: &str,
+        tmdb_id: i64,
+    ) -> Result<Option<String>, String> {
+        let normalized_type = if media_type == "tv" { "tv" } else { "movie" };
+        let path = format!("/{normalized_type}/{tmdb_id}/external_ids");
+        let val = self.get_json(api_key, &path, &[]).await?;
+        Ok(val
+            .get("imdb_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| s.starts_with("tt"))
+            .map(str::to_string))
+    }
+}
+
+fn redact_reqwest_error(err: &reqwest::Error) -> String {
+    let raw = err.to_string();
+    if let Some(idx) = raw.find("api_key=") {
+        let before = &raw[..idx];
+        let rest = &raw[idx + "api_key=".len()..];
+        let end_idx = rest
+            .find(|c: char| c == '&' || c == ' ' || c == ')' || c == '"')
+            .unwrap_or(rest.len());
+        format!("{before}api_key=<redacted>{}", &rest[end_idx..])
+    } else {
+        format!("Network error: {raw}")
+    }
+}
+
+pub fn parse_paginated_list(
+    val: &Value,
+    default_media_type: Option<&str>,
+    only_anime: bool,
+) -> Result<PaginatedResults, String> {
+    let page = val.get("page").and_then(Value::as_u64).unwrap_or(1).max(1) as u32;
+    let total_pages = val
+        .get("total_pages")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .max(1) as u32;
+
+    let results = val
+        .get("results")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "TMDB response missing 'results' array".to_string())?;
+
+    let mut items = Vec::with_capacity(results.len());
+    for entry in results {
+        if let Some(item) = parse_summary_item(entry, default_media_type) {
+            if only_anime && !item.is_anime {
+                continue;
+            }
+            items.push(item);
+        }
+    }
+
+    Ok(PaginatedResults {
+        items,
+        page,
+        total_pages,
+    })
+}
+
+pub fn parse_summary_item(val: &Value, default_media_type: Option<&str>) -> Option<MediaItem> {
+    let media_type = val
+        .get("media_type")
+        .and_then(Value::as_str)
+        .or(default_media_type)
+        .unwrap_or("movie");
+
+    if media_type != "movie" && media_type != "tv" {
+        return None;
+    }
+
+    let tmdb_id = val.get("id").and_then(Value::as_i64)?;
+    if tmdb_id <= 0 {
+        return None;
+    }
+
+    let title = extract_title(val, media_type);
+    if title.is_empty() {
+        return None;
+    }
+
+    let original_title = extract_original_title(val, media_type);
+    let release_year = extract_release_year(val, media_type);
+
+    let genre_ids = extract_genre_ids(val);
+    let origin_countries = extract_string_array(val.get("origin_country"));
+    let production_countries = extract_production_countries(val);
+    let original_language = val
+        .get("original_language")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let is_anime = detect_is_anime(
+        &genre_ids,
+        &origin_countries,
+        &production_countries,
+        original_language,
+    );
+
+    Some(MediaItem {
+        imdb_id: String::new(),
+        tmdb_id,
+        media_type: media_type.to_string(),
+        is_anime,
+        title,
+        original_title,
+        tagline: String::new(),
+        overview: str_field(val, "overview"),
+        release_year,
+        poster_path: str_field(val, "poster_path"),
+        backdrop_path: str_field(val, "backdrop_path"),
+        imdb_rating: 0.0,
+        tmdb_rating: val
+            .get("vote_average")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0),
+        data_source: "TMDB Fallback".to_string(),
+        genres: Vec::new(),
+        runtime: 0,
+        total_seasons: 0,
+        total_episodes: 0,
+        cast: Vec::new(),
+        trailer_url: None,
+        watch_providers: None,
+        rotten_tomatoes: None,
+        metacritic_score: None,
+    })
+}
+
+pub fn parse_details_value(val: &Value, media_type: &str, region: &str) -> Option<MediaItem> {
+    let tmdb_id = val.get("id").and_then(Value::as_i64)?;
+    if tmdb_id <= 0 {
+        return None;
+    }
+
+    let title = extract_title(val, media_type);
+    let original_title = extract_original_title(val, media_type);
+    let release_year = extract_release_year(val, media_type);
+
+    let mut genres = Vec::new();
+    let mut genre_ids = extract_genre_ids(val);
+    if let Some(arr) = val.get("genres").and_then(Value::as_array) {
+        for g in arr {
+            if let Some(id) = g.get("id").and_then(Value::as_i64) {
+                if !genre_ids.contains(&id) {
+                    genre_ids.push(id);
+                }
+            }
+            if let Some(name) = g.get("name").and_then(Value::as_str) {
+                let name = name.trim();
+                if !name.is_empty() {
+                    genres.push(name.to_string());
+                }
+            }
+        }
+    }
+
+    let origin_countries = extract_string_array(val.get("origin_country"));
+    let production_countries = extract_production_countries(val);
+    let original_language = val
+        .get("original_language")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let is_anime = detect_is_anime(
+        &genre_ids,
+        &origin_countries,
+        &production_countries,
+        original_language,
+    );
+
+    let runtime = if media_type == "movie" {
+        val.get("runtime").and_then(Value::as_i64).unwrap_or(0) as i32
+    } else {
+        val.get("episode_run_time")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_i64)
+            .or_else(|| {
+                val.get("last_episode_to_air")
+                    .and_then(|e| e.get("runtime"))
+                    .and_then(Value::as_i64)
+            })
+            .unwrap_or(0) as i32
+    };
+
+    let total_seasons = val
+        .get("number_of_seasons")
+        .and_then(Value::as_i64)
+        .unwrap_or(0) as i32;
+    let total_episodes = val
+        .get("number_of_episodes")
+        .and_then(Value::as_i64)
+        .unwrap_or(0) as i32;
+
+    let cast = parse_cast(val);
+    let trailer_url = parse_trailer_url(val);
+    let watch_providers = Some(parse_watch_providers(val, media_type, tmdb_id, region));
+    let imdb_id = val
+        .get("external_ids")
+        .and_then(|e| e.get("imdb_id"))
+        .and_then(Value::as_str)
+        .or_else(|| val.get("imdb_id").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| s.starts_with("tt"))
+        .unwrap_or("")
+        .to_string();
+
+    Some(MediaItem {
+        imdb_id,
+        tmdb_id,
+        media_type: media_type.to_string(),
+        is_anime,
+        title,
+        original_title,
+        tagline: str_field(val, "tagline"),
+        overview: str_field(val, "overview"),
+        release_year,
+        poster_path: str_field(val, "poster_path"),
+        backdrop_path: str_field(val, "backdrop_path"),
+        imdb_rating: 0.0,
+        tmdb_rating: val
+            .get("vote_average")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0),
+        data_source: "TMDB Fallback".to_string(),
+        genres,
+        runtime,
+        total_seasons,
+        total_episodes,
+        cast,
+        trailer_url,
+        watch_providers,
+        rotten_tomatoes: None,
+        metacritic_score: None,
+    })
+}
+
+fn parse_cast(val: &Value) -> Vec<CastMember> {
+    let Some(arr) = val
+        .get("credits")
+        .and_then(|c| c.get("cast"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+
+    arr.iter()
+        .filter_map(|c| {
+            let id = c.get("id").and_then(Value::as_i64).unwrap_or(0);
+            let name = str_field(c, "name");
+            if name.is_empty() {
+                return None;
+            }
+            Some(CastMember {
+                id,
+                name,
+                character: str_field(c, "character"),
+                profile_path: str_field(c, "profile_path"),
+            })
+        })
+        .take(12)
+        .collect()
+}
+
+fn parse_trailer_url(val: &Value) -> Option<String> {
+    let videos = val
+        .get("videos")
+        .and_then(|v| v.get("results"))
+        .and_then(Value::as_array)?;
+
+    let mut best_score = -1i32;
+    let mut best_key: Option<String> = None;
+
+    for v in videos {
+        let site = v.get("site").and_then(Value::as_str).unwrap_or("");
+        if !site.eq_ignore_ascii_case("YouTube") {
+            continue;
+        }
+        let key = v.get("key").and_then(Value::as_str).unwrap_or("").trim();
+        if key.is_empty() {
+            continue;
+        }
+
+        let vtype = v.get("type").and_then(Value::as_str).unwrap_or("");
+        let official = v.get("official").and_then(Value::as_bool).unwrap_or(false);
+
+        let score = match (vtype, official) {
+            ("Trailer", true) => 4,
+            ("Trailer", false) => 3,
+            ("Teaser", true) => 2,
+            ("Teaser", false) => 1,
+            _ => 0,
+        };
+
+        if score > best_score {
+            best_score = score;
+            best_key = Some(key.to_string());
+        }
+    }
+
+    best_key.map(|k| format!("https://www.youtube.com/watch?v={k}"))
+}
+
+fn parse_watch_providers(
+    val: &Value,
+    media_type: &str,
+    tmdb_id: i64,
+    region: &str,
+) -> WatchProvidersResult {
+    let region_upper = region.trim().to_ascii_uppercase();
+    let fallback_link =
+        format!("https://www.themoviedb.org/{media_type}/{tmdb_id}/watch?locale={region_upper}");
+
+    let region_obj = val
+        .get("watch/providers")
+        .and_then(|wp| wp.get("results"))
+        .and_then(|r| r.get(&region_upper));
+
+    let Some(obj) = region_obj else {
+        return WatchProvidersResult {
+            region: region_upper,
+            link: fallback_link,
+            ..Default::default()
+        };
+    };
+
+    let link = obj
+        .get("link")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or(fallback_link);
+
+    WatchProvidersResult {
+        region: region_upper,
+        link,
+        flatrate: parse_provider_list(obj.get("flatrate")),
+        rent: parse_provider_list(obj.get("rent")),
+        buy: parse_provider_list(obj.get("buy")),
+    }
+}
+
+fn parse_provider_list(val: Option<&Value>) -> Vec<WatchProvider> {
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut providers: Vec<WatchProvider> = arr
+        .iter()
+        .filter_map(|p| {
+            let provider_id = p.get("provider_id").and_then(Value::as_i64)?;
+            let provider_name = str_field(p, "provider_name");
+            if provider_name.is_empty() {
+                return None;
+            }
+            Some(WatchProvider {
+                provider_id,
+                provider_name,
+                logo_path: str_field(p, "logo_path"),
+                display_priority: p
+                    .get("display_priority")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(999) as i32,
+            })
+        })
+        .collect();
+
+    providers.sort_by_key(|p| p.display_priority);
+    providers
+}
+
+fn str_field(val: &Value, key: &str) -> String {
+    val.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn extract_title(val: &Value, media_type: &str) -> String {
+    if media_type == "tv" {
+        let name = str_field(val, "name");
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    let title = str_field(val, "title");
+    if !title.is_empty() {
+        return title;
+    }
+    str_field(val, "name")
+}
+
+fn extract_original_title(val: &Value, media_type: &str) -> String {
+    if media_type == "tv" {
+        let name = str_field(val, "original_name");
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    let title = str_field(val, "original_title");
+    if !title.is_empty() {
+        return title;
+    }
+    str_field(val, "original_name")
+}
+
+fn extract_release_year(val: &Value, media_type: &str) -> String {
+    let date_key = if media_type == "tv" {
+        "first_air_date"
+    } else {
+        "release_date"
+    };
+    let raw = val
+        .get(date_key)
+        .and_then(Value::as_str)
+        .or_else(|| val.get("release_date").and_then(Value::as_str))
+        .or_else(|| val.get("first_air_date").and_then(Value::as_str))
+        .unwrap_or("");
+    raw.chars().take(4).collect()
+}
+
+fn extract_genre_ids(val: &Value) -> Vec<i64> {
+    val.get("genre_ids")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_i64).collect())
+        .unwrap_or_default()
+}
+
+fn extract_string_array(val: Option<&Value>) -> Vec<String> {
+    val.and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn extract_production_countries(val: &Value) -> Vec<String> {
+    val.get("production_countries")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| c.get("iso_3166_1").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn v3_vs_v4_auth_detection() {
+        let v3_key = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        assert_eq!(classify_auth(v3_key), AuthMode::ApiKey(v3_key));
+
+        let v4_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiIxMjM0NTY3ODkwYWJjZGVmIiwic3ViIjoiMTIzIn0.signature_part_long_enough";
+        assert_eq!(classify_auth(v4_jwt), AuthMode::Bearer(v4_jwt));
+    }
+
+    #[test]
+    fn anime_detection_rules() {
+        // Animation (16) + JP origin_country -> anime
+        assert!(detect_is_anime(&[16, 18], &["JP".into()], &[], "en"));
+        // Animation (16) + JP production_country -> anime
+        assert!(detect_is_anime(&[16], &[], &["JP".into()], "en"));
+        // Animation (16) + ja original_language -> anime
+        assert!(detect_is_anime(&[16], &["US".into()], &[], "ja"));
+        // Non-JP animation (e.g., Pixar / Arcane) -> NOT anime
+        assert!(!detect_is_anime(&[16, 12], &["US".into()], &["US".into()], "en"));
+        // Live-action Japanese drama without genre 16 -> NOT anime
+        assert!(!detect_is_anime(&[18], &["JP".into()], &["JP".into()], "ja"));
+    }
+
+    #[test]
+    fn search_multi_drops_person_and_filters_anime() {
+        let payload = json!({
+            "page": 1,
+            "total_pages": 2,
+            "results": [
+                {
+                    "id": 1,
+                    "media_type": "person",
+                    "name": "Hayao Miyazaki"
+                },
+                {
+                    "id": 129,
+                    "media_type": "movie",
+                    "title": "Spirited Away",
+                    "original_title": "千と千尋の神隠し",
+                    "release_date": "2001-07-20",
+                    "genre_ids": [16, 14],
+                    "original_language": "ja",
+                    "vote_average": 8.5
+                },
+                {
+                    "id": 157336,
+                    "media_type": "movie",
+                    "title": "Interstellar",
+                    "release_date": "2014-11-05",
+                    "genre_ids": [12, 18, 878],
+                    "original_language": "en",
+                    "vote_average": 8.4
+                }
+            ]
+        });
+
+        let all = parse_paginated_list(&payload, None, false).unwrap();
+        assert_eq!(all.items.len(), 2);
+        assert!(all.items.iter().all(|i| i.media_type != "person"));
+        assert!(all.items[0].is_anime);
+        assert!(!all.items[1].is_anime);
+
+        let anime_only = parse_paginated_list(&payload, None, true).unwrap();
+        assert_eq!(anime_only.items.len(), 1);
+        assert_eq!(anime_only.items[0].title, "Spirited Away");
+    }
+}

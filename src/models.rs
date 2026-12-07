@@ -1,0 +1,485 @@
+use serde::{Deserialize, Deserializer, Serialize};
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum WatchStatus {
+    #[serde(rename = "Watching")]
+    Watching,
+    #[serde(rename = "Completed")]
+    Completed,
+    #[serde(rename = "Plan to Watch")]
+    #[default]
+    PlanToWatch,
+    #[serde(rename = "Watch Later")]
+    WatchLater,
+    #[serde(rename = "On Hold")]
+    OnHold,
+    #[serde(rename = "Dropped")]
+    Dropped,
+}
+
+impl WatchStatus {
+    pub const ALL: [WatchStatus; 6] = [
+        WatchStatus::Watching,
+        WatchStatus::Completed,
+        WatchStatus::PlanToWatch,
+        WatchStatus::WatchLater,
+        WatchStatus::OnHold,
+        WatchStatus::Dropped,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            WatchStatus::Watching => "Watching",
+            WatchStatus::Completed => "Completed",
+            WatchStatus::PlanToWatch => "Plan to Watch",
+            WatchStatus::WatchLater => "Watch Later",
+            WatchStatus::OnHold => "On Hold",
+            WatchStatus::Dropped => "Dropped",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim() {
+            "Watching" => WatchStatus::Watching,
+            "Completed" => WatchStatus::Completed,
+            "Plan to Watch" => WatchStatus::PlanToWatch,
+            "Watch Later" => WatchStatus::WatchLater,
+            "On Hold" => WatchStatus::OnHold,
+            "Dropped" => WatchStatus::Dropped,
+            _ => WatchStatus::PlanToWatch,
+        }
+    }
+}
+
+impl fmt::Display for WatchStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MediaCategory {
+    #[default]
+    All,
+    Movies,
+    WebSeries,
+    Anime,
+}
+
+impl MediaCategory {
+    pub const ALL: [MediaCategory; 4] = [
+        MediaCategory::All,
+        MediaCategory::Movies,
+        MediaCategory::WebSeries,
+        MediaCategory::Anime,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            MediaCategory::All => "All",
+            MediaCategory::Movies => "Movies",
+            MediaCategory::WebSeries => "Web Series",
+            MediaCategory::Anime => "Anime",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LibrarySort {
+    #[default]
+    DateAdded,
+    ImdbRating,
+    PersonalRating,
+    Title,
+}
+
+impl LibrarySort {
+    pub const ALL: [LibrarySort; 4] = [
+        LibrarySort::DateAdded,
+        LibrarySort::ImdbRating,
+        LibrarySort::PersonalRating,
+        LibrarySort::Title,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            LibrarySort::DateAdded => "Recently Added",
+            LibrarySort::ImdbRating => "IMDb Rating",
+            LibrarySort::PersonalRating => "Personal Rating",
+            LibrarySort::Title => "Title (A-Z)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CastMember {
+    pub id: i64,
+    pub name: String,
+    #[serde(default)]
+    pub character: String,
+    #[serde(default)]
+    pub profile_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WatchProvider {
+    pub provider_id: i64,
+    pub provider_name: String,
+    #[serde(default)]
+    pub logo_path: String,
+    #[serde(default)]
+    pub display_priority: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct WatchProvidersResult {
+    #[serde(default)]
+    pub region: String,
+    #[serde(default)]
+    pub link: String,
+    #[serde(default)]
+    pub flatrate: Vec<WatchProvider>,
+    #[serde(default)]
+    pub rent: Vec<WatchProvider>,
+    #[serde(default)]
+    pub buy: Vec<WatchProvider>,
+}
+
+impl WatchProvidersResult {
+    pub fn is_empty(&self) -> bool {
+        self.flatrate.is_empty() && self.rent.is_empty() && self.buy.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaItem {
+    pub imdb_id: String,
+    pub tmdb_id: i64,
+    pub media_type: String,
+    pub is_anime: bool,
+    pub title: String,
+    pub original_title: String,
+    pub tagline: String,
+    pub overview: String,
+    pub release_year: String,
+    pub poster_path: String,
+    pub backdrop_path: String,
+    pub imdb_rating: f64,
+    pub tmdb_rating: f64,
+    pub data_source: String,
+    pub genres: Vec<String>,
+    pub runtime: i32,
+    pub total_seasons: i32,
+    pub total_episodes: i32,
+    pub cast: Vec<CastMember>,
+    pub trailer_url: Option<String>,
+    pub watch_providers: Option<WatchProvidersResult>,
+    pub rotten_tomatoes: Option<String>,
+    pub metacritic_score: Option<String>,
+}
+
+impl MediaItem {
+    pub fn badge_category(&self) -> MediaCategory {
+        if self.is_anime {
+            MediaCategory::Anime
+        } else if self.media_type == "tv" {
+            MediaCategory::WebSeries
+        } else {
+            MediaCategory::Movies
+        }
+    }
+
+    pub fn is_episodic(&self) -> bool {
+        self.media_type == "tv" || self.is_anime
+    }
+
+    /// Canonical identifier used to match items across Discover, Search, and Library.
+    pub fn unique_key(&self) -> String {
+        canonical_media_key(&self.imdb_id, self.tmdb_id, &self.media_type)
+    }
+
+    /// Primary rating badge `(source_label, score)`, preferring official IMDb rating.
+    pub fn primary_rating(&self) -> Option<(&'static str, f64)> {
+        select_primary_rating(self.imdb_rating, self.tmdb_rating)
+    }
+
+    pub fn to_library_entry(&self, status: WatchStatus) -> LibraryEntry {
+        LibraryEntry {
+            id: None,
+            imdb_id: self.imdb_id.clone(),
+            tmdb_id: self.tmdb_id,
+            media_type: self.media_type.clone(),
+            is_anime: self.is_anime,
+            title: self.title.clone(),
+            original_title: self.original_title.clone(),
+            tagline: self.tagline.clone(),
+            overview: self.overview.clone(),
+            release_year: self.release_year.clone(),
+            poster_path: self.poster_path.clone(),
+            backdrop_path: self.backdrop_path.clone(),
+            imdb_rating: self.imdb_rating,
+            tmdb_rating: self.tmdb_rating,
+            data_source: if self.data_source.is_empty() {
+                infer_data_source(&self.imdb_id, self.tmdb_id)
+            } else {
+                self.data_source.clone()
+            },
+            genres: self.genres.clone(),
+            runtime: self.runtime,
+            total_seasons: self.total_seasons,
+            total_episodes: self.total_episodes,
+            status,
+            personal_rating: 0,
+            personal_notes: String::new(),
+            current_season: 1,
+            current_episode: 0,
+            date_added: String::new(),
+            date_updated: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LibraryEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<i64>,
+    #[serde(default)]
+    pub imdb_id: String,
+    #[serde(default)]
+    pub tmdb_id: i64,
+    pub media_type: String,
+    #[serde(default, deserialize_with = "deserialize_bool_or_int")]
+    pub is_anime: bool,
+    pub title: String,
+    #[serde(default)]
+    pub original_title: String,
+    #[serde(default)]
+    pub tagline: String,
+    #[serde(default)]
+    pub overview: String,
+    #[serde(default)]
+    pub release_year: String,
+    #[serde(default)]
+    pub poster_path: String,
+    #[serde(default)]
+    pub backdrop_path: String,
+    #[serde(default)]
+    pub imdb_rating: f64,
+    #[serde(default)]
+    pub tmdb_rating: f64,
+    #[serde(default)]
+    pub data_source: String,
+    #[serde(default, deserialize_with = "deserialize_genres_flexible")]
+    pub genres: Vec<String>,
+    #[serde(default)]
+    pub runtime: i32,
+    #[serde(default)]
+    pub total_seasons: i32,
+    #[serde(default)]
+    pub total_episodes: i32,
+    #[serde(default, deserialize_with = "deserialize_status_lossy")]
+    pub status: WatchStatus,
+    #[serde(default)]
+    pub personal_rating: i32,
+    #[serde(default)]
+    pub personal_notes: String,
+    #[serde(default = "default_season")]
+    pub current_season: i32,
+    #[serde(default)]
+    pub current_episode: i32,
+    #[serde(default)]
+    pub date_added: String,
+    #[serde(default)]
+    pub date_updated: String,
+}
+
+fn default_season() -> i32 {
+    1
+}
+
+impl LibraryEntry {
+    pub fn badge_category(&self) -> MediaCategory {
+        if self.is_anime {
+            MediaCategory::Anime
+        } else if self.media_type == "tv" {
+            MediaCategory::WebSeries
+        } else {
+            MediaCategory::Movies
+        }
+    }
+
+    pub fn is_episodic(&self) -> bool {
+        self.media_type == "tv" || self.is_anime
+    }
+
+    pub fn unique_key(&self) -> String {
+        canonical_media_key(&self.imdb_id, self.tmdb_id, &self.media_type)
+    }
+
+    pub fn primary_rating(&self) -> Option<(&'static str, f64)> {
+        select_primary_rating(self.imdb_rating, self.tmdb_rating)
+    }
+
+    pub fn to_media_item(&self) -> MediaItem {
+        MediaItem {
+            imdb_id: self.imdb_id.clone(),
+            tmdb_id: self.tmdb_id,
+            media_type: self.media_type.clone(),
+            is_anime: self.is_anime,
+            title: self.title.clone(),
+            original_title: self.original_title.clone(),
+            tagline: self.tagline.clone(),
+            overview: self.overview.clone(),
+            release_year: self.release_year.clone(),
+            poster_path: self.poster_path.clone(),
+            backdrop_path: self.backdrop_path.clone(),
+            imdb_rating: self.imdb_rating,
+            tmdb_rating: self.tmdb_rating,
+            data_source: if self.data_source.is_empty() {
+                infer_data_source(&self.imdb_id, self.tmdb_id)
+            } else {
+                self.data_source.clone()
+            },
+            genres: self.genres.clone(),
+            runtime: self.runtime,
+            total_seasons: self.total_seasons,
+            total_episodes: self.total_episodes,
+            cast: Vec::new(),
+            trailer_url: None,
+            watch_providers: None,
+            rotten_tomatoes: None,
+            metacritic_score: None,
+        }
+    }
+}
+
+pub fn canonical_media_key(imdb_id: &str, tmdb_id: i64, media_type: &str) -> String {
+    let trimmed_imdb = imdb_id.trim();
+    if !trimmed_imdb.is_empty() {
+        format!("imdb:{trimmed_imdb}")
+    } else {
+        format!("tmdb:{media_type}:{tmdb_id}")
+    }
+}
+
+pub fn select_primary_rating(imdb_rating: f64, tmdb_rating: f64) -> Option<(&'static str, f64)> {
+    if imdb_rating > 0.0 {
+        Some(("IMDb", imdb_rating))
+    } else if tmdb_rating > 0.0 {
+        Some(("TMDB (Fallback)", tmdb_rating))
+    } else {
+        None
+    }
+}
+
+pub fn infer_data_source(imdb_id: &str, tmdb_id: i64) -> String {
+    if !imdb_id.trim().is_empty() || tmdb_id <= 0 {
+        "IMDb".to_string()
+    } else {
+        "TMDB Fallback".to_string()
+    }
+}
+
+fn deserialize_bool_or_int<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum BoolOrInt {
+        Bool(bool),
+        Int(i64),
+    }
+
+    match BoolOrInt::deserialize(deserializer)? {
+        BoolOrInt::Bool(b) => Ok(b),
+        BoolOrInt::Int(n) => Ok(n != 0),
+    }
+}
+
+fn deserialize_status_lossy<'de, D>(deserializer: D) -> Result<WatchStatus, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let s = String::deserialize(deserializer)?;
+    Ok(WatchStatus::from_str_lossy(&s))
+}
+
+fn deserialize_genres_flexible<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    Ok(parse_genres_value(&val))
+}
+
+pub fn parse_genres_value(val: &serde_json::Value) -> Vec<String> {
+    match val {
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .filter_map(|item| match item {
+                serde_json::Value::String(s) => Some(s.trim().to_string()),
+                serde_json::Value::Object(map) => map
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string()),
+                _ => None,
+            })
+            .filter(|s| !s.is_empty())
+            .collect(),
+        serde_json::Value::String(s) => {
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s) {
+                parse_genres_value(&parsed)
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PaginatedResults {
+    pub items: Vec<MediaItem>,
+    pub page: u32,
+    pub total_pages: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedImage {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub enum AppEvent {
+    DiscoverLoaded {
+        req_id: u64,
+        append: bool,
+        result: Result<PaginatedResults, String>,
+    },
+    SearchLoaded {
+        req_id: u64,
+        append: bool,
+        result: Result<PaginatedResults, String>,
+    },
+    AutocompleteLoaded {
+        req_id: u64,
+        query: String,
+        result: Result<Vec<MediaItem>, String>,
+    },
+    DetailsLoaded {
+        req_id: u64,
+        is_final: bool,
+        result: Result<MediaItem, String>,
+    },
+    ImageReady {
+        cache_key: String,
+        result: Result<DecodedImage, String>,
+    },
+    ImdbRatingsSynced {
+        result: Result<usize, String>,
+    },
+}

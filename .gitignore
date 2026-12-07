@@ -1,0 +1,29 @@
+# Secrets & local environment
+.env
+*.env.local
+
+# Personal SQLite database & WAL files
+*.db
+*.db-wal
+*.db-shm
+
+# Caches & logs
+cache/
+.cache/
+*.log
+source_code.md
+
+# Rust build & release binaries
+/target/
+/release/
+*.exe
+*.pdb
+
+# Python / IDE artifacts (if present)
+.venv/
+__pycache__/
+/dist/
+/build/
+*.spec
+.vscode/
+.idea/

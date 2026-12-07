@@ -1,0 +1,393 @@
+use crate::config::{AppConfig, REGIONS};
+use crate::ui::theme;
+use egui::{
+    vec2, Align, Align2, Color32, CornerRadius, Key, Layout, Margin, Order, Pos2, RichText,
+    Sense, Stroke,
+};
+
+pub struct SettingsModalState {
+    pub omdb_key_input: String,
+    pub show_omdb_key: bool,
+    pub api_key_input: String,
+    pub show_api_key: bool,
+    pub selected_region: String,
+    pub cache_file_count: usize,
+    pub cache_bytes: u64,
+    pub error_message: Option<String>,
+}
+
+impl SettingsModalState {
+    pub fn new(config: &AppConfig, cache_file_count: usize, cache_bytes: u64) -> Self {
+        Self {
+            omdb_key_input: config.omdb_api_key.clone(),
+            show_omdb_key: false,
+            api_key_input: config.tmdb_api_key.clone(),
+            show_api_key: false,
+            selected_region: config.region.clone(),
+            cache_file_count,
+            cache_bytes,
+            error_message: None,
+        }
+    }
+}
+
+pub enum SettingsModalAction {
+    Close,
+    Save {
+        tmdb_api_key: String,
+        omdb_api_key: String,
+        region: String,
+    },
+    ClearImageCache,
+}
+
+pub fn render_settings_modal(
+    ctx: &egui::Context,
+    state: &mut SettingsModalState,
+    config: &AppConfig,
+) -> Option<SettingsModalAction> {
+    let mut action: Option<SettingsModalAction> = None;
+
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        return Some(SettingsModalAction::Close);
+    }
+
+    let screen = ctx.viewport_rect();
+
+    // Backdrop dimmer
+    egui::Area::new(egui::Id::unique("settings_modal_backdrop"))
+        .order(Order::Middle)
+        .fixed_pos(Pos2::ZERO)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(6, 9, 14, 200),
+            );
+            if resp.clicked() {
+                action = Some(SettingsModalAction::Close);
+            }
+        });
+
+    let modal_w = (screen.width() - 80.0).clamp(460.0, 620.0);
+    let max_modal_h = (screen.height() - 64.0).max(380.0);
+
+    egui::Window::new("settings_modal_window")
+        .order(Order::Middle)
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .min_width(modal_w)
+        .max_width(modal_w)
+        .max_height(max_modal_h)
+        .frame(
+            egui::Frame::new()
+                .fill(theme::BG_PANEL)
+                .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin::same(22)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Settings")
+                        .size(20.0)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("✕").clicked() {
+                        action = Some(SettingsModalAction::Close);
+                    }
+                });
+            });
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(10.0);
+
+            egui::ScrollArea::vertical()
+                .id_salt("settings_modal_scroll")
+                .max_height((max_modal_h - 140.0).max(200.0))
+                .show(ui, |ui| {
+                    // Section 1: Primary Database: IMDb
+                    egui::Frame::new()
+                        .fill(theme::BG_CARD)
+                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("IMDb (Primary Database)")
+                                        .size(14.0)
+                                        .strong()
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    theme::draw_badge(
+                                        ui,
+                                        "ACTIVE",
+                                        Color32::from_rgb(0x13, 0x4E, 0x4A),
+                                        theme::TEXT_SUCCESS,
+                                    );
+                                });
+                            });
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("Active (No API Key Required)")
+                                        .size(12.0)
+                                        .color(theme::TEXT_SUCCESS),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(8.0);
+
+                            ui.label(
+                                RichText::new("Optional OMDb API Key")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                let toggle_w = 64.0;
+                                let input_w = (ui.available_width() - toggle_w - 8.0).max(140.0);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.omdb_key_input)
+                                        .password(!state.show_omdb_key)
+                                        .desired_width(input_w)
+                                        .hint_text("Optional OMDb key for full plot, cast & Rotten Tomatoes"),
+                                );
+                                let toggle_label = if state.show_omdb_key { "Hide" } else { "Show" };
+                                if ui
+                                    .add_sized(vec2(toggle_w, 26.0), egui::Button::new(toggle_label))
+                                    .clicked()
+                                {
+                                    state.show_omdb_key = !state.show_omdb_key;
+                                }
+                            });
+                        });
+
+                    ui.add_space(12.0);
+
+                    // Section 2: Secondary Database: TMDB
+                    egui::Frame::new()
+                        .fill(theme::BG_CARD)
+                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("TMDB (Fallback & Media Assets Only)")
+                                        .size(14.0)
+                                        .strong()
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let (bg, fg, lbl) = if state.api_key_input.trim().is_empty() {
+                                        (
+                                            Color32::from_rgb(0x23, 0x2B, 0x38),
+                                            theme::TEXT_MUTED,
+                                            "OPTIONAL",
+                                        )
+                                    } else {
+                                        (
+                                            Color32::from_rgb(0x1E, 0x3A, 0x8A),
+                                            theme::BADGE_MOVIE_FG,
+                                            "CONFIGURED",
+                                        )
+                                    };
+                                    theme::draw_badge(ui, lbl, bg, fg);
+                                });
+                            });
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "Optional API key (v3 or v4 token) for widescreen backdrops, official trailers, regional streaming providers, cast photos, and search/discover fallback.",
+                                    )
+                                    .size(11.5)
+                                    .color(theme::TEXT_MUTED),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(8.0);
+
+                            ui.label(
+                                RichText::new("TMDB API Key (Optional)")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                            ui.add_space(4.0);
+
+                            ui.horizontal(|ui| {
+                                let toggle_w = 64.0;
+                                let input_w = (ui.available_width() - toggle_w - 8.0).max(140.0);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.api_key_input)
+                                        .password(!state.show_api_key)
+                                        .desired_width(input_w)
+                                        .hint_text("Enter TMDB v3 key or v4 JWT bearer token"),
+                                );
+
+                                let toggle_label = if state.show_api_key { "Hide" } else { "Show" };
+                                if ui
+                                    .add_sized(vec2(toggle_w, 26.0), egui::Button::new(toggle_label))
+                                    .clicked()
+                                {
+                                    state.show_api_key = !state.show_api_key;
+                                }
+                            });
+
+                            ui.add_space(10.0);
+
+                            // Streaming Region
+                            ui.label(
+                                RichText::new("Streaming Region (Where to Watch)")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                            ui.add_space(4.0);
+
+                            let selected_label = REGIONS
+                                .iter()
+                                .find(|(code, _)| *code == state.selected_region)
+                                .map(|(code, name)| format!("{code} — {name}"))
+                                .unwrap_or_else(|| state.selected_region.clone());
+
+                            egui::ComboBox::from_id_salt("settings_region_combo")
+                                .width(260.0)
+                                .selected_text(selected_label)
+                                .show_ui(ui, |ui| {
+                                    for (code, name) in REGIONS {
+                                        let label = format!("{code} — {name}");
+                                        ui.selectable_value(
+                                            &mut state.selected_region,
+                                            (*code).to_string(),
+                                            label,
+                                        );
+                                    }
+                                });
+                        });
+
+                    ui.add_space(12.0);
+
+                    // Paths
+                    ui.label(
+                        RichText::new("Storage Paths")
+                            .size(13.0)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.add_space(4.0);
+
+                    egui::Frame::new()
+                        .fill(theme::BG_CARD)
+                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(".env: {}", config.env_path.display()))
+                                        .size(12.0)
+                                        .color(theme::TEXT_MUTED),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(3.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("SQLite DB: {}", config.db_path.display()))
+                                        .size(12.0)
+                                        .color(theme::TEXT_MUTED),
+                                )
+                                .wrap(),
+                            );
+                        });
+
+                    ui.add_space(12.0);
+
+                    // Disk Image Cache Stats + Clear button
+                    ui.label(
+                        RichText::new("Disk Image Cache")
+                            .size(13.0)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.add_space(4.0);
+
+                    ui.horizontal(|ui| {
+                        let mb = state.cache_bytes as f64 / (1024.0 * 1024.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{} cached files · {:.2} MB",
+                                state.cache_file_count, mb
+                            ))
+                            .size(12.5)
+                            .color(theme::TEXT_MUTED),
+                        );
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let clear_btn = egui::Button::new(
+                                RichText::new("Clear Image Cache")
+                                    .size(12.5)
+                                    .color(theme::TEXT_DANGER),
+                            )
+                            .fill(Color32::from_rgb(0x29, 0x16, 0x1B))
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(0x7F, 0x1D, 0x1D)));
+                            if ui.add(clear_btn).clicked() {
+                                action = Some(SettingsModalAction::ClearImageCache);
+                            }
+                        });
+                    });
+                });
+
+            if let Some(ref err) = state.error_message {
+                ui.add_space(8.0);
+                ui.add(
+                    egui::Label::new(RichText::new(err).size(12.5).color(theme::TEXT_DANGER))
+                        .wrap(),
+                );
+            }
+
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let save_btn = egui::Button::new(
+                        RichText::new("Save Settings")
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(theme::PRIMARY)
+                    .min_size(vec2(124.0, 34.0));
+                    if ui.add(save_btn).clicked() {
+                        action = Some(SettingsModalAction::Save {
+                            tmdb_api_key: state.api_key_input.clone(),
+                            omdb_api_key: state.omdb_key_input.clone(),
+                            region: state.selected_region.clone(),
+                        });
+                    }
+
+                    if ui
+                        .add_sized(vec2(90.0, 34.0), egui::Button::new("Cancel"))
+                        .clicked()
+                    {
+                        action = Some(SettingsModalAction::Close);
+                    }
+                });
+            });
+        });
+
+    action
+}
