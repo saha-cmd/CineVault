@@ -1,5 +1,6 @@
 use crate::config::{AppConfig, REGIONS};
 use crate::ui::theme;
+use crate::updater::{current_version, ReleaseInfo, UpdateStatus};
 use egui::{
     vec2, Align, Align2, Color32, CornerRadius, Key, Layout, Margin, Order, Pos2, RichText,
     Sense, Stroke,
@@ -39,12 +40,18 @@ pub enum SettingsModalAction {
         region: String,
     },
     ClearImageCache,
+    CheckForUpdates,
+    DownloadUpdate(ReleaseInfo),
+    InstallUpdate,
 }
 
 pub fn render_settings_modal(
     ctx: &egui::Context,
     state: &mut SettingsModalState,
     config: &AppConfig,
+    update_status: &UpdateStatus,
+    last_update_check: Option<&str>,
+    is_portable: bool,
 ) -> Option<SettingsModalAction> {
     let mut action: Option<SettingsModalAction> = None;
 
@@ -112,6 +119,17 @@ pub fn render_settings_modal(
                 .id_salt("settings_modal_scroll")
                 .max_height((max_modal_h - 140.0).max(200.0))
                 .show(ui, |ui| {
+                    // Section 0: Application Updates
+                    render_updates_card(
+                        ui,
+                        update_status,
+                        last_update_check,
+                        is_portable,
+                        &mut action,
+                    );
+
+                    ui.add_space(12.0);
+
                     // Section 1: Primary Database: IMDb
                     egui::Frame::new()
                         .fill(theme::BG_CARD)
@@ -390,4 +408,232 @@ pub fn render_settings_modal(
         });
 
     action
+}
+
+fn render_updates_card(
+    ui: &mut egui::Ui,
+    update_status: &UpdateStatus,
+    last_update_check: Option<&str>,
+    is_portable: bool,
+    action: &mut Option<SettingsModalAction>,
+) {
+    egui::Frame::new()
+        .fill(theme::BG_CARD)
+        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Application Updates")
+                        .size(14.0)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (bg, fg, mode_lbl) = if is_portable {
+                        (
+                            Color32::from_rgb(0x1E, 0x3A, 0x8A),
+                            theme::BADGE_MOVIE_FG,
+                            "PORTABLE",
+                        )
+                    } else {
+                        (
+                            Color32::from_rgb(0x13, 0x4E, 0x4A),
+                            theme::TEXT_SUCCESS,
+                            "INSTALLED",
+                        )
+                    };
+                    theme::draw_badge(ui, mode_lbl, bg, fg);
+                });
+            });
+
+            ui.add_space(4.0);
+            let version_line = match last_update_check {
+                Some(ts) => format!("CineVault v{} · Last checked at {ts}", current_version()),
+                None => format!("CineVault v{}", current_version()),
+            };
+            ui.label(
+                RichText::new(version_line)
+                    .size(12.0)
+                    .color(theme::TEXT_MUTED),
+            );
+            ui.add_space(8.0);
+
+            match update_status {
+                UpdateStatus::Idle => {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Check GitHub Releases for newer versions.")
+                                .size(12.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Check for Updates").clicked() {
+                                *action = Some(SettingsModalAction::CheckForUpdates);
+                            }
+                        });
+                    });
+                }
+                UpdateStatus::Checking => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Checking GitHub Releases...")
+                                .size(12.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_enabled(false, egui::Button::new("Checking GitHub Releases..."));
+                        });
+                    });
+                }
+                UpdateStatus::UpToDate => {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Up to date")
+                                .size(12.5)
+                                .strong()
+                                .color(theme::TEXT_SUCCESS),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Check for Updates").clicked() {
+                                *action = Some(SettingsModalAction::CheckForUpdates);
+                            }
+                        });
+                    });
+                }
+                UpdateStatus::Error(err) => {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(err).size(12.0).color(theme::TEXT_DANGER),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(6.0);
+                    if ui.button("Check for Updates").clicked() {
+                        *action = Some(SettingsModalAction::CheckForUpdates);
+                    }
+                }
+                UpdateStatus::Available(info) => {
+                    ui.label(
+                        RichText::new(format!(
+                            "Update v{} available — {}",
+                            info.version, info.release_name
+                        ))
+                        .size(13.0)
+                        .strong()
+                        .color(theme::TEXT_SUCCESS),
+                    );
+                    if !info.release_notes.trim().is_empty() {
+                        ui.add_space(6.0);
+                        egui::Frame::new()
+                            .fill(theme::BG_INPUT)
+                            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                egui::ScrollArea::vertical()
+                                    .id_salt("update_release_notes_scroll")
+                                    .max_height(96.0)
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(info.release_notes.trim())
+                                                    .size(11.5)
+                                                    .color(theme::TEXT_MUTED),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                            });
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if !info.asset_download_url.is_empty() {
+                            let dl_label = if info.asset_size_bytes > 0 {
+                                let size_mb = info.asset_size_bytes as f64 / (1024.0 * 1024.0);
+                                format!("Download Update ({size_mb:.1} MB)")
+                            } else {
+                                "Download Update".to_string()
+                            };
+                            let dl_btn = egui::Button::new(
+                                RichText::new(dl_label).strong().color(Color32::WHITE),
+                            )
+                            .fill(theme::PRIMARY)
+                            .min_size(vec2(160.0, 30.0));
+                            if ui.add(dl_btn).clicked() {
+                                *action = Some(SettingsModalAction::DownloadUpdate(info.clone()));
+                            }
+                        }
+                        if !info.html_url.is_empty() && ui.button("Open Release Page").clicked() {
+                            let _ = open::that(&info.html_url);
+                        }
+                    });
+                }
+                UpdateStatus::Downloading {
+                    info,
+                    downloaded_bytes,
+                    total_bytes,
+                } => {
+                    let asset_lbl = if info.asset_name.is_empty() {
+                        "update"
+                    } else {
+                        info.asset_name.as_str()
+                    };
+                    ui.label(
+                        RichText::new(format!("Downloading {asset_lbl}..."))
+                            .size(12.5)
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.add_space(6.0);
+                    let dl_mb = *downloaded_bytes as f64 / (1024.0 * 1024.0);
+                    let (progress, bar_text) = if *total_bytes > 0 {
+                        let frac = (*downloaded_bytes as f32 / *total_bytes as f32).clamp(0.0, 1.0);
+                        let total_mb = *total_bytes as f64 / (1024.0 * 1024.0);
+                        (
+                            frac,
+                            format!("{dl_mb:.1} / {total_mb:.1} MB ({:.0}%)", frac * 100.0),
+                        )
+                    } else {
+                        (0.0, format!("{dl_mb:.1} MB downloaded..."))
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(progress)
+                            .text(bar_text)
+                            .desired_width(ui.available_width()),
+                    );
+                }
+                UpdateStatus::ReadyToInstall { info, .. } => {
+                    ui.label(
+                        RichText::new(format!(
+                            "CineVault v{} downloaded and ready to install.",
+                            info.version
+                        ))
+                        .size(12.5)
+                        .strong()
+                        .color(theme::TEXT_SUCCESS),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let install_btn = egui::Button::new(
+                            RichText::new("Install & Restart")
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(0x05, 0x96, 0x69))
+                        .stroke(Stroke::new(1.0, theme::TEXT_SUCCESS))
+                        .min_size(vec2(148.0, 32.0));
+                        if ui.add(install_btn).clicked() {
+                            *action = Some(SettingsModalAction::InstallUpdate);
+                        }
+                        if !info.html_url.is_empty() && ui.button("Open Release Page").clicked() {
+                            let _ = open::that(&info.html_url);
+                        }
+                    });
+                }
+            }
+        });
 }

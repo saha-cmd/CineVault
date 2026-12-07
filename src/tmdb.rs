@@ -272,10 +272,11 @@ impl TmdbClient {
             .ok_or_else(|| "TMDB returned invalid details payload".to_string())
     }
 
-    pub async fn find_by_imdb_id(
+    pub async fn find_by_imdb_id_for_type(
         &self,
         api_key: &str,
         imdb_id: &str,
+        prefer_tv: bool,
     ) -> Result<Option<(String, i64, MediaItem)>, String> {
         let clean_id = imdb_id.trim();
         if clean_id.is_empty() {
@@ -290,25 +291,22 @@ impl TmdbClient {
             )
             .await?;
 
-        if let Some(movie) = val
-            .get("movie_results")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-        {
-            if let Some(mut item) = parse_summary_item(movie, Some("movie")) {
-                item.imdb_id = clean_id.to_string();
-                return Ok(Some(("movie".to_string(), item.tmdb_id, item)));
-            }
-        }
+        let order = if prefer_tv {
+            [("tv_results", "tv"), ("movie_results", "movie")]
+        } else {
+            [("movie_results", "movie"), ("tv_results", "tv")]
+        };
 
-        if let Some(tv) = val
-            .get("tv_results")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-        {
-            if let Some(mut item) = parse_summary_item(tv, Some("tv")) {
-                item.imdb_id = clean_id.to_string();
-                return Ok(Some(("tv".to_string(), item.tmdb_id, item)));
+        for (arr_key, mtype) in order {
+            if let Some(entry) = val
+                .get(arr_key)
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+            {
+                if let Some(mut item) = parse_summary_item(entry, Some(mtype)) {
+                    item.imdb_id = clean_id.to_string();
+                    return Ok(Some((mtype.to_string(), item.tmdb_id, item)));
+                }
             }
         }
 
@@ -654,12 +652,25 @@ fn parse_watch_providers(
         .map(str::to_string)
         .unwrap_or(fallback_link);
 
+    let mut streaming: Vec<WatchProvider> = Vec::new();
+    for key in ["flatrate", "free", "ads"] {
+        streaming.extend(parse_provider_list(obj.get(key)));
+    }
+    streaming.sort_by_key(|p| p.display_priority);
+
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut seen_names = std::collections::HashSet::new();
+    streaming.retain(|p| {
+        let norm_name = p.provider_name.trim().to_ascii_lowercase();
+        seen_ids.insert(p.provider_id) && seen_names.insert(norm_name)
+    });
+
     WatchProvidersResult {
         region: region_upper,
         link,
-        flatrate: parse_provider_list(obj.get("flatrate")),
-        rent: parse_provider_list(obj.get("rent")),
-        buy: parse_provider_list(obj.get("buy")),
+        flatrate: streaming,
+        rent: Vec::new(),
+        buy: Vec::new(),
     }
 }
 
@@ -842,5 +853,41 @@ mod tests {
         let anime_only = parse_paginated_list(&payload, None, true).unwrap();
         assert_eq!(anime_only.items.len(), 1);
         assert_eq!(anime_only.items[0].title, "Spirited Away");
+    }
+
+    #[test]
+    fn parse_watch_providers_filters_strictly_to_streaming_and_deduplicates() {
+        let payload = json!({
+            "watch/providers": {
+                "results": {
+                    "IN": {
+                        "link": "https://www.themoviedb.org/movie/100/watch?locale=IN",
+                        "flatrate": [
+                            { "provider_id": 8, "provider_name": "Netflix", "logo_path": "/n.png", "display_priority": 1 },
+                            { "provider_id": 119, "provider_name": "Amazon Prime Video", "logo_path": "/p.png", "display_priority": 2 }
+                        ],
+                        "free": [
+                            { "provider_id": 8, "provider_name": "Netflix", "logo_path": "/n.png", "display_priority": 5 },
+                            { "provider_id": 192, "provider_name": "YouTube Free", "logo_path": "/y.png", "display_priority": 10 }
+                        ],
+                        "ads": [
+                            { "provider_id": 531, "provider_name": "JioCinema", "logo_path": "/j.png", "display_priority": 4 }
+                        ],
+                        "rent": [
+                            { "provider_id": 2, "provider_name": "Apple TV", "logo_path": "/a.png", "display_priority": 3 }
+                        ],
+                        "buy": [
+                            { "provider_id": 3, "provider_name": "Google Play Movies", "logo_path": "/g.png", "display_priority": 6 }
+                        ]
+                    }
+                }
+            }
+        });
+
+        let wp = parse_watch_providers(&payload, "movie", 100, "in");
+        let names: Vec<&str> = wp.flatrate.iter().map(|p| p.provider_name.as_str()).collect();
+        assert_eq!(names, vec!["Netflix", "Amazon Prime Video", "JioCinema", "YouTube Free"]);
+        assert!(wp.rent.is_empty());
+        assert!(wp.buy.is_empty());
     }
 }

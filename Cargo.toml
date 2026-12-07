@@ -20,6 +20,9 @@ flate2 = "1.0"
 open = "5.4.5"
 rfd = "0.18.0"
 
+[build-dependencies]
+winres = "0.1"
+
 [profile.release]
 lto = true
 strip = true

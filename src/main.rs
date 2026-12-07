@@ -8,6 +8,7 @@ mod media_service;
 mod models;
 mod tmdb;
 mod ui;
+mod updater;
 
 use ui::app::CineVaultApp;
 

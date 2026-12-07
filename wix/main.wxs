@@ -1,0 +1,82 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <Package Name="CineVault"
+           Manufacturer="Kalpataru Saha"
+           Version="0.1.0.0"
+           UpgradeCode="B4F7E8D2-4A93-4C1B-9F2A-8D6C3E1A5B90"
+           Scope="perMachine"
+           InstallerVersion="500">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of CineVault is already installed." />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="CineVaultIcon.ico" SourceFile="assets\cinevault.ico" />
+    <Property Id="ARPPRODUCTICON" Value="CineVaultIcon.ico" />
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <WixVariable Id="WixUILicenseRtf" Value="wix\License.rtf" />
+
+    <ui:WixUI Id="WixUI_InstallDir" />
+
+    <Feature Id="ProductFeature" Title="CineVault" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+      <ComponentRef Id="ApplicationShortcuts" />
+      <ComponentRef Id="DesktopShortcutComponent" />
+    </Feature>
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="CineVault" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="CineVault" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="9A13F4C2-7D28-4E6A-B2C1-5F8E3D9A1024">
+        <File Id="CineVaultExe" Source="target\release\cinevault.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="EnvTemplate" Guid="6E41D8A9-3C74-4B12-8F5E-1A9C7B4D2035">
+        <File Id="EnvExampleFile" Source=".env.example" KeyPath="yes" />
+      </Component>
+      <Component Id="ReadmeDoc" Guid="3F82C1B7-5E90-4A43-9D6B-7C2E1F8A3046">
+        <File Id="ReadmeFile" Source="README.md" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Component Id="ApplicationShortcuts" Directory="ApplicationProgramsFolder" Guid="7C54A9E1-2B68-4F3D-A8E2-4D1C6B9F4057">
+      <Shortcut Id="StartMenuShortcut"
+                Name="CineVault"
+                Description="CineVault Desktop Media Gallery &amp; Watchlist"
+                Target="[INSTALLFOLDER]cinevault.exe"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="CineVaultIcon.ico" />
+      <RemoveFolder Id="CleanAppProgramsFolder" On="uninstall" />
+      <RegistryValue Root="HKCU"
+                     Key="Software\Kalpataru Saha\CineVault"
+                     Name="start_menu_shortcut"
+                     Type="integer"
+                     Value="1"
+                     KeyPath="yes" />
+    </Component>
+
+    <Component Id="DesktopShortcutComponent" Directory="DesktopFolder" Guid="2D91E6F4-8A37-4C59-B1D3-9E4A2C7B5068">
+      <Shortcut Id="DesktopShortcut"
+                Name="CineVault"
+                Description="CineVault Desktop Media Gallery &amp; Watchlist"
+                Target="[INSTALLFOLDER]cinevault.exe"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="CineVaultIcon.ico" />
+      <RegistryValue Root="HKCU"
+                     Key="Software\Kalpataru Saha\CineVault"
+                     Name="desktop_shortcut"
+                     Type="integer"
+                     Value="1"
+                     KeyPath="yes" />
+    </Component>
+
+  </Package>
+</Wix>

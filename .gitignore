@@ -40,6 +40,8 @@ out/
 __pycache__/
 *.spec
 *.msi
+*.wixobj
+*.wixpdb
 *.apk
 *.exe
 *.pdb

@@ -297,22 +297,109 @@ fn resolve_base_dir() -> PathBuf {
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
     let cwd = std::env::current_dir().ok();
+    let local_app_data = env_dir("LOCALAPPDATA");
+    let app_data = env_dir("APPDATA");
 
-    if let Some(ref exe) = exe_dir {
-        // Standalone / packaged layout: exe sits right beside cinevault.db or .env
-        if exe.join("cinevault.db").exists() || exe.join(".env").exists() {
-            return exe.clone();
-        }
-        // Running via `cargo run` or `cargo test`: exe lives under target/{debug,release,...}
-        if is_cargo_target_dir(exe) {
-            if let Some(ref dir) = cwd {
-                return dir.clone();
-            }
-        }
-        return exe.clone();
+    let resolved = resolve_base_dir_with(
+        exe_dir.as_deref(),
+        cwd.as_deref(),
+        local_app_data.as_deref(),
+        app_data.as_deref(),
+    );
+
+    if resolved.is_installed {
+        prepare_installed_dir(&resolved.path, exe_dir.as_deref());
     }
 
-    cwd.unwrap_or_else(|| PathBuf::from("."))
+    resolved.path
+}
+
+fn env_dir(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedBaseDir {
+    path: PathBuf,
+    is_installed: bool,
+}
+
+fn resolve_base_dir_with(
+    exe_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    local_app_data: Option<&Path>,
+    app_data: Option<&Path>,
+) -> ResolvedBaseDir {
+    if let Some(exe) = exe_dir {
+        // 1. Development (`cargo run` / `cargo test`): Cargo target dir with Cargo.toml ancestor
+        if is_cargo_target_dir(exe) {
+            if let Some(manifest_dir) = find_cargo_manifest_ancestor(exe) {
+                return ResolvedBaseDir {
+                    path: cwd.map(Path::to_path_buf).unwrap_or(manifest_dir),
+                    is_installed: false,
+                };
+            }
+        }
+
+        // 2. Portable Mode: executable directory already contains cinevault.db or .env
+        if exe.join("cinevault.db").exists() || exe.join(".env").exists() {
+            return ResolvedBaseDir {
+                path: exe.to_path_buf(),
+                is_installed: false,
+            };
+        }
+    }
+
+    // 3. Installed `.msi` Mode: default to %LOCALAPPDATA%\CineVault (with %APPDATA% / exe fallback)
+    if let Some(local) = local_app_data {
+        return ResolvedBaseDir {
+            path: local.join("CineVault"),
+            is_installed: true,
+        };
+    }
+    if let Some(roaming) = app_data {
+        return ResolvedBaseDir {
+            path: roaming.join("CineVault"),
+            is_installed: true,
+        };
+    }
+    if let Some(exe) = exe_dir {
+        return ResolvedBaseDir {
+            path: exe.to_path_buf(),
+            is_installed: false,
+        };
+    }
+
+    ResolvedBaseDir {
+        path: cwd.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(".")),
+        is_installed: false,
+    }
+}
+
+fn prepare_installed_dir(base_dir: &Path, exe_dir: Option<&Path>) {
+    let _ = fs::create_dir_all(base_dir);
+    let target_env = base_dir.join(".env");
+    if !target_env.exists() {
+        if let Some(exe) = exe_dir {
+            let template = exe.join(".env.example");
+            if template.exists() {
+                let _ = fs::copy(&template, &target_env);
+            }
+        }
+    }
+}
+
+fn find_cargo_manifest_ancestor(dir: &Path) -> Option<PathBuf> {
+    let mut cur = Some(dir);
+    while let Some(p) = cur {
+        if p.join("Cargo.toml").is_file() {
+            return Some(p.to_path_buf());
+        }
+        cur = p.parent();
+    }
+    None
 }
 
 fn is_cargo_target_dir(dir: &Path) -> bool {
@@ -395,5 +482,79 @@ mod tests {
         assert_eq!(normalize_region("in"), Some("IN".to_string()));
         assert_eq!(normalize_region("sg"), Some("SG".to_string()));
         assert_eq!(normalize_region("XX"), None);
+    }
+
+    #[test]
+    fn resolve_base_dir_prefers_portable_over_local_appdata() {
+        let root = temp_test_dir("portable_prec");
+        let exe_dir = root.join("portable_app");
+        let local_app_data = root.join("LocalAppData");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(&local_app_data).unwrap();
+        fs::write(exe_dir.join("cinevault.db"), b"").unwrap();
+
+        let resolved = resolve_base_dir_with(
+            Some(&exe_dir),
+            Some(&root),
+            Some(&local_app_data),
+            None,
+        );
+
+        assert_eq!(resolved.path, exe_dir);
+        assert!(!resolved.is_installed);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_base_dir_defaults_to_local_appdata_when_installed() {
+        let root = temp_test_dir("installed_msi");
+        let exe_dir = root.join("ProgramFiles").join("CineVault");
+        let local_app_data = root.join("LocalAppData");
+        let roaming_app_data = root.join("RoamingAppData");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::write(exe_dir.join(".env.example"), "TMDB_API_KEY=your_tmdb_api_key_here\n").unwrap();
+
+        let resolved = resolve_base_dir_with(
+            Some(&exe_dir),
+            Some(&exe_dir),
+            Some(&local_app_data),
+            Some(&roaming_app_data),
+        );
+
+        assert_eq!(resolved.path, local_app_data.join("CineVault"));
+        assert!(resolved.is_installed);
+
+        prepare_installed_dir(&resolved.path, Some(&exe_dir));
+        assert!(resolved.path.is_dir());
+        assert_eq!(
+            fs::read_to_string(resolved.path.join(".env")).unwrap(),
+            "TMDB_API_KEY=your_tmdb_api_key_here\n"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_base_dir_uses_cwd_for_cargo_target_with_manifest() {
+        let root = temp_test_dir("cargo_dev");
+        let target_debug = root.join("target").join("debug");
+        let local_app_data = root.join("LocalAppData");
+        let work_dir = root.join("custom_cwd");
+        fs::create_dir_all(&target_debug).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"cinevault\"\n").unwrap();
+
+        let resolved = resolve_base_dir_with(
+            Some(&target_debug),
+            Some(&work_dir),
+            Some(&local_app_data),
+            None,
+        );
+
+        assert_eq!(resolved.path, work_dir);
+        assert!(!resolved.is_installed);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

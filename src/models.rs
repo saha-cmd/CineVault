@@ -1,5 +1,7 @@
+use crate::updater::ReleaseInfo;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum WatchStatus {
@@ -147,6 +149,7 @@ pub struct WatchProvidersResult {
 }
 
 impl WatchProvidersResult {
+    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.flatrate.is_empty() && self.rent.is_empty() && self.buy.is_empty()
     }
@@ -481,5 +484,16 @@ pub enum AppEvent {
     },
     ImdbRatingsSynced {
         result: Result<usize, String>,
+    },
+    UpdateCheckFinished {
+        silent: bool,
+        result: Result<Option<ReleaseInfo>, String>,
+    },
+    UpdateDownloadProgress {
+        downloaded_bytes: u64,
+        total_bytes: u64,
+    },
+    UpdateDownloadFinished {
+        result: Result<(ReleaseInfo, PathBuf), String>,
     },
 }

@@ -14,6 +14,7 @@ use crate::ui::settings_modal::{
     render_settings_modal, SettingsModalAction, SettingsModalState,
 };
 use crate::ui::theme;
+use crate::updater::{self, ReleaseInfo, UpdateStatus};
 use egui::{
     Align, Color32, CornerRadius, Key, Layout, Margin, Order, Pos2, Rect, RichText, Stroke,
 };
@@ -80,6 +81,11 @@ pub struct CineVaultApp {
     // Bottom status feedback
     toast: Option<StatusToast>,
     initial_load_started: bool,
+
+    // In-app updater
+    update_status: UpdateStatus,
+    last_update_check: Option<String>,
+    is_portable: bool,
 }
 
 impl CineVaultApp {
@@ -155,6 +161,9 @@ impl CineVaultApp {
             settings_modal: None,
             toast: None,
             initial_load_started: false,
+            update_status: UpdateStatus::Idle,
+            last_update_check: None,
+            is_portable: updater::is_portable_mode(),
         };
 
         app.refresh_library();
@@ -218,6 +227,44 @@ impl CineVaultApp {
         self.runtime.spawn(async move {
             let result = service.sync_imdb_ratings(&db_path).await;
             let _ = tx.send(AppEvent::ImdbRatingsSynced { result });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn start_update_check(&mut self, ctx: &egui::Context, silent: bool) {
+        if matches!(
+            self.update_status,
+            UpdateStatus::Checking | UpdateStatus::Downloading { .. }
+        ) {
+            return;
+        }
+        self.update_status = UpdateStatus::Checking;
+        let is_portable = self.is_portable;
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+
+        self.runtime.spawn(async move {
+            let result = updater::check_for_updates(is_portable).await;
+            let _ = tx.send(AppEvent::UpdateCheckFinished { silent, result });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn start_update_download(&mut self, ctx: &egui::Context, info: ReleaseInfo) {
+        if matches!(self.update_status, UpdateStatus::Downloading { .. }) {
+            return;
+        }
+        self.update_status = UpdateStatus::Downloading {
+            info: info.clone(),
+            downloaded_bytes: 0,
+            total_bytes: info.asset_size_bytes,
+        };
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+
+        self.runtime.spawn(async move {
+            let result = updater::download_update(info, tx.clone(), ctx_clone.clone()).await;
+            let _ = tx.send(AppEvent::UpdateDownloadFinished { result });
             ctx_clone.request_repaint();
         });
     }
@@ -459,6 +506,60 @@ impl CineVaultApp {
                         self.set_toast(format!("IMDb ratings dataset sync skipped: {err}"), true);
                     }
                 },
+                AppEvent::UpdateCheckFinished { silent, result } => {
+                    self.last_update_check = Some(chrono::Local::now().format("%H:%M").to_string());
+                    match result {
+                        Ok(Some(info)) => {
+                            let ver = info.version.clone();
+                            self.update_status = UpdateStatus::Available(info);
+                            self.set_toast(format!("Update available: v{ver}"), false);
+                        }
+                        Ok(None) => {
+                            self.update_status = UpdateStatus::UpToDate;
+                            if !silent {
+                                self.set_toast("CineVault is up to date.", false);
+                            }
+                        }
+                        Err(err) => {
+                            if silent {
+                                self.update_status = UpdateStatus::Idle;
+                            } else {
+                                self.update_status = UpdateStatus::Error(err.clone());
+                                self.set_toast(format!("Update check failed: {err}"), true);
+                            }
+                        }
+                    }
+                }
+                AppEvent::UpdateDownloadProgress {
+                    downloaded_bytes,
+                    total_bytes,
+                } => {
+                    if let UpdateStatus::Downloading {
+                        downloaded_bytes: ref mut dl,
+                        total_bytes: ref mut total,
+                        ..
+                    } = self.update_status
+                    {
+                        *dl = downloaded_bytes;
+                        if total_bytes > 0 {
+                            *total = total_bytes;
+                        }
+                    }
+                }
+                AppEvent::UpdateDownloadFinished { result } => match result {
+                    Ok((info, local_path)) => {
+                        let ver = info.version.clone();
+                        self.update_status = UpdateStatus::ReadyToInstall { info, local_path };
+                        self.set_toast(
+                            format!("Update v{ver} downloaded and ready to install."),
+                            false,
+                        );
+                    }
+                    Err(err) => {
+                        self.update_status = UpdateStatus::Error(err.clone());
+                        self.set_toast(format!("Update download failed: {err}"), true);
+                    }
+                },
             }
         }
     }
@@ -605,7 +706,31 @@ impl CineVaultApp {
                     ui.add_space(12.0);
 
                     // Reserve right-side action buttons width cleanly
-                    let right_controls_est = 330.0;
+                    let update_pill_label: Option<String> = match &self.update_status {
+                        UpdateStatus::Available(info) => Some(format!("⬆ Update v{}", info.version)),
+                        UpdateStatus::Downloading {
+                            downloaded_bytes,
+                            total_bytes,
+                            ..
+                        } => {
+                            if *total_bytes > 0 {
+                                let pct = ((*downloaded_bytes as f64 / *total_bytes as f64) * 100.0)
+                                    .clamp(0.0, 100.0);
+                                Some(format!("⬇ Updating {pct:.0}%"))
+                            } else {
+                                Some("⬇ Downloading...".to_string())
+                            }
+                        }
+                        UpdateStatus::ReadyToInstall { .. } => {
+                            Some("⬆ Restart to Update".to_string())
+                        }
+                        _ => None,
+                    };
+                    let right_controls_est = if update_pill_label.is_some() {
+                        480.0
+                    } else {
+                        330.0
+                    };
                     let search_w = (ui.available_width() - right_controls_est).clamp(160.0, 400.0);
 
                     let search_resp = ui.add(
@@ -689,12 +814,27 @@ impl CineVaultApp {
                         }
                     }
 
-                    // Right controls: Export JSON, Import JSON, Settings (<REGION>)
+                    // Right controls: Export JSON, Import JSON, [Update Pill], Settings (<REGION>)
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let settings_label = format!("⚙ Settings ({})", self.config.region);
                         if ui.button(settings_label).clicked() {
                             self.autocomplete_visible = false;
                             self.open_settings_modal();
+                        }
+                        if let Some(pill_label) = update_pill_label {
+                            let pill_btn = egui::Button::new(
+                                RichText::new(pill_label)
+                                    .size(12.5)
+                                    .strong()
+                                    .color(theme::TEXT_SUCCESS),
+                            )
+                            .fill(Color32::from_rgb(0x0D, 0x3B, 0x2E))
+                            .stroke(Stroke::new(1.0, theme::TEXT_SUCCESS))
+                            .corner_radius(CornerRadius::same(14));
+                            if ui.add(pill_btn).clicked() {
+                                self.autocomplete_visible = false;
+                                self.open_settings_modal();
+                            }
                         }
                         if ui.button("Import JSON").clicked() {
                             self.autocomplete_visible = false;
@@ -908,6 +1048,7 @@ impl eframe::App for CineVaultApp {
             self.initial_load_started = true;
             self.start_imdb_ratings_sync_if_needed(&ctx);
             self.start_discover_or_search(&ctx, 1, false);
+            self.start_update_check(&ctx, true);
         }
 
         self.drain_events(&ctx);
@@ -1187,13 +1328,42 @@ impl eframe::App for CineVaultApp {
 
         // Settings Modal
         if let Some(mut settings_state) = self.settings_modal.take() {
-            let settings_action = render_settings_modal(&ctx, &mut settings_state, &self.config);
+            let settings_action = render_settings_modal(
+                &ctx,
+                &mut settings_state,
+                &self.config,
+                &self.update_status,
+                self.last_update_check.as_deref(),
+                self.is_portable,
+            );
             let mut keep_open = true;
 
             if let Some(act) = settings_action {
                 match act {
                     SettingsModalAction::Close => {
                         keep_open = false;
+                    }
+                    SettingsModalAction::CheckForUpdates => {
+                        settings_state.error_message = None;
+                        self.start_update_check(&ctx, false);
+                    }
+                    SettingsModalAction::DownloadUpdate(info) => {
+                        settings_state.error_message = None;
+                        self.start_update_download(&ctx, info);
+                    }
+                    SettingsModalAction::InstallUpdate => {
+                        if let UpdateStatus::ReadyToInstall {
+                            ref info,
+                            ref local_path,
+                        } = self.update_status
+                        {
+                            if let Err(err) =
+                                updater::launch_installer_and_exit(info, local_path, &ctx)
+                            {
+                                settings_state.error_message = Some(err.clone());
+                                self.set_toast(err, true);
+                            }
+                        }
                     }
                     SettingsModalAction::Save {
                         tmdb_api_key,

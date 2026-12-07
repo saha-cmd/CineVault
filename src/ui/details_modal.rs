@@ -49,6 +49,8 @@ impl DetailsViewState {
         match existing {
             Some(entry) => {
                 let mut merged = item;
+                // Always fetch fresh per-title streaming availability when opening details
+                merged.watch_providers = None;
                 if merged.imdb_id.is_empty() {
                     merged.imdb_id = entry.imdb_id.clone();
                 }
@@ -101,18 +103,22 @@ impl DetailsViewState {
                     date_added: entry.date_added.clone(),
                 }
             }
-            None => Self {
-                item,
-                in_library: false,
-                is_loading_details: true,
-                details_error: None,
-                status: WatchStatus::PlanToWatch,
-                personal_rating: 0,
-                current_season: 1,
-                current_episode: 0,
-                personal_notes: String::new(),
-                date_added: String::new(),
-            },
+            None => {
+                let mut fresh_item = item;
+                fresh_item.watch_providers = None;
+                Self {
+                    item: fresh_item,
+                    in_library: false,
+                    is_loading_details: true,
+                    details_error: None,
+                    status: WatchStatus::PlanToWatch,
+                    personal_rating: 0,
+                    current_season: 1,
+                    current_episode: 0,
+                    personal_notes: String::new(),
+                    date_added: String::new(),
+                }
+            }
         }
     }
 
@@ -176,7 +182,7 @@ pub fn render_details_view(
     ui: &mut egui::Ui,
     state: &mut DetailsViewState,
     source_tab_label: &str,
-    region: &str,
+    _region: &str,
     allow_escape: bool,
     image_cache: &mut ImageCache,
     runtime: &tokio::runtime::Runtime,
@@ -303,7 +309,6 @@ pub fn render_details_view(
                                         ui,
                                         &ctx,
                                         state,
-                                        region,
                                         col_w,
                                         image_cache,
                                         runtime,
@@ -340,7 +345,6 @@ pub fn render_details_view(
                             ui,
                             &ctx,
                             state,
-                            region,
                             content_w,
                             image_cache,
                             runtime,
@@ -745,7 +749,6 @@ fn draw_where_to_watch_card(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
     state: &DetailsViewState,
-    region: &str,
     col_w: f32,
     image_cache: &mut ImageCache,
     runtime: &tokio::runtime::Runtime,
@@ -754,47 +757,58 @@ fn draw_where_to_watch_card(
     let mut action: Option<DetailsViewAction> = None;
 
     egui::Frame::new()
-        .fill(Color32::from_rgb(0x14, 0x19, 0x21))
-        .stroke(Stroke::new(1.0, Color32::from_rgb(0x23, 0x2B, 0x38)))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(16))
+        .fill(Color32::from_rgb(0x10, 0x15, 0x1F))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(0x24, 0x2E, 0x42)))
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(Margin::symmetric(28, 24))
         .show(ui, |ui| {
-            let inner_w = (col_w - 32.0).max(200.0);
+            let inner_w = (col_w - 56.0).max(200.0);
             ui.set_width(inner_w);
             ui.set_max_width(inner_w);
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
 
-            // Header Row: "Where to Watch (<REGION>)" + right availability badge
+            // Header Row: "Where to Watch 🎬" + right "● Stream" pill badge
             ui.horizontal(|ui| {
                 ui.set_width(inner_w);
                 ui.label(
-                    RichText::new(format!("Where to Watch ({region})"))
-                        .size(16.0)
+                    RichText::new("Where to Watch 🎬")
+                        .size(20.5)
                         .strong()
                         .color(Color32::from_rgb(0xF8, 0xFA, 0xFC)),
                 );
 
-                let badge_text = match &state.item.watch_providers {
-                    Some(wp) if !wp.rent.is_empty() || !wp.buy.is_empty() => "Stream • Rent • Buy",
-                    _ => "Streaming & Buy",
-                };
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(0x1C, 0x23, 0x30))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(0x2E, 0x38, 0x4B)))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(8, 3))
+                        .fill(Color32::from_rgb(0x17, 0x20, 0x36))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(0x3B, 0x82, 0xF6)))
+                        .corner_radius(CornerRadius::same(16))
+                        .inner_margin(Margin::symmetric(14, 6))
                         .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(badge_text)
-                                    .size(11.0)
-                                    .color(Color32::from_rgb(0x9C, 0xA3, 0xAF)),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                                ui.label(
+                                    RichText::new("●")
+                                        .size(10.0)
+                                        .color(Color32::from_rgb(0x3B, 0x82, 0xF6)),
+                                );
+                                ui.label(
+                                    RichText::new("Stream")
+                                        .size(13.0)
+                                        .color(Color32::from_rgb(0xE2, 0xE8, 0xF0)),
+                                );
+                            });
                         });
                 });
             });
 
-            // Quick Watch Tile Buttons
+            // QUICK LINKS Section
+            ui.add_space(14.0);
+            ui.label(
+                RichText::new("QUICK LINKS")
+                    .size(11.0)
+                    .strong()
+                    .color(Color32::from_rgb(0x94, 0xA3, 0xB8)),
+            );
             ui.add_space(12.0);
             if let Some((site_name, url)) = draw_quick_watch_tiles(ui, state.item.is_anime) {
                 action = Some(DetailsViewAction::OpenUrl {
@@ -803,55 +817,83 @@ fn draw_where_to_watch_card(
                 });
             }
 
-            // TMDB Regional Providers below tiles
-            ui.add_space(12.0);
-            if let Some(ref wp) = state.item.watch_providers {
-                if wp.is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+            // Spacious Bottom Stream Row (Dynamic per-title streaming only)
+            ui.add_space(28.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(12.0, 10.0);
+                ui.allocate_ui_with_layout(
+                    vec2(52.0, 38.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
                         ui.label(
-                            RichText::new(format!("No regional listings found for {region}."))
-                                .size(12.5)
-                                .color(theme::TEXT_MUTED),
+                            RichText::new("Stream")
+                                .size(14.0)
+                                .color(Color32::from_rgb(0x94, 0xA3, 0xB8)),
                         );
-                        if !wp.link.is_empty() && ui.link("Check TMDB Watch Page").clicked() {
-                            action = Some(DetailsViewAction::OpenUrl {
-                                url: wp.link.clone(),
-                                label: None,
-                            });
-                        }
-                    });
-                } else {
-                    draw_provider_group(ui, ctx, "Stream", &wp.flatrate, image_cache, runtime, tx);
-                    draw_provider_group(ui, ctx, "Rent", &wp.rent, image_cache, runtime, tx);
-                    draw_provider_group(ui, ctx, "Buy", &wp.buy, image_cache, runtime, tx);
-                    if !wp.link.is_empty() {
-                        ui.add_space(6.0);
-                        if ui.link("Check TMDB Watch Page").clicked() {
-                            action = Some(DetailsViewAction::OpenUrl {
-                                url: wp.link.clone(),
-                                label: None,
-                            });
+                    },
+                );
+                ui.add_space(8.0);
+
+                if let Some(ref wp) = state.item.watch_providers {
+                    if wp.flatrate.is_empty() {
+                        ui.allocate_ui_with_layout(
+                            vec2(0.0, 38.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.label(
+                                    RichText::new("Not currently available on streaming platforms")
+                                        .size(13.5)
+                                        .color(Color32::from_rgb(0x94, 0xA3, 0xB8)),
+                                );
+                            },
+                        );
+                    } else {
+                        for prov in &wp.flatrate {
+                            if draw_stream_provider_pill(
+                                ui,
+                                ctx,
+                                prov,
+                                &wp.link,
+                                image_cache,
+                                runtime,
+                                tx,
+                            ) && !wp.link.is_empty()
+                            {
+                                action = Some(DetailsViewAction::OpenUrl {
+                                    url: wp.link.clone(),
+                                    label: None,
+                                });
+                            }
                         }
                     }
-                }
-            } else if state.is_loading_details {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
-                    ui.spinner();
-                    ui.label(
-                        RichText::new("Loading regional providers...")
-                            .size(12.5)
-                            .color(theme::TEXT_MUTED),
+                } else if state.is_loading_details {
+                    ui.allocate_ui_with_layout(
+                        vec2(0.0, 38.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Checking streaming availability...")
+                                    .size(13.5)
+                                    .color(Color32::from_rgb(0x94, 0xA3, 0xB8)),
+                            );
+                        },
                     );
-                });
-            } else {
-                ui.label(
-                    RichText::new("Regional provider data unavailable offline.")
-                        .size(12.5)
-                        .color(theme::TEXT_MUTED),
-                );
-            }
+                } else {
+                    ui.allocate_ui_with_layout(
+                        vec2(0.0, 38.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new("Not currently available on streaming platforms")
+                                    .size(13.5)
+                                    .color(Color32::from_rgb(0x94, 0xA3, 0xB8)),
+                            );
+                        },
+                    );
+                }
+            });
         });
 
     action
@@ -861,148 +903,237 @@ fn draw_quick_watch_tiles(
     ui: &mut egui::Ui,
     is_anime: bool,
 ) -> Option<(&'static str, &'static str)> {
+    const TILE_W: f32 = 172.0;
+    const TILE_H: f32 = 116.0;
+
     let links = watch_links_for_category(is_anime);
     let mut clicked: Option<(&'static str, &'static str)> = None;
 
     ui.scope(|ui| {
-        ui.spacing_mut().item_spacing = vec2(12.0, 8.0);
+        ui.spacing_mut().item_spacing = vec2(16.0, 12.0);
         ui.horizontal_wrapped(|ui| {
-            for &(name, url) in links {
+            for (idx, &(name, url)) in links.iter().enumerate() {
+                let is_primary_tile = idx == 0;
                 ui.vertical(|ui| {
-                    ui.set_width(88.0);
-                    ui.spacing_mut().item_spacing = vec2(0.0, 5.0);
+                    ui.set_width(TILE_W);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
 
                     let tile_id = ui.make_persistent_id(("quick_tile", name));
                     let was_hov = ui.data(|d| d.get_temp::<bool>(tile_id).unwrap_or(false));
 
                     let (tile_rect, tile_resp) =
-                        ui.allocate_exact_size(vec2(88.0, 62.0), Sense::click());
+                        ui.allocate_exact_size(vec2(TILE_W, TILE_H), Sense::click());
                     let hovered = tile_resp.hovered();
                     ui.data_mut(|d| d.insert_temp(tile_id, hovered));
 
-                    let border_col = if hovered || was_hov {
-                        Color32::from_rgb(0x63, 0x66, 0xF1)
+                    let active_hov = hovered || was_hov;
+                    let (bg_col, border_col, tag_bg, tag_label) = if is_primary_tile {
+                        (
+                            Color32::from_rgb(0x18, 0x1D, 0x27),
+                            if active_hov {
+                                Color32::from_rgb(0xEF, 0x44, 0x44)
+                            } else {
+                                Color32::from_rgb(0x2E, 0x37, 0x48)
+                            },
+                            Color32::from_rgb(0x25, 0x2B, 0x37),
+                            "External",
+                        )
                     } else {
-                        Color32::from_rgb(0x2D, 0x37, 0x48)
+                        (
+                            Color32::from_rgb(0x16, 0x23, 0x3E),
+                            if active_hov {
+                                Color32::from_rgb(0x60, 0xA5, 0xFA)
+                            } else {
+                                Color32::from_rgb(0x25, 0x63, 0xEB)
+                            },
+                            Color32::from_rgb(0x22, 0x30, 0x4D),
+                            "Web",
+                        )
                     };
-                    ui.painter().rect(
+
+                    let painter = ui.painter();
+                    painter.rect(
                         tile_rect,
-                        CornerRadius::same(10),
-                        Color32::from_rgb(0x1A, 0x20, 0x2C),
+                        CornerRadius::same(14),
+                        bg_col,
                         Stroke::new(1.0, border_col),
                         StrokeKind::Inside,
                     );
 
-                    // Branded glyph content centered inside tile
-                    let mut tile_ui = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(tile_rect)
-                            .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+                    // Subtle center radial glow
+                    let glow_center = Pos2::new(tile_rect.center().x, tile_rect.center().y - 6.0);
+                    if is_primary_tile {
+                        painter.circle_filled(
+                            glow_center,
+                            46.0,
+                            Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, 14),
+                        );
+                        painter.circle_filled(
+                            glow_center,
+                            26.0,
+                            Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, 22),
+                        );
+                    } else {
+                        painter.circle_filled(
+                            glow_center,
+                            48.0,
+                            Color32::from_rgba_unmultiplied(0x25, 0x63, 0xEB, 22),
+                        );
+                        painter.circle_filled(
+                            glow_center,
+                            26.0,
+                            Color32::from_rgba_unmultiplied(0x38, 0xBD, 0xF8, 18),
+                        );
+                    }
+
+                    // Top-right external arrow icon
+                    painter.text(
+                        Pos2::new(tile_rect.right() - 12.0, tile_rect.top() + 10.0),
+                        Align2::RIGHT_TOP,
+                        "↗",
+                        egui::FontId::proportional(13.0),
+                        Color32::from_rgb(0x94, 0xA3, 0xB8),
                     );
-                    tile_ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        let center_x = tile_rect.center().x;
-                        let center_y = tile_rect.center().y;
-                        let painter = ui.painter();
-                        match name {
-                            "Net11" => {
-                                let g1 = painter.layout_no_wrap(
-                                    "Net".to_string(),
-                                    egui::FontId::proportional(16.0),
-                                    Color32::WHITE,
-                                );
-                                let g2 = painter.layout_no_wrap(
-                                    "11".to_string(),
-                                    egui::FontId::proportional(16.0),
-                                    Color32::from_rgb(0xFB, 0x71, 0x85),
-                                );
-                                let total_w = g1.size().x + g2.size().x;
-                                let x0 = center_x - total_w * 0.5;
-                                painter.galley(
-                                    Pos2::new(x0, center_y - g1.size().y * 0.5),
-                                    g1.clone(),
-                                    Color32::WHITE,
-                                );
-                                painter.galley(
-                                    Pos2::new(x0 + g1.size().x, center_y - g2.size().y * 0.5),
-                                    g2,
-                                    Color32::from_rgb(0xFB, 0x71, 0x85),
-                                );
-                            }
-                            "Vidbox" => {
-                                let g1 = painter.layout_no_wrap(
-                                    "▶ ".to_string(),
-                                    egui::FontId::proportional(12.0),
-                                    Color32::from_rgb(0x38, 0xBD, 0xF8),
-                                );
-                                let g2 = painter.layout_no_wrap(
-                                    "vidbox".to_string(),
-                                    egui::FontId::proportional(14.0),
-                                    Color32::from_rgb(0xE0, 0xF2, 0xFE),
-                                );
-                                let total_w = g1.size().x + g2.size().x;
-                                let x0 = center_x - total_w * 0.5;
-                                painter.galley(
-                                    Pos2::new(x0, center_y - g1.size().y * 0.5),
-                                    g1.clone(),
-                                    Color32::from_rgb(0x38, 0xBD, 0xF8),
-                                );
-                                painter.galley(
-                                    Pos2::new(x0 + g1.size().x, center_y - g2.size().y * 0.5),
-                                    g2,
-                                    Color32::from_rgb(0xE0, 0xF2, 0xFE),
-                                );
-                            }
-                            "Anikoto" => {
-                                let g1 = painter.layout_no_wrap(
-                                    "Ani".to_string(),
-                                    egui::FontId::proportional(14.5),
-                                    Color32::from_rgb(0xF4, 0x72, 0xB6),
-                                );
-                                let g2 = painter.layout_no_wrap(
-                                    "koto".to_string(),
-                                    egui::FontId::proportional(14.5),
-                                    Color32::WHITE,
-                                );
-                                let total_w = g1.size().x + g2.size().x;
-                                let x0 = center_x - total_w * 0.5;
-                                painter.galley(
-                                    Pos2::new(x0, center_y - g1.size().y * 0.5),
-                                    g1.clone(),
-                                    Color32::from_rgb(0xF4, 0x72, 0xB6),
-                                );
-                                painter.galley(
-                                    Pos2::new(x0 + g1.size().x, center_y - g2.size().y * 0.5),
-                                    g2,
-                                    Color32::WHITE,
-                                );
-                            }
-                            _ => {
-                                let g1 = painter.layout_no_wrap(
-                                    "Ani".to_string(),
-                                    egui::FontId::proportional(13.5),
-                                    Color32::from_rgb(0x81, 0x8C, 0xF8),
-                                );
-                                let g2 = painter.layout_no_wrap(
-                                    "Watch".to_string(),
-                                    egui::FontId::proportional(13.5),
-                                    Color32::WHITE,
-                                );
-                                let total_w = g1.size().x + g2.size().x;
-                                let x0 = center_x - total_w * 0.5;
-                                painter.galley(
-                                    Pos2::new(x0, center_y - g1.size().y * 0.5),
-                                    g1.clone(),
-                                    Color32::from_rgb(0x81, 0x8C, 0xF8),
-                                );
-                                painter.galley(
-                                    Pos2::new(x0 + g1.size().x, center_y - g2.size().y * 0.5),
-                                    g2,
-                                    Color32::WHITE,
-                                );
-                            }
+
+                    // Centered logo / wordmark
+                    let logo_cy = tile_rect.top() + 45.0;
+                    let center_x = tile_rect.center().x;
+                    match name {
+                        "Net11" => {
+                            let g1 = painter.layout_no_wrap(
+                                "Net".to_string(),
+                                egui::FontId::proportional(24.0),
+                                Color32::WHITE,
+                            );
+                            let g2 = painter.layout_no_wrap(
+                                "11".to_string(),
+                                egui::FontId::proportional(24.0),
+                                Color32::from_rgb(0xEF, 0x44, 0x44),
+                            );
+                            let total_w = g1.size().x + g2.size().x;
+                            let x0 = center_x - total_w * 0.5;
+                            painter.galley(
+                                Pos2::new(x0, logo_cy - g1.size().y * 0.5),
+                                g1.clone(),
+                                Color32::WHITE,
+                            );
+                            painter.galley(
+                                Pos2::new(x0 + g1.size().x, logo_cy - g2.size().y * 0.5),
+                                g2,
+                                Color32::from_rgb(0xEF, 0x44, 0x44),
+                            );
                         }
-                    });
+                        "Anikoto" => {
+                            let g1 = painter.layout_no_wrap(
+                                "Ani".to_string(),
+                                egui::FontId::proportional(24.0),
+                                Color32::WHITE,
+                            );
+                            let g2 = painter.layout_no_wrap(
+                                "koto".to_string(),
+                                egui::FontId::proportional(24.0),
+                                Color32::from_rgb(0xEF, 0x44, 0x44),
+                            );
+                            let total_w = g1.size().x + g2.size().x;
+                            let x0 = center_x - total_w * 0.5;
+                            painter.galley(
+                                Pos2::new(x0, logo_cy - g1.size().y * 0.5),
+                                g1.clone(),
+                                Color32::WHITE,
+                            );
+                            painter.galley(
+                                Pos2::new(x0 + g1.size().x, logo_cy - g2.size().y * 0.5),
+                                g2,
+                                Color32::from_rgb(0xEF, 0x44, 0x44),
+                            );
+                        }
+                        "Vidbox" => {
+                            let g_text = painter.layout_no_wrap(
+                                "vidbox".to_string(),
+                                egui::FontId::proportional(24.0),
+                                Color32::from_rgb(0x38, 0xBD, 0xF8),
+                            );
+                            let badge_s = 22.0;
+                            let gap = 7.0;
+                            let total_w = badge_s + gap + g_text.size().x;
+                            let x0 = center_x - total_w * 0.5;
+                            let badge_rect = Rect::from_min_size(
+                                Pos2::new(x0, logo_cy - badge_s * 0.5),
+                                vec2(badge_s, badge_s),
+                            );
+                            painter.rect_filled(
+                                badge_rect,
+                                CornerRadius::same(6),
+                                Color32::from_rgb(0x25, 0x63, 0xEB),
+                            );
+                            painter.text(
+                                badge_rect.center() + vec2(0.5, 0.0),
+                                Align2::CENTER_CENTER,
+                                "▶",
+                                egui::FontId::proportional(11.0),
+                                Color32::WHITE,
+                            );
+                            painter.galley(
+                                Pos2::new(x0 + badge_s + gap, logo_cy - g_text.size().y * 0.5),
+                                g_text,
+                                Color32::from_rgb(0x38, 0xBD, 0xF8),
+                            );
+                        }
+                        _ => {
+                            let g_text = painter.layout_no_wrap(
+                                "AniWatch".to_string(),
+                                egui::FontId::proportional(21.0),
+                                Color32::from_rgb(0x38, 0xBD, 0xF8),
+                            );
+                            let badge_s = 22.0;
+                            let gap = 7.0;
+                            let total_w = badge_s + gap + g_text.size().x;
+                            let x0 = center_x - total_w * 0.5;
+                            let badge_rect = Rect::from_min_size(
+                                Pos2::new(x0, logo_cy - badge_s * 0.5),
+                                vec2(badge_s, badge_s),
+                            );
+                            painter.rect_filled(
+                                badge_rect,
+                                CornerRadius::same(6),
+                                Color32::from_rgb(0x25, 0x63, 0xEB),
+                            );
+                            painter.text(
+                                badge_rect.center() + vec2(0.5, 0.0),
+                                Align2::CENTER_CENTER,
+                                "▶",
+                                egui::FontId::proportional(11.0),
+                                Color32::WHITE,
+                            );
+                            painter.galley(
+                                Pos2::new(x0 + badge_s + gap, logo_cy - g_text.size().y * 0.5),
+                                g_text,
+                                Color32::from_rgb(0x38, 0xBD, 0xF8),
+                            );
+                        }
+                    }
+
+                    // Centered dark pill tag near bottom inside tile
+                    let tag_galley = painter.layout_no_wrap(
+                        tag_label.to_string(),
+                        egui::FontId::proportional(11.0),
+                        Color32::from_rgb(0xCB, 0xD5, 0xE1),
+                    );
+                    let tag_w = tag_galley.size().x + 18.0;
+                    let tag_h = 20.0;
+                    let tag_rect = Rect::from_center_size(
+                        Pos2::new(center_x, tile_rect.bottom() - 22.0),
+                        vec2(tag_w, tag_h),
+                    );
+                    painter.rect_filled(tag_rect, CornerRadius::same(10), tag_bg);
+                    painter.galley(
+                        Pos2::new(
+                            tag_rect.center().x - tag_galley.size().x * 0.5,
+                            tag_rect.center().y - tag_galley.size().y * 0.5,
+                        ),
+                        tag_galley,
+                        Color32::from_rgb(0xCB, 0xD5, 0xE1),
+                    );
 
                     let tile_resp = tile_resp
                         .on_hover_cursor(CursorIcon::PointingHand)
@@ -1011,15 +1142,16 @@ fn draw_quick_watch_tiles(
                         clicked = Some((name, url));
                     }
 
+                    // Centered caption underneath tile
                     ui.allocate_ui_with_layout(
-                        vec2(88.0, 16.0),
+                        vec2(TILE_W, 18.0),
                         Layout::top_down(Align::Center),
                         |ui| {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(name)
-                                        .size(11.0)
-                                        .color(Color32::from_rgb(0x9C, 0xA3, 0xAF)),
+                                        .size(13.0)
+                                        .color(Color32::from_rgb(0x94, 0xA3, 0xB8)),
                                 )
                                 .selectable(false),
                             );
@@ -1447,64 +1579,84 @@ fn draw_watchlist_card(
     (action, notes_active)
 }
 
-fn draw_provider_group(
+fn split_provider_ads_suffix(name: &str) -> (&str, Option<&str>) {
+    let lower = name.to_ascii_lowercase();
+    if let Some(idx) = lower.rfind(" with ads") {
+        (&name[..idx], Some(name[idx..].trim_start()))
+    } else {
+        (name, None)
+    }
+}
+
+fn draw_stream_provider_pill(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
-    heading: &str,
-    providers: &[WatchProvider],
+    prov: &WatchProvider,
+    watch_link: &str,
     image_cache: &mut ImageCache,
     runtime: &tokio::runtime::Runtime,
     tx: &mpsc::Sender<AppEvent>,
-) {
-    if providers.is_empty() {
-        return;
-    }
+) -> bool {
+    let pill_id = ui.make_persistent_id(("stream_pill", prov.provider_id, &prov.provider_name));
+    let was_hov = ui.data(|d| d.get_temp::<bool>(pill_id).unwrap_or(false));
+    let stroke_col = if was_hov {
+        Color32::from_rgb(0x3B, 0x82, 0xF6)
+    } else {
+        Color32::from_rgb(0x2A, 0x35, 0x48)
+    };
 
-    ui.add_space(6.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        ui.allocate_ui_with_layout(vec2(56.0, 26.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.label(
-                RichText::new(heading)
-                    .size(12.0)
-                    .strong()
-                    .color(theme::TEXT_MUTED),
-            );
+    let frame_resp = egui::Frame::new()
+        .fill(Color32::from_rgb(0x12, 0x17, 0x22))
+        .stroke(Stroke::new(1.0, stroke_col))
+        .corner_radius(CornerRadius::same(11))
+        .inner_margin(Margin::symmetric(14, 9))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                let logo_size = vec2(22.0, 22.0);
+                if !prov.logo_path.is_empty() {
+                    if let Some(tid) =
+                        image_cache.get_or_request(ctx, "w92", &prov.logo_path, runtime, tx)
+                    {
+                        let (rect, _) = ui.allocate_exact_size(logo_size, Sense::hover());
+                        egui::Image::new((tid, logo_size))
+                            .corner_radius(CornerRadius::same(5))
+                            .paint_at(ui, rect);
+                    }
+                }
+                let (base_name, ads_suffix) = split_provider_ads_suffix(&prov.provider_name);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(5.0, 0.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(base_name)
+                                .size(13.5)
+                                .color(Color32::from_rgb(0xF1, 0xF5, 0xF9)),
+                        )
+                        .selectable(false),
+                    );
+                    if let Some(ads) = ads_suffix {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(ads)
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(0x94, 0xA3, 0xB8)),
+                            )
+                            .selectable(false),
+                        );
+                    }
+                });
+            });
         });
 
-        for prov in providers {
-            egui::Frame::new()
-                .fill(theme::BG_CARD)
-                .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(8, 4))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
-                        let logo_size = vec2(20.0, 20.0);
-                        if !prov.logo_path.is_empty() {
-                            if let Some(tid) = image_cache.get_or_request(
-                                ctx,
-                                "w92",
-                                &prov.logo_path,
-                                runtime,
-                                tx,
-                            ) {
-                                let (rect, _) = ui.allocate_exact_size(logo_size, Sense::hover());
-                                egui::Image::new((tid, logo_size))
-                                    .corner_radius(CornerRadius::same(4))
-                                    .paint_at(ui, rect);
-                            }
-                        }
-                        ui.label(
-                            RichText::new(&prov.provider_name)
-                                .size(12.0)
-                                .color(theme::TEXT_PRIMARY),
-                        );
-                    });
-                });
-        }
-    });
+    let mut resp = ui.interact(frame_resp.response.rect, pill_id, Sense::click());
+    if !watch_link.is_empty() {
+        resp = resp
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(watch_link);
+    }
+    ui.data_mut(|d| d.insert_temp(pill_id, resp.hovered()));
+    resp.clicked()
 }
 
 fn widescreen_container_metrics(available_width: f32) -> (f32, f32) {
@@ -1688,6 +1840,28 @@ mod tests {
             metacritic_score: Some("79/100".to_string()),
         };
         let mut st = DetailsViewState::from_media_item(item, None);
+        assert!(st.item.watch_providers.is_none());
+        assert!(st.is_loading_details);
+        st.item.watch_providers = Some(WatchProvidersResult {
+            region: "US".to_string(),
+            link: "https://www.themoviedb.org/movie/999/watch".to_string(),
+            flatrate: vec![
+                WatchProvider {
+                    provider_id: 8,
+                    provider_name: "Netflix".to_string(),
+                    logo_path: String::new(),
+                    display_priority: 1,
+                },
+                WatchProvider {
+                    provider_id: 119,
+                    provider_name: "Amazon Prime Video with Ads".to_string(),
+                    logo_path: String::new(),
+                    display_priority: 2,
+                },
+            ],
+            rent: Vec::new(),
+            buy: Vec::new(),
+        });
         st.is_loading_details = false;
         st
     }
@@ -1764,7 +1938,7 @@ mod tests {
             if win_h >= 960.0 {
                 let wtw = texts
                     .iter()
-                    .find(|(t, _)| t == "Where to Watch (US)")
+                    .find(|(t, _)| t == "Where to Watch 🎬")
                     .expect("missing Where to Watch")
                     .1;
                 let cast = texts
@@ -1780,7 +1954,7 @@ mod tests {
                 // Left column (Where to Watch + Top Cast) sits to the left of Right column (Watchlist)
                 assert!(wtw.bottom() < cast.top());
                 assert!(wtw.right() < watchlist.left());
-                assert!((wtw.top() - watchlist.top()).abs() < 4.0);
+                assert!((wtw.top() - watchlist.top()).abs() < 12.0);
             }
 
             for (label, rect) in &texts {
@@ -1975,10 +2149,16 @@ mod tests {
         let texts = collect_text_rects(&out.shapes);
         out.textures_delta.clear();
 
-        assert!(texts.iter().any(|(t, _)| t == "Where to Watch (US)"));
+        assert!(texts.iter().any(|(t, _)| t == "Where to Watch 🎬"));
+        assert!(!texts.iter().any(|(t, _)| t.contains("(US)") || t.contains("(IN)")));
+        assert!(texts.iter().any(|(t, _)| t == "QUICK LINKS"));
+        assert!(texts.iter().any(|(t, _)| t == "Stream"));
         assert!(texts.iter().any(|(t, _)| t == "Net11"));
         assert!(texts.iter().any(|(t, _)| t == "Vidbox"));
         assert!(texts.iter().any(|(t, _)| t == "Netflix"));
+        assert!(texts.iter().any(|(t, _)| t == "Amazon Prime Video"));
+        assert!(texts.iter().any(|(t, _)| t == "with Ads"));
+        assert!(!texts.iter().any(|(t, _)| t == "Rent" || t == "Buy" || t == "Check TMDB Watch Page"));
         assert!(!texts.iter().any(|(t, _)| t == "Anikoto"));
         assert!(!texts.iter().any(|(t, _)| t == "AniWatch"));
 
@@ -2111,5 +2291,49 @@ mod tests {
                 label: Some("Anikoto")
             }) if url == "https://anikoto.cz/home"
         ));
+
+        // Empty streaming providers -> clean unavailable message, zero static fallbacks
+        let mut empty_stream_state = sample_details_state();
+        empty_stream_state.item.watch_providers = Some(WatchProvidersResult {
+            region: "IN".to_string(),
+            link: "https://www.themoviedb.org/movie/999/watch?locale=IN".to_string(),
+            flatrate: Vec::new(),
+            rent: vec![WatchProvider {
+                provider_id: 2,
+                provider_name: "Apple TV".to_string(),
+                logo_path: String::new(),
+                display_priority: 1,
+            }],
+            buy: Vec::new(),
+        });
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1000.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_details_view(
+                        ui,
+                        &mut empty_stream_state,
+                        "Discover",
+                        "IN",
+                        true,
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    );
+                });
+            },
+        );
+        let empty_texts = collect_text_rects(&out.shapes);
+        out.textures_delta.clear();
+        assert!(empty_texts
+            .iter()
+            .any(|(t, _)| t == "Not currently available on streaming platforms"));
+        assert!(!empty_texts.iter().any(|(t, _)| t == "Apple TV"));
+        assert!(!empty_texts
+            .iter()
+            .any(|(t, _)| t == "Rent" || t == "Buy" || t == "Check TMDB Watch Page"));
     }
 }

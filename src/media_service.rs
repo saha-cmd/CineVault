@@ -213,11 +213,12 @@ impl MediaService {
         }
 
         // 3. Secondary TMDB enrichment (backdrops, trailers, watch providers, missing cast portraits, and metadata if OMDb not set)
+        let prefer_tv = current.media_type == "tv";
         let tmdb_target = if current.tmdb_id > 0 {
             Ok(Some((current.media_type.clone(), current.tmdb_id)))
         } else if !current.imdb_id.trim().is_empty() {
             self.tmdb
-                .find_by_imdb_id(tmdb_key, &current.imdb_id)
+                .find_by_imdb_id_for_type(tmdb_key, &current.imdb_id, prefer_tv)
                 .await
                 .map(|opt| opt.map(|(mtype, tid, _)| (mtype, tid)))
         } else {
