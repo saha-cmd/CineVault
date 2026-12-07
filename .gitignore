@@ -1,29 +1,51 @@
-# Secrets & local environment
+# Secrets, API Keys & OAuth Credentials (NEVER COMMIT)
 .env
+*.env
 *.env.local
+!.env.example
+client_secrets.json
+*client_secret*.json
+credentials.json
+google-services.json
+auth_state.json
+tokens/
+*.token
+*.jks
+*.keystore
 
-# Personal SQLite database & WAL files
+# Personal SQLite Database, WAL Files & Backups
 *.db
 *.db-wal
 *.db-shm
+cinevault_backup.json
 
-# Caches & logs
+# Local Caches, Logs & Generated Notebook Bundles
 cache/
 .cache/
+*cache*.json
 *.log
+crash.log
+project_source_bundle.md
 source_code.md
 
-# Rust build & release binaries
+# Rust & Python Build Outputs & Dependencies
 /target/
 /release/
+build/
+dist/
+.gradle/
+node_modules/
+out/
+.venv/
+__pycache__/
+*.spec
+*.msi
+*.apk
 *.exe
 *.pdb
 
-# Python / IDE artifacts (if present)
-.venv/
-__pycache__/
-/dist/
-/build/
-*.spec
-.vscode/
+# IDE & OS Files
 .idea/
+.vscode/
+.DS_Store
+Thumbs.db
