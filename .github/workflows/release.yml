@@ -1,0 +1,121 @@
+name: Release CineVault
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional semantic version to verify against Cargo.toml (e.g. 0.1.0)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build & Publish Windows MSI
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install WiX Toolset v5 CLI & UI extension
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "$env:USERPROFILE\.dotnet\tools\wix.exe" extension add -g WixToolset.UI.wixext/5.0.2
+          & "$env:USERPROFILE\.dotnet\tools\wix.exe" --version
+
+      - name: Extract and verify version
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $cargoToml = Get-Content 'Cargo.toml' -Raw
+          if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $cargoVersion = $Matches[1].Trim()
+          } else {
+            Write-Error "Could not parse package version from Cargo.toml."
+            exit 1
+          }
+
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tagVersion = $env:GITHUB_REF_NAME -replace '^[vV]', ''
+            if ($tagVersion -ne $cargoVersion) {
+              Write-Error "Tag version ($tagVersion) does not match Cargo.toml version ($cargoVersion)."
+              exit 1
+            }
+            $version = $tagVersion
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_VERSION)) {
+            $inputVersion = $env:INPUT_VERSION.Trim() -replace '^[vV]', ''
+            if ($inputVersion -ne $cargoVersion) {
+              Write-Error "Input version ($inputVersion) does not match Cargo.toml version ($cargoVersion)."
+              exit 1
+            }
+            $version = $inputVersion
+          } else {
+            $version = $cargoVersion
+          }
+
+          $numericBase = ($version -split '[-+]')[0]
+          $parts = $numericBase.Split('.')
+          if ($parts.Count -eq 3) {
+            $msiVersion = "$numericBase.0"
+          } else {
+            $msiVersion = $numericBase
+          }
+
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "msi_version=$msiVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Verified release version: $version (MSI version: $msiVersion)"
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build optimized release binary
+        run: cargo build --release --locked
+
+      - name: Package Windows MSI installer
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          MSI_VERSION: ${{ steps.meta.outputs.msi_version }}
+        run: |
+          $version = $env:RELEASE_VERSION
+          $msiVersion = $env:MSI_VERSION
+          New-Item -ItemType Directory -Force -Path 'release', 'target\wix' | Out-Null
+          Copy-Item -Path 'target\release\cinevault.exe' -Destination 'release\cinevault.exe' -Force
+          wix build -arch x64 -ext WixToolset.UI.wixext -d "Version=$msiVersion" -o "target\wix\CineVault-$version-x64.msi" 'wix\main.wxs'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item -Path "target\wix\CineVault-$version-x64.msi" -Destination "release\CineVault-$version-x64.msi" -Force
+          Get-Item "release\CineVault-$version-x64.msi", "release\cinevault.exe" | Select-Object Name, Length
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: CineVault-${{ steps.meta.outputs.version }}-windows-x64
+          path: |
+            release/CineVault-${{ steps.meta.outputs.version }}-x64.msi
+            release/cinevault.exe
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: CineVault v${{ steps.meta.outputs.version }}
+          generate_release_notes: true
+          files: |
+            release/CineVault-${{ steps.meta.outputs.version }}-x64.msi
+            release/cinevault.exe
