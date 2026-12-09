@@ -1,6 +1,6 @@
 use crate::models::{
-    infer_data_source, parse_genres_value, LibraryEntry, LibrarySort, MediaCategory, MediaItem,
-    WatchStatus,
+    infer_data_source, parse_genres_value, LibraryEntry, LibrarySort, MediaCategory, MediaGenre,
+    MediaItem, WatchStatus,
 };
 use chrono::{SecondsFormat, Utc};
 use flate2::read::GzDecoder;
@@ -1059,15 +1059,25 @@ pub fn sync_imdb_ratings_on_conn<R: Read>(
     Ok(count)
 }
 
-/// Canonical cache key for SQLite `discover_cache`.
-pub fn discover_cache_key(category: MediaCategory, page: u32) -> String {
+/// Canonical cache key for SQLite `discover_cache` scoped by category, genre, and page.
+pub fn discover_cache_key_for_genre(
+    category: MediaCategory,
+    genre: MediaGenre,
+    page: u32,
+) -> String {
     let cat_slug = match category {
         MediaCategory::All => "all",
         MediaCategory::Movies => "movies",
         MediaCategory::WebSeries => "tv",
         MediaCategory::Anime => "anime",
     };
-    format!("discover:{cat_slug}:page:{}", page.max(1))
+    format!("discover:{cat_slug}:{}:page:{}", genre.slug(), page.max(1))
+}
+
+/// Canonical cache key for SQLite `discover_cache`.
+#[allow(dead_code)]
+pub fn discover_cache_key(category: MediaCategory, page: u32) -> String {
+    discover_cache_key_for_genre(category, MediaGenre::All, page)
 }
 
 fn ensure_discover_cache_table(conn: &Connection) -> Result<(), String> {
@@ -1134,6 +1144,7 @@ fn load_discover_cache_on_conn(
 pub fn save_discover_cache_at_path(
     db_path: &Path,
     category: MediaCategory,
+    genre: MediaGenre,
     page: u32,
     items: &[MediaItem],
 ) -> Result<(), String> {
@@ -1150,14 +1161,15 @@ pub fn save_discover_cache_at_path(
         .map_err(|e| format!("Failed opening SQLite for discover cache save: {e}"))?;
     let _ = conn.pragma_update(None, "journal_mode", "WAL");
     let _ = conn.busy_timeout(std::time::Duration::from_secs(3));
-    let key = discover_cache_key(category, page);
+    let key = discover_cache_key_for_genre(category, genre, page);
     save_discover_cache_on_conn(&conn, &key, items)
 }
 
-/// Load the last cached Discover items for `(category, page)` if present.
+/// Load the last cached Discover items for `(category, genre, page)` if present.
 pub fn load_discover_cache_at_path(
     db_path: &Path,
     category: MediaCategory,
+    genre: MediaGenre,
     page: u32,
 ) -> Result<Option<Vec<MediaItem>>, String> {
     if !db_path.exists() {
@@ -1166,7 +1178,7 @@ pub fn load_discover_cache_at_path(
     let conn = Connection::open(db_path)
         .map_err(|e| format!("Failed opening SQLite for discover cache read: {e}"))?;
     let _ = conn.busy_timeout(std::time::Duration::from_secs(3));
-    let key = discover_cache_key(category, page);
+    let key = discover_cache_key_for_genre(category, genre, page);
     load_discover_cache_on_conn(&conn, &key)
 }
 
@@ -1733,22 +1745,51 @@ mod tests {
             .expect("updated cache should replace old payload");
         assert_eq!(reloaded, updated_items);
 
-        // Path-based helper round-trip
+        // Path-based helper round-trip + genre cache isolation
         let tmp_path = std::env::temp_dir().join(format!(
             "cinevault_discover_cache_test_{}.db",
             std::process::id()
         ));
         let _ = fs::remove_file(&tmp_path);
         assert_eq!(
-            load_discover_cache_at_path(&tmp_path, MediaCategory::WebSeries, 2).unwrap(),
+            load_discover_cache_at_path(&tmp_path, MediaCategory::WebSeries, MediaGenre::All, 2)
+                .unwrap(),
             None
         );
-        save_discover_cache_at_path(&tmp_path, MediaCategory::WebSeries, 2, &initial_items)
-            .unwrap();
-        let disk_loaded = load_discover_cache_at_path(&tmp_path, MediaCategory::WebSeries, 2)
-            .unwrap()
-            .expect("disk cache should load");
+        save_discover_cache_at_path(
+            &tmp_path,
+            MediaCategory::WebSeries,
+            MediaGenre::All,
+            2,
+            &initial_items,
+        )
+        .unwrap();
+        save_discover_cache_at_path(
+            &tmp_path,
+            MediaCategory::WebSeries,
+            MediaGenre::SciFi,
+            2,
+            &updated_items,
+        )
+        .unwrap();
+        let disk_loaded =
+            load_discover_cache_at_path(&tmp_path, MediaCategory::WebSeries, MediaGenre::All, 2)
+                .unwrap()
+                .expect("disk cache should load");
         assert_eq!(disk_loaded, initial_items);
+        let scifi_loaded =
+            load_discover_cache_at_path(&tmp_path, MediaCategory::WebSeries, MediaGenre::SciFi, 2)
+                .unwrap()
+                .expect("genre-scoped cache should load independently");
+        assert_eq!(scifi_loaded, updated_items);
+        assert_eq!(
+            discover_cache_key_for_genre(MediaCategory::Movies, MediaGenre::SciFi, 1),
+            "discover:movies:sci-fi:page:1"
+        );
+        assert_ne!(
+            discover_cache_key_for_genre(MediaCategory::Movies, MediaGenre::SciFi, 1),
+            discover_cache_key_for_genre(MediaCategory::Movies, MediaGenre::All, 1)
+        );
         let _ = fs::remove_file(&tmp_path);
     }
 

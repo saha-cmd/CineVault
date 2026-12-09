@@ -1,6 +1,7 @@
 use crate::media_service::{format_reqwest_error, resilient_client_builder, send_with_retry};
 use crate::models::{
-    CastMember, MediaCategory, MediaItem, PaginatedResults, WatchProvider, WatchProvidersResult,
+    CastMember, MediaCategory, MediaGenre, MediaItem, PaginatedResults, WatchProvider,
+    WatchProvidersResult,
 };
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, ACCEPT};
 use serde_json::Value;
@@ -129,55 +130,115 @@ impl TmdbClient {
         })
     }
 
+    #[allow(dead_code)]
     pub async fn discover(
         &self,
         api_key: &str,
         category: MediaCategory,
         page: u32,
     ) -> Result<PaginatedResults, String> {
+        self.discover_with_genre(api_key, category, MediaGenre::All, page)
+            .await
+    }
+
+    pub async fn discover_with_genre(
+        &self,
+        api_key: &str,
+        category: MediaCategory,
+        genre: MediaGenre,
+        page: u32,
+    ) -> Result<PaginatedResults, String> {
         let page_str = page.max(1).to_string();
         match category {
             MediaCategory::All => {
-                let val = self
-                    .get_json(api_key, "/trending/all/week", &[("page", page_str)])
-                    .await?;
-                parse_paginated_list(&val, None, false)
+                if genre == MediaGenre::All {
+                    let val = self
+                        .get_json(api_key, "/trending/all/week", &[("page", page_str)])
+                        .await?;
+                    parse_paginated_list(&val, None, false)
+                } else {
+                    let mut m_params = vec![
+                        ("sort_by", "popularity.desc".to_string()),
+                        ("page", page_str.clone()),
+                    ];
+                    if let Some(gid) = genre.tmdb_movie_id() {
+                        m_params.push(("with_genres", gid.to_string()));
+                    }
+                    let mut tv_params = vec![
+                        ("sort_by", "popularity.desc".to_string()),
+                        ("page", page_str),
+                    ];
+                    if let Some(gid) = genre.tmdb_tv_id() {
+                        tv_params.push(("with_genres", gid.to_string()));
+                    }
+                    let m_res = self.get_json(api_key, "/discover/movie", &m_params).await;
+                    let tv_res = self.get_json(api_key, "/discover/tv", &tv_params).await;
+                    let m_parsed = m_res
+                        .and_then(|v| parse_paginated_list(&v, Some("movie"), false))
+                        .unwrap_or(PaginatedResults {
+                            items: Vec::new(),
+                            page: page.max(1),
+                            total_pages: 1,
+                        });
+                    let tv_parsed = tv_res
+                        .and_then(|v| parse_paginated_list(&v, Some("tv"), false))
+                        .unwrap_or(PaginatedResults {
+                            items: Vec::new(),
+                            page: page.max(1),
+                            total_pages: 1,
+                        });
+                    let mut items = Vec::new();
+                    let max_len = m_parsed.items.len().max(tv_parsed.items.len());
+                    for i in 0..max_len {
+                        if let Some(m) = m_parsed.items.get(i) {
+                            items.push(m.clone());
+                        }
+                        if let Some(t) = tv_parsed.items.get(i) {
+                            items.push(t.clone());
+                        }
+                    }
+                    Ok(PaginatedResults {
+                        items,
+                        page: page.max(1),
+                        total_pages: m_parsed.total_pages.max(tv_parsed.total_pages),
+                    })
+                }
             }
             MediaCategory::Movies => {
-                let val = self
-                    .get_json(
-                        api_key,
-                        "/discover/movie",
-                        &[
-                            ("sort_by", "popularity.desc".to_string()),
-                            ("page", page_str),
-                        ],
-                    )
-                    .await?;
+                let mut params = vec![
+                    ("sort_by", "popularity.desc".to_string()),
+                    ("page", page_str),
+                ];
+                if let Some(gid) = genre.tmdb_movie_id() {
+                    params.push(("with_genres", gid.to_string()));
+                }
+                let val = self.get_json(api_key, "/discover/movie", &params).await?;
                 parse_paginated_list(&val, Some("movie"), false)
             }
             MediaCategory::WebSeries => {
-                let val = self
-                    .get_json(
-                        api_key,
-                        "/discover/tv",
-                        &[
-                            ("sort_by", "popularity.desc".to_string()),
-                            ("page", page_str),
-                        ],
-                    )
-                    .await?;
+                let mut params = vec![
+                    ("sort_by", "popularity.desc".to_string()),
+                    ("page", page_str),
+                ];
+                if let Some(gid) = genre.tmdb_tv_id() {
+                    params.push(("with_genres", gid.to_string()));
+                }
+                let val = self.get_json(api_key, "/discover/tv", &params).await?;
                 let mut res = parse_paginated_list(&val, Some("tv"), false)?;
                 res.items.retain(|item| !item.is_anime);
                 Ok(res)
             }
             MediaCategory::Anime => {
+                let with_genres = match genre.tmdb_tv_id() {
+                    Some(gid) if gid != 16 => format!("16,{gid}"),
+                    _ => "16".to_string(),
+                };
                 let val = self
                     .get_json(
                         api_key,
                         "/discover/tv",
                         &[
-                            ("with_genres", "16".to_string()),
+                            ("with_genres", with_genres),
                             ("with_origin_country", "JP".to_string()),
                             ("sort_by", "popularity.desc".to_string()),
                             ("page", page_str),
@@ -407,6 +468,12 @@ pub fn parse_summary_item(val: &Value, default_media_type: Option<&str>) -> Opti
         original_language,
     );
 
+    let genres: Vec<String> = genre_ids
+        .iter()
+        .filter_map(|&id| tmdb_genre_id_to_name(id))
+        .map(str::to_string)
+        .collect();
+
     Some(MediaItem {
         imdb_id: String::new(),
         tmdb_id,
@@ -425,7 +492,7 @@ pub fn parse_summary_item(val: &Value, default_media_type: Option<&str>) -> Opti
             .and_then(Value::as_f64)
             .unwrap_or(0.0),
         data_source: "TMDB Fallback".to_string(),
-        genres: Vec::new(),
+        genres,
         runtime: 0,
         total_seasons: 0,
         total_episodes: 0,
@@ -435,6 +502,39 @@ pub fn parse_summary_item(val: &Value, default_media_type: Option<&str>) -> Opti
         rotten_tomatoes: None,
         metacritic_score: None,
     })
+}
+
+fn tmdb_genre_id_to_name(id: i64) -> Option<&'static str> {
+    match id {
+        28 => Some("Action"),
+        12 => Some("Adventure"),
+        16 => Some("Animation"),
+        35 => Some("Comedy"),
+        80 => Some("Crime"),
+        99 => Some("Documentary"),
+        18 => Some("Drama"),
+        10751 => Some("Family"),
+        14 => Some("Fantasy"),
+        36 => Some("History"),
+        27 => Some("Horror"),
+        10402 => Some("Music"),
+        9648 => Some("Mystery"),
+        10749 => Some("Romance"),
+        878 => Some("Science Fiction"),
+        10770 => Some("TV Movie"),
+        53 => Some("Thriller"),
+        10752 => Some("War"),
+        37 => Some("Western"),
+        10759 => Some("Action & Adventure"),
+        10762 => Some("Kids"),
+        10763 => Some("News"),
+        10764 => Some("Reality"),
+        10765 => Some("Sci-Fi & Fantasy"),
+        10766 => Some("Soap"),
+        10767 => Some("Talk"),
+        10768 => Some("War & Politics"),
+        _ => None,
+    }
 }
 
 pub fn parse_details_value(val: &Value, media_type: &str, region: &str) -> Option<MediaItem> {

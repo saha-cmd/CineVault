@@ -1,8 +1,8 @@
 use crate::db::clamp_episode;
 use crate::image_cache::ImageCache;
 use crate::models::{
-    format_timestamp, parse_timestamp, AppEvent, LibraryEntry, MediaItem, WatchProvider,
-    WatchStatus,
+    format_timestamp, parse_timestamp, AppEvent, LibraryEntry, MediaGenre, MediaItem,
+    WatchProvider, WatchStatus,
 };
 pub use crate::trailer_player::supports_inline_trailer;
 use crate::trailer_player::{
@@ -56,8 +56,10 @@ pub struct DetailsViewState {
     pub active_trailer_video_id: Option<String>,
     pub banner_video_enabled: bool,
     pub trailer_pip_pinned: bool,
+    pub trailer_fullscreen: bool,
     pub auto_started_key: Option<String>,
     pub trailer_player: Option<InlineTrailerPlayer>,
+    pub opened_at: std::time::Instant,
 }
 
 impl DetailsViewState {
@@ -128,8 +130,10 @@ impl DetailsViewState {
                     active_trailer_video_id: None,
                     banner_video_enabled: trailer_supported,
                     trailer_pip_pinned: false,
+                    trailer_fullscreen: false,
                     auto_started_key: None,
                     trailer_player: None,
+                    opened_at: std::time::Instant::now(),
                 }
             }
             None => {
@@ -152,11 +156,23 @@ impl DetailsViewState {
                     active_trailer_video_id: None,
                     banner_video_enabled: trailer_supported,
                     trailer_pip_pinned: false,
+                    trailer_fullscreen: false,
                     auto_started_key: None,
                     trailer_player: None,
+                    opened_at: std::time::Instant::now(),
                 }
             }
         }
+    }
+
+    pub fn transition_progress(&self, now: std::time::Instant) -> f32 {
+        let raw = (now.saturating_duration_since(self.opened_at).as_secs_f32() / 0.20)
+            .clamp(0.0, 1.0);
+        theme::ease_out_cubic(raw)
+    }
+
+    pub fn is_transition_complete(&self, now: std::time::Instant) -> bool {
+        now.saturating_duration_since(self.opened_at).as_secs_f32() >= 0.20
     }
 
     pub fn is_trailer_suppressed(&self) -> bool {
@@ -172,6 +188,7 @@ impl DetailsViewState {
             self.current_episode = self.item.total_episodes;
         }
         if self.is_trailer_suppressed() {
+            self.item.trailer_url = None;
             self.banner_video_enabled = false;
             self.close_trailer();
         } else if prev_overview_empty && !self.item.overview.trim().is_empty() {
@@ -184,6 +201,7 @@ impl DetailsViewState {
     pub fn close_trailer(&mut self) {
         self.active_trailer_video_id = None;
         self.trailer_pip_pinned = false;
+        self.trailer_fullscreen = false;
         if let Some(player) = self.trailer_player.take() {
             player.close();
         }
@@ -275,6 +293,7 @@ pub enum DetailsViewAction {
     },
     OpenUrl { url: String, label: Option<&'static str> },
     TrailerFallback { url: String, message: String },
+    BrowseGenre(MediaGenre),
 }
 
 pub fn render_details_view(
@@ -290,20 +309,56 @@ pub fn render_details_view(
 ) -> Option<DetailsViewAction> {
     let mut action: Option<DetailsViewAction> = None;
     let ctx = ui.ctx().clone();
+    let now = std::time::Instant::now();
+    let progress = state.transition_progress(now);
+    if progress < 1.0 || !state.is_transition_complete(now) {
+        ui.ctx().request_repaint();
+    }
+    let slide_offset_y = (1.0 - progress) * 14.0;
+    let header_offset_y = (1.0 - progress) * 4.0;
+    ui.multiply_opacity(progress);
     let popup_was_open = egui::Popup::is_any_open(&ctx);
     let mut notes_active = false;
 
-    // Drain any IPC events from the embedded WebView2 Hero/PiP HUD
-    if let Some(ref player) = state.trailer_player {
+    // Immediately destroy any trailer state & player for Anime & Web Series
+    let suppress_trailer = state.is_trailer_suppressed();
+    if suppress_trailer {
+        if state.trailer_fullscreen {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+        state.banner_video_enabled = false;
+        state.close_trailer();
+    } else if let Some(ref player) = state.trailer_player {
         let events = player.drain_ipc_events();
         for ev in events {
             match ev {
                 TrailerIpcEvent::Unmute => set_session_muted(false),
                 TrailerIpcEvent::Mute => set_session_muted(true),
                 TrailerIpcEvent::Pip => {
+                    state.trailer_fullscreen = false;
                     state.trailer_pip_pinned = true;
                 }
+                TrailerIpcEvent::Fullscreen => {
+                    state.trailer_fullscreen = true;
+                    state.trailer_pip_pinned = false;
+                    set_session_muted(false);
+                    player.set_muted(false);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                    ctx.request_repaint();
+                }
+                TrailerIpcEvent::ExitFullscreen => {
+                    state.trailer_fullscreen = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                    if !state.banner_video_enabled {
+                        state.close_trailer();
+                    }
+                    ctx.request_repaint();
+                    break;
+                }
                 TrailerIpcEvent::Hide => {
+                    if state.trailer_fullscreen {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                    }
                     state.banner_video_enabled = false;
                     state.close_trailer();
                     break;
@@ -326,13 +381,8 @@ pub fn render_details_view(
         }
     }
 
-    // Remove/destroy any trailer player immediately for Anime & Web Series
-    let suppress_trailer = state.is_trailer_suppressed();
-    if suppress_trailer {
-        state.banner_video_enabled = false;
-        state.close_trailer();
-    } else if state.banner_video_enabled {
-        // Auto-start YouTube trailer across the full Hero Banner when opening or when details arrive
+    if !suppress_trailer && state.banner_video_enabled && !state.trailer_fullscreen {
+        // Auto-start YouTube trailer across the full Hero Banner when opening or when details arrive (Movies only)
         if let Some(video_id) = playable_trailer_video_id(&state.item) {
             let auto_key = format!("{}:{video_id}", state.item.unique_key());
             if state.auto_started_key.as_deref() != Some(auto_key.as_str()) {
@@ -358,6 +408,9 @@ pub fn render_details_view(
             bottom: 10,
         })
         .show(ui, |ui| {
+            if header_offset_y > 0.0 {
+                ui.add_space(header_offset_y);
+            }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_space(header_pad);
@@ -440,6 +493,10 @@ pub fn render_details_view(
             scroll_viewport_rect.min.y = header_resp.response.rect.bottom();
         }
         let (content_w, side_pad) = widescreen_container_metrics(ui.available_width());
+
+        if slide_offset_y > 0.0 {
+            ui.add_space(slide_offset_y);
+        }
 
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -573,6 +630,34 @@ pub fn render_details_view(
         }
     }
 
+    if !suppress_trailer && hero_outcome.enter_fullscreen_trailer {
+        if let Some(video_id) = playable_trailer_video_id(&state.item) {
+            state.trailer_fullscreen = true;
+            state.trailer_pip_pinned = false;
+            if state.active_trailer_video_id.as_deref() != Some(video_id.as_str()) {
+                if let Some(old) = state.trailer_player.take() {
+                    old.close();
+                }
+                state.active_trailer_video_id = Some(video_id);
+            }
+            set_session_muted(false);
+            if let Some(ref player) = state.trailer_player {
+                player.set_muted(false);
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            ctx.request_repaint();
+        } else if let Some(ref trailer_url) = state.item.trailer_url {
+            action = Some(DetailsViewAction::TrailerFallback {
+                url: trailer_url.clone(),
+                message: "Opened trailer in external browser".to_string(),
+            });
+        }
+    }
+
+    if let Some(genre) = hero_outcome.clicked_genre {
+        action = Some(DetailsViewAction::BrowseGenre(genre));
+    }
+
     if hero_outcome.exit_theatre {
         state.banner_video_enabled = false;
         state.close_trailer();
@@ -582,18 +667,22 @@ pub fn render_details_view(
         ctx.request_repaint();
     }
 
-    // Active trailer viewport synchronization (Full-Bleed Hero Banner vs Floating Bottom-Right PiP)
-    if !suppress_trailer && state.banner_video_enabled {
+    // Active trailer viewport synchronization (Movies only: Fullscreen Cinema vs Full-Bleed Hero Banner vs Floating Bottom-Right PiP)
+    let trailer_should_render =
+        !suppress_trailer && (state.trailer_fullscreen || state.banner_video_enabled);
+    if trailer_should_render {
         if let (Some(video_id), Some(hero_rect)) = (
             state.active_trailer_video_id.clone(),
             hero_outcome.hero_rect,
         ) {
             let mut pip_close_requested = false;
             let mut pip_expand_requested = false;
-            let pip_active =
-                state.trailer_pip_pinned || hero_rect.top() < scroll_viewport_rect.top() - 4.0;
+            let pip_active = !state.trailer_fullscreen
+                && (state.trailer_pip_pinned || hero_rect.top() < scroll_viewport_rect.top() - 4.0);
 
-            let (desired_mode, target_video_rect) = if pip_active {
+            let (desired_mode, target_video_rect) = if state.trailer_fullscreen {
+                ("fullscreen", ctx.viewport_rect())
+            } else if pip_active {
                 let (pip_video_rect, expand_clicked, close_clicked) =
                     draw_pip_mini_player(&ctx, scroll_viewport_rect);
                 pip_expand_requested = expand_clicked;
@@ -618,43 +707,48 @@ pub fn render_details_view(
                     .unwrap_or(true);
 
                 if needs_open {
-                    if let Some(old) = state.trailer_player.take() {
-                        old.close();
-                    }
-                    let meta = state.build_hero_stage_meta(image_cache);
-                    match InlineTrailerPlayer::open(
-                        frame,
-                        &ctx,
-                        &video_id,
-                        meta,
-                        desired_mode,
-                        target_video_rect,
-                        ctx.pixels_per_point(),
-                    ) {
-                        Ok(player) => {
-                            player.set_stage_mode(desired_mode);
-                            player.update_bounds(target_video_rect, ctx.pixels_per_point());
-                            if !player.is_reveal_ready() {
-                                ctx.request_repaint_after(std::time::Duration::from_millis(50));
-                            }
-                            state.trailer_player = Some(player);
+                    if state.trailer_fullscreen || state.is_transition_complete(now) {
+                        if let Some(old) = state.trailer_player.take() {
+                            old.close();
                         }
-                        Err(err) => {
-                            let external_url = state
-                                .item
-                                .trailer_url
-                                .clone()
-                                .unwrap_or_else(|| {
-                                    format!("https://www.youtube.com/watch?v={video_id}")
+                        let meta = state.build_hero_stage_meta(image_cache);
+                        match InlineTrailerPlayer::open(
+                            frame,
+                            &ctx,
+                            &video_id,
+                            meta,
+                            desired_mode,
+                            target_video_rect,
+                            ctx.pixels_per_point(),
+                        ) {
+                            Ok(player) => {
+                                player.set_stage_mode(desired_mode);
+                                player.update_bounds(target_video_rect, ctx.pixels_per_point());
+                                if !player.is_reveal_ready() {
+                                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                                }
+                                state.trailer_player = Some(player);
+                            }
+                            Err(err) => {
+                                if state.trailer_fullscreen {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                                }
+                                let external_url = state
+                                    .item
+                                    .trailer_url
+                                    .clone()
+                                    .unwrap_or_else(|| {
+                                        format!("https://www.youtube.com/watch?v={video_id}")
+                                    });
+                                state.banner_video_enabled = false;
+                                state.close_trailer();
+                                action = Some(DetailsViewAction::TrailerFallback {
+                                    url: external_url,
+                                    message: format!(
+                                        "Opened trailer in browser (inline player unavailable: {err})"
+                                    ),
                                 });
-                            state.banner_video_enabled = false;
-                            state.close_trailer();
-                            action = Some(DetailsViewAction::TrailerFallback {
-                                url: external_url,
-                                message: format!(
-                                    "Opened trailer in browser (inline player unavailable: {err})"
-                                ),
-                            });
+                            }
                         }
                     }
                 } else if let Some(ref player) = state.trailer_player {
@@ -675,7 +769,14 @@ pub fn render_details_view(
         && !ctx.text_edit_focused()
         && ctx.input(|i| i.key_pressed(Key::Escape))
     {
-        if state.active_trailer_video_id.is_some() || state.trailer_player.is_some() {
+        if state.trailer_fullscreen {
+            state.trailer_fullscreen = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            if suppress_trailer || !state.banner_video_enabled {
+                state.close_trailer();
+            }
+            ctx.request_repaint();
+        } else if state.active_trailer_video_id.is_some() || state.trailer_player.is_some() {
             state.banner_video_enabled = false;
             state.close_trailer();
         } else {
@@ -685,8 +786,13 @@ pub fn render_details_view(
 
     if matches!(
         action,
-        Some(DetailsViewAction::Close) | Some(DetailsViewAction::RemoveEntry { .. })
+        Some(DetailsViewAction::Close)
+            | Some(DetailsViewAction::RemoveEntry { .. })
+            | Some(DetailsViewAction::BrowseGenre(_))
     ) {
+        if state.trailer_fullscreen {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
         state.close_trailer();
     }
 
@@ -699,6 +805,8 @@ struct HeroCardOutcome {
     hero_rect: Option<Rect>,
     exit_theatre: bool,
     expand_to_banner: bool,
+    enter_fullscreen_trailer: bool,
+    clicked_genre: Option<MediaGenre>,
 }
 
 fn draw_hero_card(
@@ -897,28 +1005,56 @@ fn draw_hero_card(
                             });
                         });
 
-                        // 4. Genre Chips Row
+                        // 4. Genre Chips Row (clickable to browse genre in Discover)
                         if !state.item.genres.is_empty() {
                             ui.add_space(8.0);
                             ui.scope(|ui| {
                                 ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                                 ui.horizontal_wrapped(|ui| {
                                     for genre in &state.item.genres {
-                                        egui::Frame::new()
-                                            .fill(Color32::from_rgb(0x1E, 0x25, 0x32))
-                                            .stroke(Stroke::new(
-                                                1.0,
+                                        let mapped_genre = MediaGenre::from_name(genre)
+                                            .filter(|g| *g != MediaGenre::All);
+                                        let chip_id = ui.make_persistent_id(("hero_genre_chip", genre));
+                                        let was_hov = ui.data(|d| {
+                                            d.get_temp::<bool>(chip_id).unwrap_or(false)
+                                        });
+                                        let (fill_col, stroke_col) = if mapped_genre.is_some() && was_hov {
+                                            (
+                                                Color32::from_rgb(0x26, 0x30, 0x44),
+                                                Color32::from_rgb(0x81, 0x8C, 0xF8),
+                                            )
+                                        } else {
+                                            (
+                                                Color32::from_rgb(0x1E, 0x25, 0x32),
                                                 Color32::from_rgb(0x33, 0x41, 0x55),
-                                            ))
+                                            )
+                                        };
+                                        let chip_frame = egui::Frame::new()
+                                            .fill(fill_col)
+                                            .stroke(Stroke::new(1.0, stroke_col))
                                             .corner_radius(CornerRadius::same(11))
                                             .inner_margin(Margin::symmetric(10, 3))
                                             .show(ui, |ui| {
-                                                ui.label(
-                                                    RichText::new(genre)
-                                                        .size(11.5)
-                                                        .color(Color32::from_rgb(0xE2, 0xE8, 0xF0)),
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(genre).size(11.5).color(
+                                                            Color32::from_rgb(0xE2, 0xE8, 0xF0),
+                                                        ),
+                                                    )
+                                                    .selectable(false),
                                                 );
                                             });
+                                        if let Some(target_genre) = mapped_genre {
+                                            let resp = chip_frame
+                                                .response
+                                                .interact(Sense::click())
+                                                .on_hover_text(format!("Browse {genre} titles"))
+                                                .on_hover_cursor(CursorIcon::PointingHand);
+                                            ui.data_mut(|d| d.insert_temp(chip_id, resp.hovered()));
+                                            if resp.clicked() {
+                                                outcome.clicked_genre = Some(target_genre);
+                                            }
+                                        }
                                     }
                                 });
                             });
@@ -1126,6 +1262,56 @@ fn draw_hero_card(
         Stroke::new(1.0, Color32::from_rgb(0x25, 0x2E, 0x3D)),
         StrokeKind::Inside,
     );
+
+    if !suppress_trailer && (state.item.trailer_url.is_some() || state.is_loading_details) {
+        let overlay_rect = Rect::from_min_max(
+            Pos2::new(hero_rect.left() + 16.0, hero_rect.top() + 16.0),
+            Pos2::new(hero_rect.right() - 16.0, hero_rect.bottom() - 16.0),
+        );
+        if overlay_rect.width() > 60.0 && overlay_rect.height() > 30.0 {
+            let mut overlay_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(overlay_rect)
+                    .layout(Layout::right_to_left(Align::Min)),
+            );
+            overlay_ui.spacing_mut().button_padding = vec2(12.0, 6.0);
+            let btn_hovered_id = overlay_ui.make_persistent_id("hero_watch_trailer_top_btn");
+            let was_hov = overlay_ui
+                .data(|d| d.get_temp::<bool>(btn_hovered_id).unwrap_or(false));
+            let watch_btn = egui::Button::new(
+                RichText::new("Watch Trailer")
+                    .size(12.5)
+                    .strong()
+                    .color(Color32::from_rgb(0xF8, 0xFA, 0xFC)),
+            )
+            .fill(if was_hov {
+                Color32::from_rgba_unmultiplied(99, 102, 241, 82)
+            } else {
+                Color32::from_rgba_unmultiplied(15, 20, 30, 184)
+            })
+            .stroke(Stroke::new(
+                1.0,
+                if was_hov {
+                    Color32::from_rgb(0x81, 0x8C, 0xF8)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 56)
+                },
+            ))
+            .corner_radius(CornerRadius::same(16))
+            .min_size(vec2(0.0, 30.0));
+
+            let btn_resp = overlay_ui
+                .add(watch_btn)
+                .on_hover_text("Watch trailer in fullscreen")
+                .on_hover_cursor(CursorIcon::PointingHand);
+            overlay_ui.data_mut(|d| {
+                d.insert_temp(btn_hovered_id, btn_resp.hovered());
+            });
+            if btn_resp.clicked() && state.item.trailer_url.is_some() {
+                outcome.enter_fullscreen_trailer = true;
+            }
+        }
+    }
 
     let _ = central_clip_rect;
     outcome.hero_rect = Some(hero_rect);
@@ -2810,6 +2996,7 @@ mod tests {
             buy: Vec::new(),
         });
         st.is_loading_details = false;
+        st.opened_at = std::time::Instant::now() - std::time::Duration::from_millis(250);
         st
     }
 
@@ -4073,6 +4260,7 @@ mod tests {
             state.banner_video_enabled = true;
             state.active_trailer_video_id = Some("dQw4w9WgXcQ".to_string());
             state.trailer_pip_pinned = true;
+            state.trailer_fullscreen = true;
 
             assert!(state.is_trailer_suppressed());
 
@@ -4104,11 +4292,13 @@ mod tests {
             assert!(!state.banner_video_enabled);
             assert!(state.active_trailer_video_id.is_none());
             assert!(!state.trailer_pip_pinned);
+            assert!(!state.trailer_fullscreen);
             assert!(state.trailer_player.is_none());
 
             for forbidden in [
                 "Watch Trailer",
                 "Play Background Trailer",
+                "Restore Video",
                 "Mini Player",
                 "Expand to Banner",
                 "Hide Video",
@@ -4671,5 +4861,436 @@ mod tests {
             empty_texts.iter().any(|t| t == "No synopsis available."),
             "expected 'No synopsis available.' after loading finishes with empty overview"
         );
+    }
+
+    #[test]
+    fn details_view_transition_progress_and_upward_glide() {
+        use std::time::Duration;
+
+        let item = sample_details_state().item;
+        let mut state = DetailsViewState::from_media_item(item, None);
+        state.is_loading_details = false;
+
+        let t0 = state.opened_at;
+        assert_eq!(state.transition_progress(t0), 0.0);
+        assert!(!state.is_transition_complete(t0));
+
+        let t_mid = t0 + Duration::from_millis(100);
+        let p_mid = state.transition_progress(t_mid);
+        assert!((p_mid - 0.875).abs() < 1e-4, "expected ~0.875 at 100ms, got {p_mid}");
+        assert!(!state.is_transition_complete(t_mid));
+
+        let t_almost = t0 + Duration::from_millis(199);
+        assert!(!state.is_transition_complete(t_almost));
+        assert!(state.transition_progress(t_almost) >= p_mid);
+
+        let t_done = t0 + Duration::from_millis(200);
+        assert_eq!(state.transition_progress(t_done), 1.0);
+        assert!(state.is_transition_complete(t_done));
+
+        let t_later = t0 + Duration::from_millis(500);
+        assert_eq!(state.transition_progress(t_later), 1.0);
+        assert!(state.is_transition_complete(t_later));
+
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let mut cache = test_image_cache();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = mpsc::channel();
+
+        // Mid-transition (~20ms in): content is offset downward and repaints are requested
+        state.opened_at = std::time::Instant::now() - Duration::from_millis(20);
+        let mut mid_out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1000.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_details_view(
+                        ui,
+                        None,
+                        &mut state,
+                        "Discover",
+                        "US",
+                        true,
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    );
+                });
+            },
+        );
+        let mid_texts = collect_text_rects(&mid_out.shapes);
+        let mid_repaint_delay = mid_out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(Duration::MAX);
+        mid_out.textures_delta.clear();
+        assert_eq!(
+            mid_repaint_delay,
+            Duration::ZERO,
+            "expected continuous repaint request during 200ms transition"
+        );
+
+        let mid_wtw_top = mid_texts
+            .iter()
+            .find(|(t, _)| t == "Where to Watch 🎬")
+            .expect("missing Where to Watch during transition")
+            .1
+            .top();
+        let mid_back_top = mid_texts
+            .iter()
+            .find(|(t, _)| t == "← Back to Discover")
+            .expect("missing Back button during transition")
+            .1
+            .top();
+
+        // Settled (>200ms): content has glided upward into final resting position and stops requesting repaints
+        state.opened_at = std::time::Instant::now() - Duration::from_millis(250);
+        let mut settled_texts = Vec::new();
+        let mut settled_repaint_delay = Duration::ZERO;
+        for step in 0..4 {
+            let mut settled_out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1000.0))),
+                    time: Some(1.0 + step as f64 * 0.5),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        render_details_view(
+                            ui,
+                            None,
+                            &mut state,
+                            "Discover",
+                            "US",
+                            true,
+                            &mut cache,
+                            &rt,
+                            &tx,
+                        );
+                    });
+                },
+            );
+            settled_texts = collect_text_rects(&settled_out.shapes);
+            settled_repaint_delay = settled_out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay)
+                .unwrap_or(Duration::ZERO);
+            settled_out.textures_delta.clear();
+        }
+        assert!(
+            settled_repaint_delay > Duration::ZERO,
+            "expected extra repaints to stop once transition settles, got {settled_repaint_delay:?}"
+        );
+
+        let settled_wtw_top = settled_texts
+            .iter()
+            .find(|(t, _)| t == "Where to Watch 🎬")
+            .expect("missing Where to Watch after transition")
+            .1
+            .top();
+        let settled_back_top = settled_texts
+            .iter()
+            .find(|(t, _)| t == "← Back to Discover")
+            .expect("missing Back button after transition")
+            .1
+            .top();
+
+        assert!(
+            mid_wtw_top > settled_wtw_top + 2.0,
+            "expected content to glide upward: mid={mid_wtw_top}, settled={settled_wtw_top}"
+        );
+        assert!(
+            mid_back_top > settled_back_top + 0.5,
+            "expected sticky header to glide upward: mid={mid_back_top}, settled={settled_back_top}"
+        );
+    }
+
+    #[test]
+    fn top_right_watch_trailer_button_renders_and_toggles_fullscreen_only_for_movies() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut cache = test_image_cache();
+
+        // 1. Web Series & Anime -> zero Watch Trailer button even if trailer_url is set
+        for (media_type, is_anime) in [("tv", false), ("tv", true), ("movie", true)] {
+            let mut state = sample_details_state();
+            state.item.media_type = media_type.to_string();
+            state.item.is_anime = is_anime;
+            state.item.trailer_url =
+                Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string());
+            state.is_loading_details = true;
+
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1000.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(theme::BG_WINDOW).inner_margin(Margin::ZERO))
+                        .show(ui, |ui| {
+                            render_details_view(
+                                ui,
+                                None,
+                                &mut state,
+                                "Discover",
+                                "US",
+                                true,
+                                &mut cache,
+                                &rt,
+                                &tx,
+                            );
+                        });
+                },
+            );
+            let texts = collect_text_rects(&out.shapes);
+            out.textures_delta.clear();
+            assert!(
+                !texts.iter().any(|(t, _)| t.contains("Watch Trailer")),
+                "did not expect Watch Trailer button for {media_type} (is_anime={is_anime})"
+            );
+            assert!(!state.trailer_fullscreen);
+            assert!(state.active_trailer_video_id.is_none());
+            assert!(state.trailer_player.is_none());
+        }
+
+        // 2. Movie -> renders top-right Watch Trailer button, toggles fullscreen, and Esc returns to Hero Banner
+        let mut state = sample_details_state();
+        state.item.media_type = "movie".to_string();
+        state.item.is_anime = false;
+        state.banner_video_enabled = true;
+        state.item.trailer_url =
+            Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string());
+
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1000.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(theme::BG_WINDOW).inner_margin(Margin::ZERO))
+                    .show(ui, |ui| {
+                        render_details_view(
+                            ui,
+                            None,
+                            &mut state,
+                            "Discover",
+                            "US",
+                            true,
+                            &mut cache,
+                            &rt,
+                            &tx,
+                        );
+                    });
+            },
+        );
+        let texts = collect_text_rects(&out.shapes);
+        out.textures_delta.clear();
+
+        let watch_rect = texts
+            .iter()
+            .find(|(t, _)| t == "Watch Trailer")
+            .expect("expected top-right 'Watch Trailer' button on Movie Hero Banner")
+            .1;
+        let title_rect = texts
+            .iter()
+            .filter(|(t, _)| t == "Whalefall")
+            .max_by(|a, b| a.1.height().partial_cmp(&b.1.height()).unwrap())
+            .expect("expected Hero title")
+            .1;
+        assert!(
+            watch_rect.right() > 1150.0 && watch_rect.top() <= title_rect.top() + 12.0,
+            "expected Watch Trailer button anchored at top-right of Hero Banner: watch={watch_rect:?}, title={title_rect:?}"
+        );
+
+        let watch_pos = watch_rect.center();
+        let mut saw_fs_true = false;
+        for pressed in [true, false] {
+            let mut c_out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1000.0))),
+                    events: vec![
+                        Event::PointerMoved(watch_pos),
+                        Event::PointerButton {
+                            pos: watch_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(theme::BG_WINDOW).inner_margin(Margin::ZERO))
+                        .show(ui, |ui| {
+                            render_details_view(
+                                ui,
+                                None,
+                                &mut state,
+                                "Discover",
+                                "US",
+                                true,
+                                &mut cache,
+                                &rt,
+                                &tx,
+                            );
+                        });
+                },
+            );
+            if c_out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|v| {
+                    v.commands
+                        .contains(&egui::ViewportCommand::Fullscreen(true))
+                })
+            {
+                saw_fs_true = true;
+            }
+            c_out.textures_delta.clear();
+        }
+
+        assert!(saw_fs_true, "expected ViewportCommand::Fullscreen(true)");
+        assert!(state.trailer_fullscreen);
+        assert_eq!(state.active_trailer_video_id.as_deref(), Some("dQw4w9WgXcQ"));
+
+        let mut e_out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1000.0))),
+                events: vec![Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(theme::BG_WINDOW).inner_margin(Margin::ZERO))
+                    .show(ui, |ui| {
+                        render_details_view(
+                            ui,
+                            None,
+                            &mut state,
+                            "Discover",
+                            "US",
+                            true,
+                            &mut cache,
+                            &rt,
+                            &tx,
+                        );
+                    });
+            },
+        );
+        let saw_fs_false = e_out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .is_some_and(|v| {
+                v.commands
+                    .contains(&egui::ViewportCommand::Fullscreen(false))
+            });
+        e_out.textures_delta.clear();
+
+        assert!(saw_fs_false, "expected ViewportCommand::Fullscreen(false) on Esc");
+        assert!(!state.trailer_fullscreen);
+        assert!(state.banner_video_enabled);
+        assert_eq!(state.active_trailer_video_id.as_deref(), Some("dQw4w9WgXcQ"));
+    }
+
+    #[test]
+    fn hero_genre_chip_click_emits_browse_genre_action() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut cache = test_image_cache();
+
+        let mut state = sample_details_state();
+        state.item.media_type = "tv".to_string();
+        state.item.is_anime = false;
+        state.item.genres = vec!["Science Fiction".to_string(), "Drama".to_string()];
+
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1000.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_details_view(
+                        ui,
+                        None,
+                        &mut state,
+                        "Discover",
+                        "US",
+                        true,
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    );
+                });
+            },
+        );
+        let texts = collect_text_rects(&out.shapes);
+        out.textures_delta.clear();
+        let scifi_pos = texts
+            .iter()
+            .find(|(t, _)| t == "Science Fiction")
+            .expect("expected Science Fiction genre chip")
+            .1
+            .center();
+
+        let mut browse_act = None;
+        for pressed in [true, false] {
+            let mut c_out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1000.0))),
+                    events: vec![
+                        Event::PointerMoved(scifi_pos),
+                        Event::PointerButton {
+                            pos: scifi_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let act = render_details_view(
+                            ui,
+                            None,
+                            &mut state,
+                            "Discover",
+                            "US",
+                            true,
+                            &mut cache,
+                            &rt,
+                            &tx,
+                        );
+                        if act.is_some() {
+                            browse_act = act;
+                        }
+                    });
+                },
+            );
+            c_out.textures_delta.clear();
+        }
+        assert!(matches!(
+            browse_act,
+            Some(DetailsViewAction::BrowseGenre(MediaGenre::SciFi))
+        ));
     }
 }

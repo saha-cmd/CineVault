@@ -87,6 +87,200 @@ impl MediaCategory {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MediaGenre {
+    #[default]
+    All,
+    Action,
+    Adventure,
+    Animation,
+    Comedy,
+    Crime,
+    Drama,
+    Fantasy,
+    Horror,
+    Mystery,
+    Romance,
+    SciFi,
+    Thriller,
+}
+
+impl MediaGenre {
+    pub const ALL: [MediaGenre; 13] = [
+        MediaGenre::All,
+        MediaGenre::Action,
+        MediaGenre::Adventure,
+        MediaGenre::Animation,
+        MediaGenre::Comedy,
+        MediaGenre::Crime,
+        MediaGenre::Drama,
+        MediaGenre::Fantasy,
+        MediaGenre::Horror,
+        MediaGenre::Mystery,
+        MediaGenre::Romance,
+        MediaGenre::SciFi,
+        MediaGenre::Thriller,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MediaGenre::All => "All Genres",
+            MediaGenre::Action => "Action",
+            MediaGenre::Adventure => "Adventure",
+            MediaGenre::Animation => "Animation",
+            MediaGenre::Comedy => "Comedy",
+            MediaGenre::Crime => "Crime",
+            MediaGenre::Drama => "Drama",
+            MediaGenre::Fantasy => "Fantasy",
+            MediaGenre::Horror => "Horror",
+            MediaGenre::Mystery => "Mystery",
+            MediaGenre::Romance => "Romance",
+            MediaGenre::SciFi => "Sci-Fi",
+            MediaGenre::Thriller => "Thriller",
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            MediaGenre::All => "all",
+            MediaGenre::Action => "action",
+            MediaGenre::Adventure => "adventure",
+            MediaGenre::Animation => "animation",
+            MediaGenre::Comedy => "comedy",
+            MediaGenre::Crime => "crime",
+            MediaGenre::Drama => "drama",
+            MediaGenre::Fantasy => "fantasy",
+            MediaGenre::Horror => "horror",
+            MediaGenre::Mystery => "mystery",
+            MediaGenre::Romance => "romance",
+            MediaGenre::SciFi => "sci-fi",
+            MediaGenre::Thriller => "thriller",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<MediaGenre> {
+        let norm = name.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            return None;
+        }
+        match norm.as_str() {
+            "all" | "all genres" => Some(MediaGenre::All),
+            "action" | "action & adventure" => Some(MediaGenre::Action),
+            "adventure" => Some(MediaGenre::Adventure),
+            "animation" | "anime" => Some(MediaGenre::Animation),
+            "comedy" => Some(MediaGenre::Comedy),
+            "crime" => Some(MediaGenre::Crime),
+            "drama" => Some(MediaGenre::Drama),
+            "fantasy" | "sci-fi & fantasy" => Some(MediaGenre::Fantasy),
+            "horror" => Some(MediaGenre::Horror),
+            "mystery" => Some(MediaGenre::Mystery),
+            "romance" => Some(MediaGenre::Romance),
+            "sci-fi" | "scifi" | "sci fi" | "science fiction" => Some(MediaGenre::SciFi),
+            "thriller" | "suspense" => Some(MediaGenre::Thriller),
+            _ => {
+                if norm.contains("science fiction") || norm.contains("sci-fi") {
+                    Some(MediaGenre::SciFi)
+                } else if norm.contains("action") {
+                    Some(MediaGenre::Action)
+                } else if norm.contains("adventure") {
+                    Some(MediaGenre::Adventure)
+                } else if norm.contains("fantasy") {
+                    Some(MediaGenre::Fantasy)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub fn tmdb_movie_id(self) -> Option<i64> {
+        match self {
+            MediaGenre::All => None,
+            MediaGenre::Action => Some(28),
+            MediaGenre::Adventure => Some(12),
+            MediaGenre::Animation => Some(16),
+            MediaGenre::Comedy => Some(35),
+            MediaGenre::Crime => Some(80),
+            MediaGenre::Drama => Some(18),
+            MediaGenre::Fantasy => Some(14),
+            MediaGenre::Horror => Some(27),
+            MediaGenre::Mystery => Some(9648),
+            MediaGenre::Romance => Some(10749),
+            MediaGenre::SciFi => Some(878),
+            MediaGenre::Thriller => Some(53),
+        }
+    }
+
+    pub fn tmdb_tv_id(self) -> Option<i64> {
+        match self {
+            MediaGenre::All => None,
+            MediaGenre::Action => Some(10759),
+            MediaGenre::Adventure => Some(10759),
+            MediaGenre::Animation => Some(16),
+            MediaGenre::Comedy => Some(35),
+            MediaGenre::Crime => Some(80),
+            MediaGenre::Drama => Some(18),
+            MediaGenre::Fantasy => Some(10765),
+            MediaGenre::Horror => Some(27),
+            MediaGenre::Mystery => Some(9648),
+            MediaGenre::Romance => Some(10749),
+            MediaGenre::SciFi => Some(10765),
+            MediaGenre::Thriller => Some(53),
+        }
+    }
+
+    pub fn jikan_mal_id(self) -> Option<u32> {
+        match self {
+            MediaGenre::All => None,
+            MediaGenre::Action => Some(1),
+            MediaGenre::Adventure => Some(2),
+            MediaGenre::Animation => None,
+            MediaGenre::Comedy => Some(4),
+            MediaGenre::Crime => None,
+            MediaGenre::Drama => Some(8),
+            MediaGenre::Fantasy => Some(10),
+            MediaGenre::Horror => Some(14),
+            MediaGenre::Mystery => Some(7),
+            MediaGenre::Romance => Some(22),
+            MediaGenre::SciFi => Some(24),
+            MediaGenre::Thriller => Some(41),
+        }
+    }
+
+    pub fn matches_item(self, item: &MediaItem) -> bool {
+        if self == MediaGenre::All {
+            return true;
+        }
+        if self == MediaGenre::Animation && item.is_anime {
+            return true;
+        }
+        item.genres.iter().any(|g| {
+            let low = g.trim().to_ascii_lowercase();
+            match self {
+                MediaGenre::All => true,
+                MediaGenre::Action => low == "action" || low.contains("action"),
+                MediaGenre::Adventure => low == "adventure" || low.contains("adventure"),
+                MediaGenre::Animation => low == "animation" || low == "anime",
+                MediaGenre::Comedy => low == "comedy",
+                MediaGenre::Crime => low == "crime",
+                MediaGenre::Drama => low == "drama",
+                MediaGenre::Fantasy => low == "fantasy" || low.contains("fantasy"),
+                MediaGenre::Horror => low == "horror",
+                MediaGenre::Mystery => low == "mystery",
+                MediaGenre::Romance => low == "romance",
+                MediaGenre::SciFi => {
+                    low == "sci-fi"
+                        || low == "scifi"
+                        || low == "science fiction"
+                        || low.contains("sci-fi")
+                        || low.contains("science fiction")
+                }
+                MediaGenre::Thriller => low == "thriller" || low == "suspense",
+            }
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LibrarySort {
     #[default]
@@ -225,7 +419,11 @@ impl MediaItem {
 
     /// Canonical identifier used to match items across Discover, Search, and Library.
     pub fn unique_key(&self) -> String {
-        canonical_media_key(&self.imdb_id, self.tmdb_id, &self.media_type)
+        if self.imdb_id.trim().is_empty() && self.tmdb_id <= 0 {
+            format!("title:{}:{}:{}", self.media_type, self.title, self.release_year)
+        } else {
+            canonical_media_key(&self.imdb_id, self.tmdb_id, &self.media_type)
+        }
     }
 
     /// Primary rating badge `(source_label, score)`, preferring official IMDb rating.
@@ -616,5 +814,69 @@ mod tests {
         assert_eq!(parse_timestamp("12:75"), None);
         assert_eq!(parse_timestamp("1:2:3:4"), None);
         assert_eq!(parse_timestamp("not-a-time"), None);
+    }
+
+    fn dummy_item_with_genres(genres: &[&str], is_anime: bool) -> MediaItem {
+        MediaItem {
+            imdb_id: "tt1234567".to_string(),
+            tmdb_id: 0,
+            media_type: if is_anime { "tv" } else { "movie" }.to_string(),
+            is_anime,
+            title: "Sample".to_string(),
+            original_title: String::new(),
+            tagline: String::new(),
+            overview: String::new(),
+            release_year: "2024".to_string(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            imdb_rating: 8.0,
+            tmdb_rating: 0.0,
+            data_source: "IMDb".to_string(),
+            genres: genres.iter().map(|s| s.to_string()).collect(),
+            runtime: 0,
+            total_seasons: 0,
+            total_episodes: 0,
+            cast: Vec::new(),
+            trailer_url: None,
+            watch_providers: None,
+            rotten_tomatoes: None,
+            metacritic_score: None,
+        }
+    }
+
+    #[test]
+    fn media_genre_from_name_and_matches_item_handle_aliases() {
+        assert_eq!(MediaGenre::ALL.len(), 13);
+        assert_eq!(MediaGenre::ALL[0], MediaGenre::All);
+
+        assert_eq!(MediaGenre::from_name("Science Fiction"), Some(MediaGenre::SciFi));
+        assert_eq!(MediaGenre::from_name("sci-fi"), Some(MediaGenre::SciFi));
+        assert_eq!(
+            MediaGenre::from_name("Action & Adventure"),
+            Some(MediaGenre::Action)
+        );
+        assert_eq!(
+            MediaGenre::from_name("Sci-Fi & Fantasy"),
+            Some(MediaGenre::Fantasy)
+        );
+        assert_eq!(MediaGenre::from_name("unknown-tag"), None);
+
+        let scifi_movie = dummy_item_with_genres(&["Science Fiction", "Drama"], false);
+        assert!(MediaGenre::All.matches_item(&scifi_movie));
+        assert!(MediaGenre::SciFi.matches_item(&scifi_movie));
+        assert!(MediaGenre::Drama.matches_item(&scifi_movie));
+        assert!(!MediaGenre::Horror.matches_item(&scifi_movie));
+
+        let tv_hybrid = dummy_item_with_genres(&["Action & Adventure", "Sci-Fi & Fantasy"], false);
+        assert!(MediaGenre::Action.matches_item(&tv_hybrid));
+        assert!(MediaGenre::Adventure.matches_item(&tv_hybrid));
+        assert!(MediaGenre::Fantasy.matches_item(&tv_hybrid));
+        assert!(MediaGenre::SciFi.matches_item(&tv_hybrid));
+        assert!(!MediaGenre::Comedy.matches_item(&tv_hybrid));
+
+        let anime_item = dummy_item_with_genres(&["Fantasy"], true);
+        assert!(MediaGenre::Animation.matches_item(&anime_item));
+        assert!(MediaGenre::Fantasy.matches_item(&anime_item));
+        assert!(!MediaGenre::Horror.matches_item(&anime_item));
     }
 }

@@ -3,10 +3,10 @@ use crate::db::{
     save_discover_cache_at_path,
 };
 use crate::imdb::{
-    fetch_jikan_anime_details, fetch_tvmaze_details, fetch_wikipedia_synopsis, round_one_decimal,
-    ImdbClient,
+    fetch_jikan_anime_details, fetch_jikan_discover_by_genre, fetch_jikan_search,
+    fetch_tvmaze_details, fetch_wikipedia_synopsis, round_one_decimal, ImdbClient,
 };
-use crate::models::{AppEvent, MediaCategory, MediaItem, PaginatedResults};
+use crate::models::{AppEvent, MediaCategory, MediaGenre, MediaItem, PaginatedResults};
 use crate::tmdb::{install_rustls_provider, TmdbClient};
 use crate::trailer_player::{
     fetch_keyless_youtube_trailer, playable_trailer_video_id, supports_inline_trailer,
@@ -86,49 +86,218 @@ impl MediaService {
         self.imdb.download_and_sync_ratings(db_path).await
     }
 
-    /// Native Discover via IMDb Suggestion JSON + `imdb_ratings` dataset; falls back to TMDB only if IMDb fails/empty AND TMDB key is set.
+    /// Native Discover via IMDb Suggestion JSON + `imdb_ratings` dataset (and Jikan for genre-filtered Anime);
+    /// falls back to TMDB only if primary fails/empty AND TMDB key is set.
     /// Persists successful feeds into SQLite `discover_cache` and falls back to cached titles on slow/offline errors.
+    #[allow(dead_code)]
     pub async fn discover(
         &self,
         category: MediaCategory,
+        genre: MediaGenre,
         page: u32,
         tmdb_api_key: &str,
         db_path: &Path,
     ) -> Result<PaginatedResults, String> {
-        let live_result = match self.imdb.fetch_discover(category, page, db_path).await {
-            Ok(mut res) if !res.items.is_empty() => {
-                hydrate_items_from_ratings_db(&mut res.items, db_path);
-                Ok(res)
-            }
-            Ok(empty_res) => {
-                if !tmdb_api_key.trim().is_empty() {
-                    match self.tmdb.discover(tmdb_api_key, category, page).await {
-                        Ok(mut tmdb_res) => {
-                            hydrate_items_from_ratings_db(&mut tmdb_res.items, db_path);
-                            Ok(tmdb_res)
-                        }
-                        Err(err) => Err(err),
+        self.discover_with_genre(category, genre, page, tmdb_api_key, db_path)
+            .await
+    }
+
+    pub async fn discover_with_genre(
+        &self,
+        category: MediaCategory,
+        genre: MediaGenre,
+        page: u32,
+        tmdb_api_key: &str,
+        db_path: &Path,
+    ) -> Result<PaginatedResults, String> {
+        let mut live_result: Option<Result<PaginatedResults, String>> = None;
+
+        // Jikan keyless genre discovery for Anime when a MAL genre ID is available
+        if category == MediaCategory::Anime && genre != MediaGenre::All {
+            if let Some(mal_id) = genre.jikan_mal_id() {
+                if let Ok(mut jikan_res) =
+                    fetch_jikan_discover_by_genre(self.imdb.http_client(), mal_id, page).await
+                {
+                    if !jikan_res.items.is_empty() {
+                        self.resolve_missing_imdb_ids(&mut jikan_res.items).await;
+                        hydrate_items_from_ratings_db(&mut jikan_res.items, db_path);
+                        live_result = Some(Ok(jikan_res));
                     }
-                } else {
-                    Ok(empty_res)
                 }
             }
-            Err(err) => {
-                if !tmdb_api_key.trim().is_empty() {
-                    match self.tmdb.discover(tmdb_api_key, category, page).await {
-                        Ok(mut tmdb_res) => {
-                            hydrate_items_from_ratings_db(&mut tmdb_res.items, db_path);
-                            Ok(tmdb_res)
-                        }
-                        Err(tmdb_err) => Err(tmdb_err),
-                    }
-                } else {
-                    Err(err)
+        }
+
+        let live_result = match live_result {
+            Some(res) => res,
+            None => match self
+                .imdb
+                .fetch_discover_with_genre(category, genre, page, db_path)
+                .await
+            {
+                Ok(mut res) if !res.items.is_empty() => {
+                    hydrate_items_from_ratings_db(&mut res.items, db_path);
+                    Ok(res)
                 }
-            }
+                Ok(empty_res) => {
+                    if !tmdb_api_key.trim().is_empty() {
+                        match self
+                            .tmdb
+                            .discover_with_genre(tmdb_api_key, category, genre, page)
+                            .await
+                        {
+                            Ok(mut tmdb_res) => {
+                                hydrate_items_from_ratings_db(&mut tmdb_res.items, db_path);
+                                Ok(tmdb_res)
+                            }
+                            Err(err) => Err(err),
+                        }
+                    } else {
+                        Ok(empty_res)
+                    }
+                }
+                Err(err) => {
+                    if !tmdb_api_key.trim().is_empty() {
+                        match self
+                            .tmdb
+                            .discover_with_genre(tmdb_api_key, category, genre, page)
+                            .await
+                        {
+                            Ok(mut tmdb_res) => {
+                                hydrate_items_from_ratings_db(&mut tmdb_res.items, db_path);
+                                Ok(tmdb_res)
+                            }
+                            Err(tmdb_err) => Err(tmdb_err),
+                        }
+                    } else {
+                        Err(err)
+                    }
+                }
+            },
         };
 
-        finalize_discover_with_cache(live_result, category, page, db_path).await
+        finalize_discover_with_cache(live_result, category, genre, page, db_path).await
+    }
+
+    async fn resolve_missing_imdb_ids(&self, items: &mut [MediaItem]) {
+        let mut handles = Vec::new();
+        for (idx, item) in items.iter().enumerate() {
+            if item.imdb_id.trim().is_empty() && !item.title.trim().is_empty() {
+                let imdb = self.imdb.clone();
+                let title = item.title.clone();
+                let year = item.release_year.clone();
+                let is_series = item.media_type == "tv";
+                handles.push(tokio::spawn(async move {
+                    let resolved = imdb
+                        .resolve_imdb_id_by_title(&title, &year, is_series)
+                        .await;
+                    (idx, resolved)
+                }));
+            }
+        }
+        for handle in handles {
+            if let Ok((idx, Some(imdb_id))) = handle.await {
+                if let Some(item) = items.get_mut(idx) {
+                    item.imdb_id = imdb_id;
+                }
+            }
+        }
+    }
+
+    async fn enrich_missing_genres_and_filter(
+        &self,
+        mut items: Vec<MediaItem>,
+        category: MediaCategory,
+        genre: MediaGenre,
+        db_path: &Path,
+    ) -> Vec<MediaItem> {
+        if genre == MediaGenre::All {
+            return items;
+        }
+
+        // 1. Check saved SQLite library entries first
+        for item in &mut items {
+            if item.genres.is_empty() {
+                if let Some(saved) = load_library_item_at_path(
+                    db_path,
+                    &item.imdb_id,
+                    item.tmdb_id,
+                    &item.media_type,
+                ) {
+                    if !saved.genres.is_empty() {
+                        item.genres = saved.genres;
+                    }
+                }
+            }
+        }
+
+        // 2. Concurrently enrich genres for top candidates that still have empty genres
+        let mut handles = Vec::new();
+        let mut enriched_count = 0usize;
+        for (idx, item) in items.iter().enumerate() {
+            if !item.genres.is_empty() || enriched_count >= 10 {
+                continue;
+            }
+            enriched_count += 1;
+            let imdb = self.imdb.clone();
+            let title = item.title.clone();
+            let year = item.release_year.clone();
+            let imdb_id = item.imdb_id.clone();
+            let is_anime = item.is_anime || category == MediaCategory::Anime;
+            let is_tv = item.media_type == "tv";
+            handles.push(tokio::spawn(async move {
+                let mut found_genres: Vec<String> = Vec::new();
+                let mut found_anime = is_anime;
+                if is_anime {
+                    if let Some(jikan) =
+                        fetch_jikan_anime_details(imdb.http_client(), &title, &year).await
+                    {
+                        found_genres = jikan.genres;
+                        found_anime = true;
+                    }
+                } else if is_tv {
+                    if let Some(tvm) =
+                        fetch_tvmaze_details(imdb.http_client(), &imdb_id, &title).await
+                    {
+                        found_genres = tvm.genres;
+                    }
+                }
+                if found_genres.is_empty() && imdb_id.trim().starts_with("tt") {
+                    if let Some(json_ld) = imdb.fetch_imdb_json_ld_details(&imdb_id).await {
+                        found_genres = json_ld.genres;
+                        found_anime = found_anime || json_ld.is_anime;
+                    }
+                }
+                (idx, found_genres, found_anime)
+            }));
+        }
+
+        for handle in handles {
+            if let Ok((idx, found_genres, found_anime)) = handle.await {
+                if let Some(item) = items.get_mut(idx) {
+                    if item.genres.is_empty() && !found_genres.is_empty() {
+                        item.genres = found_genres;
+                    }
+                    item.is_anime = item.is_anime || found_anime;
+                }
+            }
+        }
+
+        items.retain(|item| genre.matches_item(item));
+        items
+    }
+
+    pub async fn search_with_genre(
+        &self,
+        query: &str,
+        category: MediaCategory,
+        genre: MediaGenre,
+        page: u32,
+        omdb_api_key: &str,
+        tmdb_api_key: &str,
+        db_path: &Path,
+    ) -> Result<PaginatedResults, String> {
+        self.search(query, category, genre, page, omdb_api_key, tmdb_api_key, db_path)
+            .await
     }
 
     /// Search IMDb Suggestion JSON + `imdb_ratings` first (with optional OMDb), falling back to TMDB only if IMDb fails or returns zero results.
@@ -136,17 +305,16 @@ impl MediaService {
         &self,
         query: &str,
         category: MediaCategory,
+        genre: MediaGenre,
         page: u32,
         omdb_api_key: &str,
         tmdb_api_key: &str,
         db_path: &Path,
     ) -> Result<PaginatedResults, String> {
-        let imdb_res = self.imdb.search(query, category, page, omdb_api_key).await;
-
-        match imdb_res {
-            Ok(mut res) if !res.items.is_empty() => {
-                hydrate_items_from_ratings_db(&mut res.items, db_path);
-                Ok(res)
+        let mut res = match self.imdb.search(query, category, page, omdb_api_key).await {
+            Ok(mut r) if !r.items.is_empty() => {
+                hydrate_items_from_ratings_db(&mut r.items, db_path);
+                Ok(r)
             }
             Ok(empty_res) => {
                 if !tmdb_api_key.trim().is_empty() {
@@ -173,7 +341,51 @@ impl MediaService {
                     Err(err)
                 }
             }
+        }?;
+
+        if genre == MediaGenre::All {
+            return Ok(res);
         }
+
+        // For Anime or All when a genre filter is active, supplement with Jikan search (already genre-tagged)
+        if matches!(category, MediaCategory::Anime | MediaCategory::All) && page <= 1 {
+            if let Ok(mut jikan_items) =
+                fetch_jikan_search(self.imdb.http_client(), query, genre.jikan_mal_id()).await
+            {
+                if !jikan_items.is_empty() {
+                    self.resolve_missing_imdb_ids(&mut jikan_items).await;
+                    hydrate_items_from_ratings_db(&mut jikan_items, db_path);
+                    for ji in jikan_items {
+                        let key = ji.unique_key();
+                        if !res.items.iter().any(|it| it.unique_key() == key) {
+                            res.items.push(ji);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Secondary "{query} {genre.label()}" IMDb suggestion query if candidate pool is small
+        if res.items.len() < 4 && page <= 1 {
+            let combined_q = format!("{} {}", query.trim(), genre.label());
+            if let Ok(extra) = self.imdb.fetch_suggestion_items(&combined_q, category).await {
+                for mut item in extra {
+                    if item.genres.is_empty() {
+                        item.genres.push(genre.label().to_string());
+                    }
+                    let key = item.unique_key();
+                    if !res.items.iter().any(|it| it.unique_key() == key) {
+                        res.items.push(item);
+                    }
+                }
+                hydrate_items_from_ratings_db(&mut res.items, db_path);
+            }
+        }
+
+        res.items = self
+            .enrich_missing_genres_and_filter(res.items, category, genre, db_path)
+            .await;
+        Ok(res)
     }
 
     /// Live autocomplete via IMDb Suggestion JSON + `imdb_ratings` first, falling back to TMDB only if needed.
@@ -181,32 +393,42 @@ impl MediaService {
         &self,
         query: &str,
         category: MediaCategory,
+        genre: MediaGenre,
         tmdb_api_key: &str,
         db_path: &Path,
     ) -> Result<Vec<MediaItem>, String> {
-        match self.imdb.autocomplete(query, category).await {
+        let mut items = match self.imdb.autocomplete(query, category).await {
             Ok(mut items) if !items.is_empty() => {
                 hydrate_items_from_ratings_db(&mut items, db_path);
-                Ok(items)
+                items
             }
             Ok(empty) => {
                 if !tmdb_api_key.trim().is_empty() {
                     self.tmdb
                         .autocomplete(tmdb_api_key, query, category)
                         .await
-                        .or(Ok(empty))
+                        .unwrap_or(empty)
                 } else {
-                    Ok(empty)
+                    empty
                 }
             }
             Err(err) => {
                 if !tmdb_api_key.trim().is_empty() {
-                    self.tmdb.autocomplete(tmdb_api_key, query, category).await
+                    self.tmdb.autocomplete(tmdb_api_key, query, category).await?
                 } else {
-                    Err(err)
+                    return Err(err);
                 }
             }
+        };
+
+        if genre != MediaGenre::All {
+            items = self
+                .enrich_missing_genres_and_filter(items, category, genre, db_path)
+                .await;
+            items.truncate(8);
         }
+
+        Ok(items)
     }
 
     /// Always resolve `imdb_id` first, preserve saved library fields, apply `imdb_ratings` dataset
@@ -329,6 +551,9 @@ impl MediaService {
         }
 
         if enriched_early {
+            if !supports_inline_trailer(&current) {
+                current.trailer_url = None;
+            }
             let _ = tx.send(AppEvent::DetailsLoaded {
                 req_id,
                 is_final: false,
@@ -359,7 +584,7 @@ impl MediaService {
             }
         }
 
-        // 5b. Keyless YouTube trailer lookup for Movies (runs even with zero API keys configured)
+        // 5b. Keyless YouTube trailer lookup strictly for Movies only (never Web Series or Anime)
         if supports_inline_trailer(&current) && playable_trailer_video_id(&current).is_none() {
             if let Some(yt_url) = fetch_keyless_youtube_trailer(
                 self.imdb.http_client(),
@@ -370,6 +595,9 @@ impl MediaService {
             {
                 current.trailer_url = Some(yt_url);
             }
+        }
+        if !supports_inline_trailer(&current) {
+            current.trailer_url = None;
         }
 
         // 6. Emit final enriched item (with synopsis, genres, runtime, and Movie trailer if available)
@@ -385,11 +613,12 @@ impl MediaService {
 async fn load_discover_cache_async(
     db_path: &Path,
     category: MediaCategory,
+    genre: MediaGenre,
     page: u32,
 ) -> Option<Vec<MediaItem>> {
     let db_path_owned = db_path.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        load_discover_cache_at_path(&db_path_owned, category, page)
+        load_discover_cache_at_path(&db_path_owned, category, genre, page)
             .ok()
             .flatten()
     })
@@ -401,6 +630,7 @@ async fn load_discover_cache_async(
 pub(crate) async fn finalize_discover_with_cache(
     live_result: Result<PaginatedResults, String>,
     category: MediaCategory,
+    genre: MediaGenre,
     page: u32,
     db_path: &Path,
 ) -> Result<PaginatedResults, String> {
@@ -409,15 +639,20 @@ pub(crate) async fn finalize_discover_with_cache(
             let db_path_owned = db_path.to_path_buf();
             let items_to_cache = res.items.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                let _ =
-                    save_discover_cache_at_path(&db_path_owned, category, page, &items_to_cache);
+                let _ = save_discover_cache_at_path(
+                    &db_path_owned,
+                    category,
+                    genre,
+                    page,
+                    &items_to_cache,
+                );
             })
             .await;
             Ok(res)
         }
         Ok(empty_res) => {
             if let Some(mut cached_items) =
-                load_discover_cache_async(db_path, category, page).await
+                load_discover_cache_async(db_path, category, genre, page).await
             {
                 hydrate_items_from_ratings_db(&mut cached_items, db_path);
                 return Ok(PaginatedResults {
@@ -430,7 +665,7 @@ pub(crate) async fn finalize_discover_with_cache(
         }
         Err(err) => {
             if let Some(mut cached_items) =
-                load_discover_cache_async(db_path, category, page).await
+                load_discover_cache_async(db_path, category, genre, page).await
             {
                 hydrate_items_from_ratings_db(&mut cached_items, db_path);
                 return Ok(PaginatedResults {
@@ -532,7 +767,10 @@ pub fn fill_missing_imdb_details(target: &mut MediaItem, fallback: &MediaItem) {
     if target.imdb_rating <= 0.0 && fallback.imdb_rating > 0.0 {
         target.imdb_rating = fallback.imdb_rating;
     }
-    if target.genres.is_empty() && !fallback.genres.is_empty() {
+    if (target.genres.is_empty()
+        || (target.genres.len() == 1 && fallback.genres.len() > 1))
+        && !fallback.genres.is_empty()
+    {
         target.genres = fallback.genres.clone();
     }
     if target.runtime <= 0 && fallback.runtime > 0 {
@@ -848,6 +1086,7 @@ mod tests {
         let err_empty = finalize_discover_with_cache(
             Err(timeout_msg.to_string()),
             MediaCategory::Movies,
+            MediaGenre::All,
             1,
             &tmp_db,
         )
@@ -886,15 +1125,22 @@ mod tests {
             page: 1,
             total_pages: 3,
         });
-        let saved = finalize_discover_with_cache(live_ok, MediaCategory::Movies, 1, &tmp_db)
-            .await
-            .expect("live discover should succeed");
+        let saved = finalize_discover_with_cache(
+            live_ok,
+            MediaCategory::Movies,
+            MediaGenre::All,
+            1,
+            &tmp_db,
+        )
+        .await
+        .expect("live discover should succeed");
         assert_eq!(saved.items, sample);
 
         // Subsequent offline/timeout failure returns cached items instead of surfacing error banner
         let cached = finalize_discover_with_cache(
             Err(timeout_msg.to_string()),
             MediaCategory::Movies,
+            MediaGenre::All,
             1,
             &tmp_db,
         )

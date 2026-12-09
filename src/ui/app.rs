@@ -3,7 +3,8 @@ use crate::db::{Database, LibraryStatusIndex};
 use crate::image_cache::ImageCache;
 use crate::media_service::{hydrate_items_from_ratings_db, MediaService};
 use crate::models::{
-    format_timestamp, AppEvent, LibraryEntry, LibrarySort, MediaCategory, MediaItem, WatchStatus,
+    format_timestamp, AppEvent, LibraryEntry, LibrarySort, MediaCategory, MediaGenre, MediaItem,
+    WatchStatus,
 };
 use crate::ui::details_modal::{
     render_details_view, DetailsViewAction, DetailsViewState,
@@ -45,6 +46,7 @@ pub struct CineVaultApp {
 
     active_tab: ActiveTab,
     category: MediaCategory,
+    pub selected_genre: MediaGenre,
 
     // Discover / Global search state
     search_input: String,
@@ -76,6 +78,8 @@ pub struct CineVaultApp {
 
     // Inline details page & modals
     active_details: Option<DetailsViewState>,
+    details_exit_started: Option<std::time::Instant>,
+    trailer_fullscreen_owned: bool,
     details_req_id: u64,
     settings_modal: Option<SettingsModalState>,
 
@@ -136,6 +140,7 @@ impl CineVaultApp {
             rx,
             active_tab: ActiveTab::Discover,
             category: MediaCategory::All,
+            selected_genre: MediaGenre::All,
             search_input: String::new(),
             active_search_query: String::new(),
             debounce_deadline: None,
@@ -159,6 +164,8 @@ impl CineVaultApp {
             library_search_query: String::new(),
             library_sort: LibrarySort::DateAdded,
             active_details: None,
+            details_exit_started: None,
+            trailer_fullscreen_owned: false,
             details_req_id: 0,
             settings_modal: None,
             toast: None,
@@ -288,6 +295,7 @@ impl CineVaultApp {
         let omdb_key = self.config.omdb_api_key.clone();
         let db_path = self.config.db_path.clone();
         let category = self.category;
+        let genre = self.selected_genre;
         let query = self.active_search_query.trim().to_string();
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
@@ -302,7 +310,9 @@ impl CineVaultApp {
 
         self.runtime.spawn(async move {
             if query.is_empty() {
-                let result = service.discover(category, page, &tmdb_key, &db_path).await;
+                let result = service
+                    .discover_with_genre(category, genre, page, &tmdb_key, &db_path)
+                    .await;
                 let _ = tx.send(AppEvent::DiscoverLoaded {
                     req_id,
                     append,
@@ -310,7 +320,7 @@ impl CineVaultApp {
                 });
             } else {
                 let result = service
-                    .search(&query, category, page, &omdb_key, &tmdb_key, &db_path)
+                    .search_with_genre(&query, category, genre, page, &omdb_key, &tmdb_key, &db_path)
                     .await;
                 let _ = tx.send(AppEvent::SearchLoaded {
                     req_id,
@@ -361,12 +371,13 @@ impl CineVaultApp {
         let tmdb_key = self.config.tmdb_api_key.clone();
         let db_path = self.config.db_path.clone();
         let category = self.category;
+        let genre = self.selected_genre;
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
 
         self.runtime.spawn(async move {
             let result = service
-                .autocomplete(&query, category, &tmdb_key, &db_path)
+                .autocomplete(&query, category, genre, &tmdb_key, &db_path)
                 .await;
             let _ = tx.send(AppEvent::AutocompleteLoaded {
                 req_id,
@@ -380,11 +391,13 @@ impl CineVaultApp {
     fn close_active_details(&mut self) {
         if let Some(mut details) = self.active_details.take() {
             details.close_trailer();
+            self.details_exit_started = Some(Instant::now());
         }
     }
 
     fn open_details(&mut self, ctx: &egui::Context, item: MediaItem) {
         self.close_active_details();
+        self.details_exit_started = None;
         let existing = self.db.as_ref().and_then(|db| {
             db.get_by_identity(&item.imdb_id, item.tmdb_id, &item.media_type)
                 .ok()
@@ -916,12 +929,37 @@ impl CineVaultApp {
                         if theme::pill_button(ui, cat.label(), selected).clicked() {
                             self.category = cat;
                             self.active_tab = ActiveTab::Discover;
+                            self.discover_page = 1;
+                            self.discover_items.clear();
                             self.close_active_details();
                             self.autocomplete_visible = false;
                             self.start_discover_or_search(&ctx, 1, false);
                         }
                     }
                 });
+
+                // Row 3: Genre filter pills (Discover grid)
+                if self.active_tab == ActiveTab::Discover && self.active_details.is_none() {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Genre:")
+                                .size(12.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        for genre in MediaGenre::ALL {
+                            let selected = self.selected_genre == genre;
+                            if theme::pill_button(ui, genre.label(), selected).clicked() {
+                                self.selected_genre = genre;
+                                self.active_tab = ActiveTab::Discover;
+                                self.discover_page = 1;
+                                self.discover_items.clear();
+                                self.autocomplete_visible = false;
+                                self.start_discover_or_search(&ctx, 1, false);
+                            }
+                        }
+                    });
+                }
             });
 
         (search_box_rect, search_active)
@@ -1109,13 +1147,26 @@ impl eframe::App for CineVaultApp {
         self.drain_events(&ctx);
         self.process_debounce(&ctx);
 
-        let (search_rect, search_active) = self.render_top_bar(ui);
-        self.render_status_bar(ui);
+        let is_trailer_fullscreen = self
+            .active_details
+            .as_ref()
+            .is_some_and(|d| d.trailer_fullscreen);
+        let (search_rect, search_active) = if is_trailer_fullscreen {
+            (None, false)
+        } else {
+            let top = self.render_top_bar(ui);
+            self.render_status_bar(ui);
+            top
+        };
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG_WINDOW)
+                    .fill(if is_trailer_fullscreen {
+                        Color32::BLACK
+                    } else {
+                        theme::BG_WINDOW
+                    })
                     .inner_margin(if self.active_details.is_some() {
                         Margin::ZERO
                     } else {
@@ -1131,9 +1182,9 @@ impl eframe::App for CineVaultApp {
                     let allow_escape = self.settings_modal.is_none()
                         && !self.autocomplete_visible
                         && !search_active;
-                    let webview_frame = if self.settings_modal.is_some()
-                        || details_state.is_trailer_suppressed()
-                    {
+                    let allow_webview =
+                        self.settings_modal.is_none() && !details_state.is_trailer_suppressed();
+                    let webview_frame = if !allow_webview {
                         if details_state.is_trailer_suppressed() {
                             details_state.banner_video_enabled = false;
                         }
@@ -1235,15 +1286,41 @@ impl eframe::App for CineVaultApp {
                                     self.set_toast(message, false);
                                 }
                             }
+                            DetailsViewAction::BrowseGenre(genre) => {
+                                keep_open = false;
+                                self.active_tab = ActiveTab::Discover;
+                                self.selected_genre = genre;
+                                self.discover_page = 1;
+                                self.discover_items.clear();
+                                self.autocomplete_visible = false;
+                                self.start_discover_or_search(&ctx, 1, false);
+                            }
                         }
                     }
 
                     if keep_open {
+                        if details_state.trailer_fullscreen {
+                            self.trailer_fullscreen_owned = true;
+                        } else if self.trailer_fullscreen_owned {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                            self.trailer_fullscreen_owned = false;
+                        }
                         self.active_details = Some(details_state);
                     } else {
+                        if self.trailer_fullscreen_owned || details_state.trailer_fullscreen {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                            self.trailer_fullscreen_owned = false;
+                        }
                         details_state.close_trailer();
+                        self.details_exit_started = Some(Instant::now());
+                        ctx.request_repaint();
                     }
                     return;
+                }
+
+                if self.trailer_fullscreen_owned {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                    self.trailer_fullscreen_owned = false;
                 }
 
                 match self.active_tab {
@@ -1252,6 +1329,7 @@ impl eframe::App for CineVaultApp {
                             ui,
                             DiscoverViewState {
                                 category: self.category,
+                                selected_genre: self.selected_genre,
                                 active_query: &self.active_search_query,
                                 items: &self.discover_items,
                                 page: self.discover_page,
@@ -1269,6 +1347,12 @@ impl eframe::App for CineVaultApp {
                         if let Some(act) = act {
                             match act {
                                 DiscoverUiAction::Refresh => {
+                                    self.start_discover_or_search(&ctx, 1, false);
+                                }
+                                DiscoverUiAction::ClearGenre => {
+                                    self.selected_genre = MediaGenre::All;
+                                    self.discover_page = 1;
+                                    self.discover_items.clear();
                                     self.start_discover_or_search(&ctx, 1, false);
                                 }
                                 DiscoverUiAction::LoadMore => {
@@ -1425,6 +1509,29 @@ impl eframe::App for CineVaultApp {
                         }
                     }
                 }
+
+                if let Some(started) = self.details_exit_started {
+                    let exit_t = (Instant::now()
+                        .saturating_duration_since(started)
+                        .as_secs_f32()
+                        / 0.15)
+                        .clamp(0.0, 1.0);
+                    if exit_t >= 1.0 {
+                        self.details_exit_started = None;
+                    } else {
+                        let alpha = ((1.0 - theme::ease_out_cubic(exit_t)) * 220.0).round() as u8;
+                        if alpha > 0 {
+                            let scrim = Color32::from_rgba_unmultiplied(
+                                theme::BG_WINDOW.r(),
+                                theme::BG_WINDOW.g(),
+                                theme::BG_WINDOW.b(),
+                                alpha,
+                            );
+                            ui.painter().rect_filled(ui.clip_rect(), 0.0, scrim);
+                        }
+                        ctx.request_repaint();
+                    }
+                }
             });
 
         // Floating autocomplete popup over content
@@ -1473,14 +1580,17 @@ impl eframe::App for CineVaultApp {
                         tmdb_api_key,
                         omdb_api_key,
                         region,
+                        developer_mode,
                     } => {
                         let old_tmdb = self.config.tmdb_api_key.clone();
                         let old_omdb = self.config.omdb_api_key.clone();
                         let old_region = self.config.region.clone();
-                        match self
-                            .config
-                            .save_settings(&tmdb_api_key, &omdb_api_key, &region)
-                        {
+                        match self.config.save_settings(
+                            &tmdb_api_key,
+                            &omdb_api_key,
+                            &region,
+                            developer_mode,
+                        ) {
                             Ok(()) => {
                                 keep_open = false;
                                 self.set_toast(

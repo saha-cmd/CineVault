@@ -30,6 +30,8 @@ pub enum TrailerIpcEvent {
     Pip,
     Hide,
     OpenYoutube,
+    Fullscreen,
+    ExitFullscreen,
 }
 
 impl TrailerIpcEvent {
@@ -43,6 +45,8 @@ impl TrailerIpcEvent {
             "pip" => Some(Self::Pip),
             "hide" => Some(Self::Hide),
             "open_youtube" => Some(Self::OpenYoutube),
+            "fullscreen" => Some(Self::Fullscreen),
+            "exit_fullscreen" => Some(Self::ExitFullscreen),
             _ => None,
         }
     }
@@ -187,6 +191,9 @@ pub fn supports_inline_trailer(item: &crate::models::MediaItem) -> bool {
 /// only if a directly playable watch/short/embed trailer exists. Treats `None`, empty strings,
 /// and generic YouTube search URLs as `None`.
 pub fn playable_trailer_video_id(item: &crate::models::MediaItem) -> Option<String> {
+    if !supports_inline_trailer(item) {
+        return None;
+    }
     item.trailer_url
         .as_deref()
         .and_then(extract_youtube_video_id)
@@ -457,6 +464,14 @@ pub fn build_embed_html_with_stage(
     border: none;
     background: #000000;
   }}
+  #hero-stage.mode-fullscreen {{
+    border-radius: 0;
+    border: none;
+    background: #000000;
+  }}
+  #hero-stage.mode-fullscreen #video-layer {{
+    background: #000000;
+  }}
   #video-layer {{
     position: absolute;
     inset: 0;
@@ -484,6 +499,11 @@ pub fn build_embed_html_with_stage(
     transform: none !important;
     pointer-events: none !important;
   }}
+  #hero-stage.mode-fullscreen #yt-player {{
+    transform: translate(-50%, -50%) !important;
+    object-fit: contain;
+    pointer-events: none !important;
+  }}
   #video-veil {{
     position: absolute;
     inset: 0;
@@ -502,7 +522,12 @@ pub fn build_embed_html_with_stage(
   }}
   #hero-stage.mode-pip #scrim-layer,
   #hero-stage.mode-pip #hud-layer,
-  #hero-stage.mode-pip #scrubber-bar {{
+  #hero-stage.mode-pip #scrubber-bar,
+  #hero-stage.mode-pip #btn-fullscreen,
+  #hero-stage.mode-fullscreen #scrim-layer,
+  #hero-stage.mode-fullscreen #hud-layer,
+  #hero-stage.mode-fullscreen #scrubber-bar,
+  #hero-stage.mode-fullscreen #btn-fullscreen {{
     display: none;
   }}
   #hud-layer {{
@@ -750,6 +775,97 @@ pub fn build_embed_html_with_stage(
     padding: 3px 8px;
     cursor: pointer;
   }}
+  #btn-fullscreen {{
+    position: absolute;
+    top: 16px;
+    right: 16px;
+    z-index: 6;
+    height: 30px;
+    padding: 0 13px;
+    border-radius: 999px;
+    background: rgba(15, 20, 30, 0.68);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    color: #F8FAFC;
+    font-size: 12.5px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background 140ms ease, border-color 140ms ease, color 140ms ease, transform 140ms ease;
+  }}
+  #btn-fullscreen:hover {{
+    background: rgba(99, 102, 241, 0.32);
+    border-color: #818CF8;
+    color: #FFFFFF;
+    transform: translateY(-1px);
+  }}
+  #btn-exit-fullscreen {{
+    display: none;
+    position: absolute;
+    top: 18px;
+    right: 20px;
+    z-index: 7;
+    height: 32px;
+    padding: 0 14px;
+    border-radius: 999px;
+    background: rgba(15, 20, 30, 0.74);
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    color: #F8FAFC;
+    font-size: 12.5px;
+    font-weight: 600;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    opacity: 0.75;
+    transition: opacity 150ms ease, background 140ms ease, border-color 140ms ease, color 140ms ease;
+  }}
+  #hero-stage.mode-fullscreen #btn-exit-fullscreen {{
+    display: inline-flex;
+  }}
+  #hero-stage.mode-fullscreen:hover #btn-exit-fullscreen,
+  #btn-exit-fullscreen:hover {{
+    opacity: 1;
+  }}
+  #btn-exit-fullscreen:hover {{
+    background: rgba(99, 102, 241, 0.36);
+    border-color: #818CF8;
+    color: #FFFFFF;
+  }}
+  #fullscreen-controls {{
+    display: none;
+    position: absolute;
+    left: 24px;
+    right: 24px;
+    bottom: 20px;
+    z-index: 7;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 14px;
+    border-radius: 12px;
+    background: rgba(11, 15, 23, 0.78);
+    border: 1px solid rgba(148, 163, 184, 0.24);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    opacity: 0;
+    transition: opacity 160ms ease;
+  }}
+  #hero-stage.mode-fullscreen #fullscreen-controls {{
+    display: flex;
+  }}
+  #hero-stage.mode-fullscreen:hover #fullscreen-controls,
+  #fullscreen-controls:hover {{
+    opacity: 1;
+  }}
+  #fullscreen-controls .scrub-track {{
+    flex: 1;
+    width: auto;
+    height: 6px;
+  }}
 </style>
 </head>
 <body>
@@ -777,11 +893,21 @@ pub fn build_embed_html_with_stage(
       </div>
     </div>
   </div>
+  <button id="btn-fullscreen" type="button" aria-label="Watch Trailer" title="Watch Trailer in Fullscreen" onclick="postIpc('fullscreen')">Watch Trailer</button>
+  <button id="btn-exit-fullscreen" type="button" aria-label="Exit Fullscreen" title="Exit Fullscreen (Esc)" onclick="postIpc('exit_fullscreen')">✕ Exit Fullscreen</button>
   <div id="scrubber-bar">
     <div id="scrub-track" class="scrub-track" onpointerdown="startScrub(event, this)">
       <div id="scrub-fill" class="scrub-fill"></div>
     </div>
     <span id="time-readout" class="time-readout">0:00 / 0:00</span>
+  </div>
+  <div id="fullscreen-controls">
+    <button id="fs-btn-play" class="icon-ctrl" type="button" aria-label="Pause trailer" title="Pause trailer" onclick="togglePlay()"><svg viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg></button>
+    <button id="fs-btn-mute" class="{mute_class}" type="button" aria-label="{mute_label}" title="{mute_label}" onclick="toggleMute()">{mute_svg}</button>
+    <div id="fs-scrub-track" class="scrub-track" onpointerdown="startScrub(event, this)">
+      <div id="fs-scrub-fill" class="scrub-fill"></div>
+    </div>
+    <span id="fs-time-readout" class="time-readout">0:00 / 0:00</span>
   </div>
   <div id="pip-controls">
     <button id="pip-btn-play" class="pip-mini-btn" onclick="togglePlay()">⏸</button>
@@ -817,6 +943,13 @@ pub fn build_embed_html_with_stage(
     }}
     const w = stage.clientWidth || window.innerWidth || 1280;
     const h = stage.clientHeight || window.innerHeight || 344;
+    if (stageMode === 'fullscreen') {{
+      const containW = Math.min(w, h * 16 / 9);
+      const containH = containW * 9 / 16;
+      el.style.width = containW.toFixed(1) + 'px';
+      el.style.height = containH.toFixed(1) + 'px';
+      return;
+    }}
     const coverW = Math.max(w, h * 16 / 9);
     const coverH = coverW * 9 / 16;
     el.style.width = coverW.toFixed(1) + 'px';
@@ -824,12 +957,26 @@ pub fn build_embed_html_with_stage(
   }}
 
   window.setStageMode = function(mode) {{
-    stageMode = mode === 'pip' ? 'pip' : 'hero';
+    stageMode = mode === 'pip' ? 'pip' : (mode === 'fullscreen' ? 'fullscreen' : 'hero');
     const stage = document.getElementById('hero-stage');
     if (stage) {{
       stage.className = 'mode-' + stageMode;
     }}
     fitCoverVideo();
+  }};
+
+  window.setMuted = function(muted) {{
+    isMuted = !!muted;
+    if (player) {{
+      try {{
+        if (isMuted && typeof player.mute === 'function') {{
+          player.mute();
+        }} else if (!isMuted && typeof player.unMute === 'function') {{
+          player.unMute();
+        }}
+      }} catch (_) {{}}
+    }}
+    syncMuteUi();
   }};
 
   const SVG_UNMUTE = '<svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>';
@@ -838,25 +985,29 @@ pub fn build_embed_html_with_stage(
   const SVG_PLAY = '<svg viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4"/></svg>';
 
   function syncMuteUi() {{
-    const btn = document.getElementById('btn-mute');
-    if (btn) {{
-      btn.className = isMuted ? 'icon-ctrl is-muted' : 'icon-ctrl';
-      const label = isMuted ? 'Unmute trailer' : 'Mute trailer';
-      btn.setAttribute('aria-label', label);
-      btn.setAttribute('title', label);
-      btn.innerHTML = isMuted ? SVG_UNMUTE : SVG_MUTE;
+    for (const id of ['btn-mute', 'fs-btn-mute']) {{
+      const btn = document.getElementById(id);
+      if (btn) {{
+        btn.className = isMuted ? 'icon-ctrl is-muted' : 'icon-ctrl';
+        const label = isMuted ? 'Unmute trailer' : 'Mute trailer';
+        btn.setAttribute('aria-label', label);
+        btn.setAttribute('title', label);
+        btn.innerHTML = isMuted ? SVG_UNMUTE : SVG_MUTE;
+      }}
     }}
     const pipBtn = document.getElementById('pip-btn-mute');
     if (pipBtn) pipBtn.textContent = isMuted ? '🔇' : '🔊';
   }}
 
   function syncPlayUi() {{
-    const btn = document.getElementById('btn-play');
-    if (btn) {{
-      const label = isPaused ? 'Play trailer' : 'Pause trailer';
-      btn.setAttribute('aria-label', label);
-      btn.setAttribute('title', label);
-      btn.innerHTML = isPaused ? SVG_PLAY : SVG_PAUSE;
+    for (const id of ['btn-play', 'fs-btn-play']) {{
+      const btn = document.getElementById(id);
+      if (btn) {{
+        const label = isPaused ? 'Play trailer' : 'Pause trailer';
+        btn.setAttribute('aria-label', label);
+        btn.setAttribute('title', label);
+        btn.innerHTML = isPaused ? SVG_PLAY : SVG_PAUSE;
+      }}
     }}
     const pipBtn = document.getElementById('pip-btn-play');
     if (pipBtn) pipBtn.textContent = isPaused ? '▶' : '⏸';
@@ -894,10 +1045,15 @@ pub fn build_embed_html_with_stage(
     const pct = dur > 0 ? Math.min(100, Math.max(0, (cur / dur) * 100)) : 0;
     const fill = document.getElementById('scrub-fill');
     if (fill) fill.style.width = pct.toFixed(2) + '%';
+    const fsFill = document.getElementById('fs-scrub-fill');
+    if (fsFill) fsFill.style.width = pct.toFixed(2) + '%';
     const pipFill = document.getElementById('pip-scrub-fill');
     if (pipFill) pipFill.style.width = pct.toFixed(2) + '%';
+    const formatted = fmtTime(cur) + ' / ' + fmtTime(dur);
     const readout = document.getElementById('time-readout');
-    if (readout) readout.textContent = fmtTime(cur) + ' / ' + fmtTime(dur);
+    if (readout) readout.textContent = formatted;
+    const fsReadout = document.getElementById('fs-time-readout');
+    if (fsReadout) fsReadout.textContent = formatted;
   }}
 
   let veilReason = 'startup';
@@ -1116,7 +1272,11 @@ pub fn build_embed_html_with_stage(
   window.addEventListener('resize', fitCoverVideo);
   document.addEventListener('keydown', (e) => {{
     if (e.key === 'Escape') {{
-      postIpc('hide');
+      if (stageMode === 'fullscreen') {{
+        postIpc('exit_fullscreen');
+      }} else {{
+        postIpc('hide');
+      }}
     }}
   }});
   fitCoverVideo();
@@ -1255,7 +1415,7 @@ fn parse_embed_target_params(target: &str) -> Option<(&str, &str, Option<&str>)>
         if let Some((k, v)) = pair.split_once('=') {
             match k {
                 "v" if is_valid_youtube_id(v) => video_id = Some(v),
-                "mode" if matches!(v, "hero" | "pip") => mode = v,
+                "mode" if matches!(v, "hero" | "pip" | "fullscreen") => mode = v,
                 "stage" if !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric()) => {
                     stage_id = Some(v)
                 }
@@ -1338,7 +1498,11 @@ impl InlineTrailerPlayer {
 
         let port = ensure_embed_server()?;
         let stage_id = register_hero_stage(meta);
-        let mode_norm = if initial_mode == "pip" { "pip" } else { "hero" };
+        let mode_norm = match initial_mode {
+            "pip" => "pip",
+            "fullscreen" => "fullscreen",
+            _ => "hero",
+        };
         let embed_url = format!(
             "http://127.0.0.1:{port}/embed?v={video_id}&mode={mode_norm}&stage={stage_id}"
         );
@@ -1403,9 +1567,13 @@ impl InlineTrailerPlayer {
             || self.created_at.elapsed() >= Duration::from_millis(350)
     }
 
-    /// Switches the loopback HUD between `"hero"` (full-bleed banner stage) and `"pip"` (video-only).
+    /// Switches the loopback HUD between `"hero"`, `"pip"`, and `"fullscreen"`.
     pub fn set_stage_mode(&self, mode: &str) {
-        let mode_norm = if mode == "pip" { "pip" } else { "hero" };
+        let mode_norm = match mode {
+            "pip" => "pip",
+            "fullscreen" => "fullscreen",
+            _ => "hero",
+        };
         if self.last_mode.borrow().as_str() == mode_norm {
             return;
         }
@@ -1413,6 +1581,15 @@ impl InlineTrailerPlayer {
         if self.webview.evaluate_script(&script).is_ok() {
             *self.last_mode.borrow_mut() = mode_norm.to_string();
         }
+    }
+
+    /// Synchronizes mute/unmute state inside the live embedded YouTube player.
+    pub fn set_muted(&self, muted: bool) {
+        let script = format!(
+            "window.setMuted && window.setMuted({});",
+            if muted { "true" } else { "false" }
+        );
+        let _ = self.webview.evaluate_script(&script);
     }
 
     /// Drains any pending IPC UI actions emitted by the HTML/JS HUD controls.
@@ -1676,11 +1853,30 @@ mod tests {
             total_seasons: 21,
             total_episodes: 500,
             cast: Vec::new(),
-            trailer_url: None,
+            trailer_url: Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string()),
             watch_providers: None,
             rotten_tomatoes: None,
             metacritic_score: None,
         };
+        // Anime -> never supports or returns a playable trailer ID
+        assert!(!supports_inline_trailer(&item));
+        assert_eq!(playable_trailer_video_id(&item), None);
+
+        // Web Series -> never supports or returns a playable trailer ID
+        item.is_anime = false;
+        item.media_type = "tv".to_string();
+        assert!(!supports_inline_trailer(&item));
+        assert_eq!(playable_trailer_video_id(&item), None);
+
+        // Movie -> supports trailers and validates YouTube watch/short/embed IDs strictly
+        item.media_type = "movie".to_string();
+        assert!(supports_inline_trailer(&item));
+        assert_eq!(
+            playable_trailer_video_id(&item).as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+
+        item.trailer_url = None;
         assert_eq!(playable_trailer_video_id(&item), None);
 
         item.trailer_url = Some("   ".to_string());
@@ -1688,12 +1884,6 @@ mod tests {
 
         item.trailer_url = Some("https://www.youtube.com/results?search_query=naruto+trailer".to_string());
         assert_eq!(playable_trailer_video_id(&item), None);
-
-        item.trailer_url = Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string());
-        assert_eq!(
-            playable_trailer_video_id(&item).as_deref(),
-            Some("dQw4w9WgXcQ")
-        );
     }
 
     #[test]
@@ -1739,6 +1929,12 @@ mod tests {
         assert!(response.contains("aria-label=\"Pause trailer\""));
         assert!(response.contains("aria-label=\"Dock to Mini Player\""));
         assert!(response.contains("aria-label=\"Hide background video\""));
+        assert!(response.contains("id=\"btn-fullscreen\""));
+        assert!(response.contains("postIpc('fullscreen')"));
+        assert!(response.contains("id=\"btn-exit-fullscreen\""));
+        assert!(response.contains("postIpc('exit_fullscreen')"));
+        assert!(response.contains("✕ Exit Fullscreen"));
+        assert!(response.contains("object-fit: contain"));
         assert!(!response.contains("🔊 Unmute"));
         assert!(!response.contains("⏸ Pause"));
         assert!(!response.contains("playlist: VIDEO_ID"));
@@ -1758,6 +1954,14 @@ mod tests {
         assert_eq!(TrailerIpcEvent::parse("mute"), Some(TrailerIpcEvent::Mute));
         assert_eq!(TrailerIpcEvent::parse("pip"), Some(TrailerIpcEvent::Pip));
         assert_eq!(TrailerIpcEvent::parse("hide"), Some(TrailerIpcEvent::Hide));
+        assert_eq!(
+            TrailerIpcEvent::parse("fullscreen"),
+            Some(TrailerIpcEvent::Fullscreen)
+        );
+        assert_eq!(
+            TrailerIpcEvent::parse("exit_fullscreen"),
+            Some(TrailerIpcEvent::ExitFullscreen)
+        );
         assert_eq!(TrailerIpcEvent::parse("unknown"), None);
 
         set_session_muted(false);

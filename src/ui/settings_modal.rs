@@ -2,11 +2,12 @@ use crate::config::{AppConfig, REGIONS};
 use crate::ui::theme;
 use crate::updater::{current_version, ReleaseInfo, UpdateStatus};
 use egui::{
-    vec2, Align, Align2, Color32, CornerRadius, Key, Layout, Margin, Order, Pos2, RichText,
-    Sense, Stroke,
+    vec2, Align, Align2, Color32, CornerRadius, CursorIcon, Key, Layout, Margin, Order, Pos2,
+    RichText, Sense, Stroke, StrokeKind,
 };
 
 pub struct SettingsModalState {
+    pub developer_mode: bool,
     pub omdb_key_input: String,
     pub show_omdb_key: bool,
     pub api_key_input: String,
@@ -20,6 +21,7 @@ pub struct SettingsModalState {
 impl SettingsModalState {
     pub fn new(config: &AppConfig, cache_file_count: usize, cache_bytes: u64) -> Self {
         Self {
+            developer_mode: config.developer_mode,
             omdb_key_input: config.omdb_api_key.clone(),
             show_omdb_key: false,
             api_key_input: config.tmdb_api_key.clone(),
@@ -38,6 +40,7 @@ pub enum SettingsModalAction {
         tmdb_api_key: String,
         omdb_api_key: String,
         region: String,
+        developer_mode: bool,
     },
     ClearImageCache,
     CheckForUpdates,
@@ -84,7 +87,7 @@ pub fn render_settings_modal(
         .order(Order::Middle)
         .title_bar(false)
         .collapsible(false)
-        .resizable(false)
+        .auto_sized()
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .min_width(modal_w)
         .max_width(modal_w)
@@ -130,7 +133,7 @@ pub fn render_settings_modal(
 
                     ui.add_space(12.0);
 
-                    // Section 1: Primary Database: IMDb
+                    // Section 0b: Developer Options Toggle Switch
                     egui::Frame::new()
                         .fill(theme::BG_CARD)
                         .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
@@ -138,164 +141,246 @@ pub fn render_settings_modal(
                         .inner_margin(Margin::same(12))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
+                            let row_w = ui.available_width();
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("IMDb (Primary Database)")
-                                        .size(14.0)
-                                        .strong()
-                                        .color(theme::TEXT_PRIMARY),
-                                );
+                                ui.vertical(|ui| {
+                                    ui.set_max_width((row_w - 58.0).max(160.0));
+                                    ui.label(
+                                        RichText::new("Developer Options")
+                                            .size(14.0)
+                                            .strong()
+                                            .color(theme::TEXT_PRIMARY),
+                                    );
+                                    ui.add_space(2.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(
+                                                "Show IMDb / OMDb / TMDB API key inputs and streaming region overrides",
+                                            )
+                                            .size(11.5)
+                                            .color(theme::TEXT_MUTED),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    theme::draw_badge(
-                                        ui,
-                                        "ACTIVE",
-                                        Color32::from_rgb(0x13, 0x4E, 0x4A),
-                                        theme::TEXT_SUCCESS,
+                                    let (track_rect, toggle_resp) =
+                                        ui.allocate_exact_size(vec2(44.0, 24.0), Sense::click());
+                                    let toggle_resp =
+                                        toggle_resp.on_hover_cursor(CursorIcon::PointingHand);
+                                    if toggle_resp.clicked() {
+                                        state.developer_mode = !state.developer_mode;
+                                    }
+
+                                    let (track_fill, track_stroke) = if state.developer_mode {
+                                        (theme::PRIMARY, Stroke::NONE)
+                                    } else {
+                                        (
+                                            Color32::from_rgb(0x23, 0x2B, 0x38),
+                                            Stroke::new(1.0, Color32::from_rgb(0x33, 0x41, 0x55)),
+                                        )
+                                    };
+                                    ui.painter().rect(
+                                        track_rect,
+                                        CornerRadius::same(12),
+                                        track_fill,
+                                        track_stroke,
+                                        StrokeKind::Inside,
+                                    );
+
+                                    let thumb_x = if state.developer_mode {
+                                        track_rect.right() - 12.0
+                                    } else {
+                                        track_rect.left() + 12.0
+                                    };
+                                    ui.painter().circle_filled(
+                                        Pos2::new(thumb_x, track_rect.center().y),
+                                        8.5,
+                                        Color32::WHITE,
                                     );
                                 });
                             });
-                            ui.add_space(4.0);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new("Active (No API Key Required)")
-                                        .size(12.0)
-                                        .color(theme::TEXT_SUCCESS),
-                                )
-                                .wrap(),
-                            );
-                            ui.add_space(8.0);
-
-                            ui.label(
-                                RichText::new("Optional OMDb API Key")
-                                    .size(12.5)
-                                    .strong()
-                                    .color(theme::TEXT_PRIMARY),
-                            );
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                let toggle_w = 64.0;
-                                let input_w = (ui.available_width() - toggle_w - 8.0).max(140.0);
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut state.omdb_key_input)
-                                        .password(!state.show_omdb_key)
-                                        .desired_width(input_w)
-                                        .hint_text("Optional OMDb key for full plot, cast & Rotten Tomatoes"),
-                                );
-                                let toggle_label = if state.show_omdb_key { "Hide" } else { "Show" };
-                                if ui
-                                    .add_sized(vec2(toggle_w, 26.0), egui::Button::new(toggle_label))
-                                    .clicked()
-                                {
-                                    state.show_omdb_key = !state.show_omdb_key;
-                                }
-                            });
                         });
 
-                    ui.add_space(12.0);
+                    if state.developer_mode {
+                        ui.add_space(12.0);
 
-                    // Section 2: Secondary Database: TMDB
-                    egui::Frame::new()
-                        .fill(theme::BG_CARD)
-                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::same(12))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
+                        // Section 1: Primary Database: IMDb
+                        egui::Frame::new()
+                            .fill(theme::BG_CARD)
+                            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("IMDb (Primary Database)")
+                                            .size(14.0)
+                                            .strong()
+                                            .color(theme::TEXT_PRIMARY),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        theme::draw_badge(
+                                            ui,
+                                            "ACTIVE",
+                                            Color32::from_rgb(0x13, 0x4E, 0x4A),
+                                            theme::TEXT_SUCCESS,
+                                        );
+                                    });
+                                });
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new("Active (No API Key Required)")
+                                            .size(12.0)
+                                            .color(theme::TEXT_SUCCESS),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(8.0);
+
                                 ui.label(
-                                    RichText::new("TMDB (Fallback & Media Assets Only)")
-                                        .size(14.0)
+                                    RichText::new("Optional OMDb API Key")
+                                        .size(12.5)
                                         .strong()
                                         .color(theme::TEXT_PRIMARY),
                                 );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let (bg, fg, lbl) = if state.api_key_input.trim().is_empty() {
-                                        (
-                                            Color32::from_rgb(0x23, 0x2B, 0x38),
-                                            theme::TEXT_MUTED,
-                                            "OPTIONAL",
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    let toggle_w = 64.0;
+                                    let input_w = (ui.available_width() - toggle_w - 8.0).max(140.0);
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut state.omdb_key_input)
+                                            .password(!state.show_omdb_key)
+                                            .desired_width(input_w)
+                                            .hint_text("Optional OMDb key for full plot, cast & Rotten Tomatoes"),
+                                    );
+                                    let toggle_label =
+                                        if state.show_omdb_key { "Hide" } else { "Show" };
+                                    if ui
+                                        .add_sized(
+                                            vec2(toggle_w, 26.0),
+                                            egui::Button::new(toggle_label),
                                         )
-                                    } else {
-                                        (
-                                            Color32::from_rgb(0x1E, 0x3A, 0x8A),
-                                            theme::BADGE_MOVIE_FG,
-                                            "CONFIGURED",
-                                        )
-                                    };
-                                    theme::draw_badge(ui, lbl, bg, fg);
-                                });
-                            });
-                            ui.add_space(4.0);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(
-                                        "Optional API key (v3 or v4 token) for widescreen backdrops, official trailers, regional streaming providers, cast photos, and search/discover fallback.",
-                                    )
-                                    .size(11.5)
-                                    .color(theme::TEXT_MUTED),
-                                )
-                                .wrap(),
-                            );
-                            ui.add_space(8.0);
-
-                            ui.label(
-                                RichText::new("TMDB API Key (Optional)")
-                                    .size(12.5)
-                                    .strong()
-                                    .color(theme::TEXT_PRIMARY),
-                            );
-                            ui.add_space(4.0);
-
-                            ui.horizontal(|ui| {
-                                let toggle_w = 64.0;
-                                let input_w = (ui.available_width() - toggle_w - 8.0).max(140.0);
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut state.api_key_input)
-                                        .password(!state.show_api_key)
-                                        .desired_width(input_w)
-                                        .hint_text("Enter TMDB v3 key or v4 JWT bearer token"),
-                                );
-
-                                let toggle_label = if state.show_api_key { "Hide" } else { "Show" };
-                                if ui
-                                    .add_sized(vec2(toggle_w, 26.0), egui::Button::new(toggle_label))
-                                    .clicked()
-                                {
-                                    state.show_api_key = !state.show_api_key;
-                                }
-                            });
-
-                            ui.add_space(10.0);
-
-                            // Streaming Region
-                            ui.label(
-                                RichText::new("Streaming Region (Where to Watch)")
-                                    .size(12.5)
-                                    .strong()
-                                    .color(theme::TEXT_PRIMARY),
-                            );
-                            ui.add_space(4.0);
-
-                            let selected_label = REGIONS
-                                .iter()
-                                .find(|(code, _)| *code == state.selected_region)
-                                .map(|(code, name)| format!("{code} — {name}"))
-                                .unwrap_or_else(|| state.selected_region.clone());
-
-                            egui::ComboBox::from_id_salt("settings_region_combo")
-                                .width(260.0)
-                                .selected_text(selected_label)
-                                .show_ui(ui, |ui| {
-                                    for (code, name) in REGIONS {
-                                        let label = format!("{code} — {name}");
-                                        ui.selectable_value(
-                                            &mut state.selected_region,
-                                            (*code).to_string(),
-                                            label,
-                                        );
+                                        .clicked()
+                                    {
+                                        state.show_omdb_key = !state.show_omdb_key;
                                     }
                                 });
-                        });
+                            });
+
+                        ui.add_space(12.0);
+
+                        // Section 2: Secondary Database: TMDB
+                        egui::Frame::new()
+                            .fill(theme::BG_CARD)
+                            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("TMDB (Fallback & Media Assets Only)")
+                                            .size(14.0)
+                                            .strong()
+                                            .color(theme::TEXT_PRIMARY),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let (bg, fg, lbl) = if state.api_key_input.trim().is_empty() {
+                                            (
+                                                Color32::from_rgb(0x23, 0x2B, 0x38),
+                                                theme::TEXT_MUTED,
+                                                "OPTIONAL",
+                                            )
+                                        } else {
+                                            (
+                                                Color32::from_rgb(0x1E, 0x3A, 0x8A),
+                                                theme::BADGE_MOVIE_FG,
+                                                "CONFIGURED",
+                                            )
+                                        };
+                                        theme::draw_badge(ui, lbl, bg, fg);
+                                    });
+                                });
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Optional API key (v3 or v4 token) for widescreen backdrops, official trailers, regional streaming providers, cast photos, and search/discover fallback.",
+                                        )
+                                        .size(11.5)
+                                        .color(theme::TEXT_MUTED),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(8.0);
+
+                                ui.label(
+                                    RichText::new("TMDB API Key (Optional)")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                                ui.add_space(4.0);
+
+                                ui.horizontal(|ui| {
+                                    let toggle_w = 64.0;
+                                    let input_w = (ui.available_width() - toggle_w - 8.0).max(140.0);
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut state.api_key_input)
+                                            .password(!state.show_api_key)
+                                            .desired_width(input_w)
+                                            .hint_text("Enter TMDB v3 key or v4 JWT bearer token"),
+                                    );
+
+                                    let toggle_label =
+                                        if state.show_api_key { "Hide" } else { "Show" };
+                                    if ui
+                                        .add_sized(
+                                            vec2(toggle_w, 26.0),
+                                            egui::Button::new(toggle_label),
+                                        )
+                                        .clicked()
+                                    {
+                                        state.show_api_key = !state.show_api_key;
+                                    }
+                                });
+
+                                ui.add_space(10.0);
+
+                                // Streaming Region
+                                ui.label(
+                                    RichText::new("Streaming Region (Where to Watch)")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                                ui.add_space(4.0);
+
+                                let selected_label = REGIONS
+                                    .iter()
+                                    .find(|(code, _)| *code == state.selected_region)
+                                    .map(|(code, name)| format!("{code} — {name}"))
+                                    .unwrap_or_else(|| state.selected_region.clone());
+
+                                egui::ComboBox::from_id_salt("settings_region_combo")
+                                    .width(260.0)
+                                    .selected_text(selected_label)
+                                    .show_ui(ui, |ui| {
+                                        for (code, name) in REGIONS {
+                                            let label = format!("{code} — {name}");
+                                            ui.selectable_value(
+                                                &mut state.selected_region,
+                                                (*code).to_string(),
+                                                label,
+                                            );
+                                        }
+                                    });
+                            });
+                    }
 
                     ui.add_space(12.0);
 
@@ -394,6 +479,7 @@ pub fn render_settings_modal(
                             tmdb_api_key: state.api_key_input.clone(),
                             omdb_api_key: state.omdb_key_input.clone(),
                             region: state.selected_region.clone(),
+                            developer_mode: state.developer_mode,
                         });
                     }
 
@@ -636,4 +722,120 @@ fn render_updates_card(
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{RawInput, Rect, Shape};
+
+    fn collect_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &Shape, out: &mut Vec<String>) {
+            match shape {
+                Shape::Vec(children) => {
+                    for ch in children {
+                        walk(ch, out);
+                    }
+                }
+                Shape::Text(ts) => {
+                    if !ts.galley.text().is_empty() {
+                        out.push(ts.galley.text().to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn developer_options_toggle_gates_imdb_and_tmdb_cards() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let dir = std::env::temp_dir().join(format!(
+            "cinevault_settings_ui_test_{}",
+            std::process::id()
+        ));
+        let cfg = AppConfig::load_from_dir(dir);
+        assert!(!cfg.developer_mode);
+
+        let mut state = SettingsModalState::new(&cfg, 0, 0);
+        assert!(!state.developer_mode);
+
+        // 1. Default OFF: Developer Options visible, IMDb & TMDB cards hidden
+        let mut off_texts = Vec::new();
+        for _ in 0..2 {
+            let mut off_out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 1200.0))),
+                    ..Default::default()
+                },
+                |_| {
+                    render_settings_modal(
+                        &ctx,
+                        &mut state,
+                        &cfg,
+                        &UpdateStatus::Idle,
+                        None,
+                        true,
+                    );
+                },
+            );
+            off_texts = collect_texts(&off_out.shapes);
+            off_out.textures_delta.clear();
+        }
+
+        assert!(
+            off_texts.iter().any(|t| t == "Developer Options"),
+            "expected 'Developer Options' in {off_texts:?}"
+        );
+        assert!(!off_texts.iter().any(|t| t == "IMDb (Primary Database)"));
+        assert!(!off_texts.iter().any(|t| t == "Optional OMDb API Key"));
+        assert!(!off_texts
+            .iter()
+            .any(|t| t == "TMDB (Fallback & Media Assets Only)"));
+        assert!(!off_texts.iter().any(|t| t == "TMDB API Key (Optional)"));
+        assert!(!off_texts
+            .iter()
+            .any(|t| t == "Streaming Region (Where to Watch)"));
+
+        // 2. Toggle ON: both cards and all three inputs/dropdowns render cleanly
+        state.developer_mode = true;
+        let mut on_texts = Vec::new();
+        for _ in 0..2 {
+            let mut on_out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 1200.0))),
+                    ..Default::default()
+                },
+                |_| {
+                    render_settings_modal(
+                        &ctx,
+                        &mut state,
+                        &cfg,
+                        &UpdateStatus::Idle,
+                        None,
+                        true,
+                    );
+                },
+            );
+            on_texts = collect_texts(&on_out.shapes);
+            on_out.textures_delta.clear();
+        }
+
+        assert!(on_texts.iter().any(|t| t == "Developer Options"));
+        assert!(on_texts.iter().any(|t| t == "IMDb (Primary Database)"));
+        assert!(on_texts.iter().any(|t| t == "Optional OMDb API Key"));
+        assert!(on_texts
+            .iter()
+            .any(|t| t == "TMDB (Fallback & Media Assets Only)"));
+        assert!(on_texts.iter().any(|t| t == "TMDB API Key (Optional)"));
+        assert!(on_texts
+            .iter()
+            .any(|t| t == "Streaming Region (Where to Watch)"));
+    }
 }

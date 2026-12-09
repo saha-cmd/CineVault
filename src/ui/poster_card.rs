@@ -771,6 +771,7 @@ mod tests {
                             ui,
                             crate::ui::discover::DiscoverViewState {
                                 category: crate::models::MediaCategory::All,
+                                selected_genre: crate::models::MediaGenre::All,
                                 active_query: "",
                                 items: &items,
                                 page: 1,

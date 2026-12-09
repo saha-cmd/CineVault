@@ -1,6 +1,6 @@
 use crate::db::LibraryStatusIndex;
 use crate::image_cache::ImageCache;
-use crate::models::{AppEvent, MediaCategory, MediaItem, WatchStatus};
+use crate::models::{AppEvent, MediaCategory, MediaGenre, MediaItem, WatchStatus};
 use crate::ui::poster_card::{
     draw_poster_card, grid_columns, PosterCardAction, PosterCardMode, SPACING,
 };
@@ -11,6 +11,7 @@ use std::sync::mpsc;
 pub enum DiscoverUiAction {
     Refresh,
     LoadMore,
+    ClearGenre,
     OpenSettings,
     SwitchToLibrary,
     OpenDetails(MediaItem),
@@ -19,6 +20,7 @@ pub enum DiscoverUiAction {
 
 pub struct DiscoverViewState<'a> {
     pub category: MediaCategory,
+    pub selected_genre: MediaGenre,
     pub active_query: &'a str,
     pub items: &'a [MediaItem],
     pub page: u32,
@@ -41,17 +43,34 @@ pub fn render_discover_view(
     // Header row
     ui.horizontal(|ui| {
         let heading = if state.active_query.trim().is_empty() {
-            match state.category {
-                MediaCategory::All => "Trending This Week".to_string(),
-                MediaCategory::Movies => "Popular Movies".to_string(),
-                MediaCategory::WebSeries => "Popular Web Series".to_string(),
-                MediaCategory::Anime => "Popular Anime".to_string(),
+            if state.selected_genre == MediaGenre::All {
+                match state.category {
+                    MediaCategory::All => "Trending This Week".to_string(),
+                    MediaCategory::Movies => "Popular Movies".to_string(),
+                    MediaCategory::WebSeries => "Popular Web Series".to_string(),
+                    MediaCategory::Anime => "Popular Anime".to_string(),
+                }
+            } else {
+                let genre_label = state.selected_genre.label();
+                match state.category {
+                    MediaCategory::All => format!("Trending · {genre_label}"),
+                    MediaCategory::Movies => format!("Trending Movies · {genre_label}"),
+                    MediaCategory::WebSeries => format!("Web Series · {genre_label}"),
+                    MediaCategory::Anime => format!("Anime · {genre_label}"),
+                }
             }
-        } else {
+        } else if state.selected_genre == MediaGenre::All {
             format!(
                 "Search: \"{}\" · {}",
                 state.active_query.trim(),
                 state.category.label()
+            )
+        } else {
+            format!(
+                "Results for '{}' · {} · {}",
+                state.active_query.trim(),
+                state.category.label(),
+                state.selected_genre.label()
             )
         };
 
@@ -78,6 +97,19 @@ pub fn render_discover_view(
 
             if ui.add_enabled(!state.is_loading, refresh_btn).clicked() {
                 action = Some(DiscoverUiAction::Refresh);
+            }
+
+            if state.selected_genre != MediaGenre::All {
+                let clear_btn = egui::Button::new(
+                    RichText::new("Clear Genre")
+                        .size(12.5)
+                        .color(theme::TEXT_MUTED),
+                )
+                .fill(theme::BG_CARD)
+                .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE));
+                if ui.add(clear_btn).clicked() {
+                    action = Some(DiscoverUiAction::ClearGenre);
+                }
             }
         });
     });
@@ -375,6 +407,7 @@ mod tests {
                         ui,
                         DiscoverViewState {
                             category: MediaCategory::All,
+                            selected_genre: MediaGenre::All,
                             active_query: "",
                             items: &items,
                             page: 1,
@@ -400,6 +433,40 @@ mod tests {
         assert!(rendered_texts.iter().any(|t| t == "Watching Movie"));
         assert!(rendered_texts.iter().any(|t| t == "Unwatched Series"));
         assert!(rendered_texts.iter().any(|t| t == "Plan Anime"));
+
+        // Verify genre heading & Clear Genre button when selected_genre != All
+        let mut genre_out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 900.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_discover_view(
+                        ui,
+                        DiscoverViewState {
+                            category: MediaCategory::Movies,
+                            selected_genre: MediaGenre::SciFi,
+                            active_query: "",
+                            items: &items,
+                            page: 1,
+                            total_pages: 1,
+                            is_loading: false,
+                            is_loading_more: false,
+                            error_message: None,
+                            library_statuses: &statuses,
+                        },
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    );
+                });
+            },
+        );
+        let genre_texts = collect_texts(&genre_out.shapes);
+        genre_out.textures_delta.clear();
+        assert!(genre_texts.iter().any(|t| t == "Trending Movies · Sci-Fi"));
+        assert!(genre_texts.iter().any(|t| t == "Clear Genre"));
 
         let _ = std::fs::remove_dir_all(&cache_dir);
     }

@@ -138,3 +138,35 @@ pub fn pill_button(
 
     ui.add(btn)
 }
+
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let clamped = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - clamped).powi(3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ease_out_cubic;
+
+    #[test]
+    fn ease_out_cubic_bounds_and_monotonic_curve() {
+        assert_eq!(ease_out_cubic(-0.5), 0.0);
+        assert_eq!(ease_out_cubic(0.0), 0.0);
+        assert_eq!(ease_out_cubic(1.0), 1.0);
+        assert_eq!(ease_out_cubic(1.5), 1.0);
+
+        let mid = ease_out_cubic(0.5);
+        assert!((mid - 0.875).abs() < 1e-6, "expected 0.875 at t=0.5, got {mid}");
+
+        let mut prev = ease_out_cubic(0.0);
+        for i in 1..=20 {
+            let t = i as f32 / 20.0;
+            let cur = ease_out_cubic(t);
+            assert!(
+                cur >= prev && cur <= 1.0,
+                "ease_out_cubic must be monotonic in [0, 1]: t={t}, prev={prev}, cur={cur}"
+            );
+            prev = cur;
+        }
+    }
+}

@@ -1,6 +1,6 @@
 use crate::db::{lookup_imdb_ratings_at_path, sync_imdb_ratings_from_gzip_reader};
 use crate::media_service::{format_reqwest_error, resilient_client_builder, send_with_retry};
-use crate::models::{CastMember, MediaCategory, MediaItem, PaginatedResults};
+use crate::models::{CastMember, MediaCategory, MediaGenre, MediaItem, PaginatedResults};
 use crate::tmdb::install_rustls_provider;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, USER_AGENT};
 use serde_json::Value;
@@ -59,6 +59,208 @@ const DISCOVER_ANIME_SEEDS: &[&str] = &[
     "death note",
     "fullmetal alchemist",
 ];
+
+fn genre_movie_titles(genre: MediaGenre) -> &'static [&'static str] {
+    match genre {
+        MediaGenre::All => DISCOVER_MOVIE_SEEDS,
+        MediaGenre::Action => &[
+            "john wick", "mad max fury road", "top gun maverick", "gladiator", "the dark knight",
+            "mission impossible", "terminator 2", "die hard", "the raid", "extraction",
+        ],
+        MediaGenre::Adventure => &[
+            "dune", "the lord of the rings", "indiana jones", "pirates of the caribbean",
+            "avatar", "jurassic park", "the odyssey", "uncharted", "national treasure", "life of pi",
+        ],
+        MediaGenre::Animation => &[
+            "spider-man into the spider-verse", "coco", "wall-e", "toy story", "the incredibles",
+            "inside out", "up", "finding nemo", "ratatouille", "how to train your dragon",
+        ],
+        MediaGenre::Comedy => &[
+            "superbad", "the hangover", "deadpool", "barbie", "knives out",
+            "grand budapest hotel", "tropic thunder", "palm springs", "game night", "nice guys",
+        ],
+        MediaGenre::Crime => &[
+            "the godfather", "goodfellas", "pulp fiction", "the departed", "no country for old men",
+            "heat", "zodiac", "the batman", "sicario", "prisoners",
+        ],
+        MediaGenre::Drama => &[
+            "oppenheimer", "the shawshank redemption", "parasite", "whiplash", "forrest gump",
+            "past lives", "the holdovers", "green book", "12 angry men", "manchester by the sea",
+        ],
+        MediaGenre::Fantasy => &[
+            "harry potter", "lord of the rings", "pan's labyrinth", "wicked", "stardust",
+            "the green knight", "dungeons and dragons", "the chronicles of narnia", "pirates", "everything everywhere",
+        ],
+        MediaGenre::Horror => &[
+            "sinners", "hereditary", "get out", "the conjuring", "a quiet place",
+            "talk to me", "longlegs", "it follows", "the shining", "nosferatu",
+        ],
+        MediaGenre::Mystery => &[
+            "knives out", "shutter island", "se7en", "gone girl", "memories of murder",
+            "glass onion", "the prestige", "memento", "chinatown", "la confidential",
+        ],
+        MediaGenre::Romance => &[
+            "la la land", "past lives", "pride and prejudice", "before sunrise", "notebook",
+            "eternal sunshine", "about time", "anyone but you", "titanic", "call me by your name",
+        ],
+        MediaGenre::SciFi => &[
+            "dune", "interstellar", "blade runner 2049", "inception", "arrival",
+            "the matrix", "ex machina", "alien", "the martian", "dune part two",
+        ],
+        MediaGenre::Thriller => &[
+            "parasite", "no country for old men", "sicario", "prisoners", "nightcrawler",
+            "gone girl", "se7en", "black swan", "the silence of the lambs", "conclave",
+        ],
+    }
+}
+
+fn genre_series_titles(genre: MediaGenre) -> &'static [&'static str] {
+    match genre {
+        MediaGenre::All => DISCOVER_SERIES_SEEDS,
+        MediaGenre::Action => &[
+            "the boys", "reacher", "daredevil", "jack ryan", "banshee",
+            "the punisher", "warrior", "fallout", "vikings", "the mandalorian",
+        ],
+        MediaGenre::Adventure => &[
+            "fallout", "shogun", "the last of us", "house of the dragon", "one piece",
+            "game of thrones", "the witcher", "rings of power", "his dark materials", "lost",
+        ],
+        MediaGenre::Animation => &[
+            "arcane", "invincible", "blue eye samurai", "avatar the last airbender", "x-men 97",
+            "bojack horseman", "castlevania", "rick and morty", "gravity falls", "futurama",
+        ],
+        MediaGenre::Comedy => &[
+            "the bear", "ted lasso", "abbott elementary", "schitt's creek", "fleabag",
+            "only murders in the building", "the office", "parks and recreation", "succession", "barry",
+        ],
+        MediaGenre::Crime => &[
+            "breaking bad", "better call saul", "true detective", "narcos", "ozark",
+            "mindhunter", "the penguin", "the wire", "peaky blinders", "fargo",
+        ],
+        MediaGenre::Drama => &[
+            "severance", "succession", "shogun", "the crown", "better call saul",
+            "mad men", "the white lotus", "euphoria", "adolescence", "this is us",
+        ],
+        MediaGenre::Fantasy => &[
+            "house of the dragon", "game of thrones", "stranger things", "the sandman", "the witcher",
+            "wednesday", "shadow and bone", "wheel of time", "his dark materials", "good omens",
+        ],
+        MediaGenre::Horror => &[
+            "the haunting of hill house", "midnight mass", "from", "the last of us", "yellowjackets",
+            "penny dreadful", "american horror story", "marianne", "the fall of the house of usher", "evil",
+        ],
+        MediaGenre::Mystery => &[
+            "severance", "true detective", "dark", "only murders in the building", "silo",
+            "sherlock", "mr robot", "twin peaks", "broadchurch", "mare of easttown",
+        ],
+        MediaGenre::Romance => &[
+            "bridgerton", "normal people", "outlander", "one day", "heartstopper",
+            "emily in paris", "nobody wants this", "the summer i turned pretty", "fleabag", "crash landing on you",
+        ],
+        MediaGenre::SciFi => &[
+            "severance", "dark", "silo", "black mirror", "fallout",
+            "stranger things", "the expanse", "andor", "westworld", "foundation",
+        ],
+        MediaGenre::Thriller => &[
+            "squid game", "severance", "ozark", "mindhunter", "mr robot",
+            "you", "the day of the jackal", "slow horses", "yellowjackets", "bodyguard",
+        ],
+    }
+}
+
+fn genre_anime_titles(genre: MediaGenre) -> &'static [&'static str] {
+    match genre {
+        MediaGenre::All => DISCOVER_ANIME_SEEDS,
+        MediaGenre::Action => &[
+            "solo leveling", "jujutsu kaisen", "attack on titan", "demon slayer", "chainsaw man",
+            "one punch man", "bleach", "my hero academia", "sakamoto days", "kaiju no 8",
+        ],
+        MediaGenre::Adventure => &[
+            "frieren", "one piece", "hunter x hunter", "fullmetal alchemist", "made in abyss",
+            "delicious in dungeon", "mushoku tensei", "vinland saga", "dororo", "jojo",
+        ],
+        MediaGenre::Animation => DISCOVER_ANIME_SEEDS,
+        MediaGenre::Comedy => &[
+            "spy x family", "kaguya-sama", "bocchi the rock", "dandadan", "gintama",
+            "konosuba", "mob psycho 100", "mashle", "saiki k", "grand blue",
+        ],
+        MediaGenre::Crime => &[
+            "death note", "psycho-pass", "monster", "baccano", "91 days",
+            "bungo stray dogs", "moriarty the patriot", "great pretender", "odd taxi", "banana fish",
+        ],
+        MediaGenre::Drama => &[
+            "violet evergarden", "a silent voice", "your lie in april", "vinland saga", "oshi no ko",
+            "fruits basket", "march comes in like a lion", "clannad", "grave of the fireflies", "apocalypse hotel",
+        ],
+        MediaGenre::Fantasy => &[
+            "frieren", "solo leveling", "re:zero", "fullmetal alchemist", "mushoku tensei",
+            "spirited away", "overlord", "black clover", "that time i got reincarnated as a slime", "dungeon meshi",
+        ],
+        MediaGenre::Horror => &[
+            "parasyte", "tokyo ghoul", "hellsing ultimate", "another", "higurashi",
+            "shiki", "uzumaki", "junji ito", "devilman crybaby", "dark gathering",
+        ],
+        MediaGenre::Mystery => &[
+            "death note", "the apothecary diaries", "erased", "monster", "pluto",
+            "hyouka", "link click", "summertime rendering", "odd taxi", "steins gate",
+        ],
+        MediaGenre::Romance => &[
+            "your name", "kaguya-sama", "horimiya", "fruits basket", "toradora",
+            "the fragrant flower blooms with dignity", "my dress-up darling", "blue box", "clannad", "a sign of affection",
+        ],
+        MediaGenre::SciFi => &[
+            "steins gate", "cyberpunk edgerunners", "cowboy bebop", "psycho-pass", "code geass",
+            "neon genesis evangelion", "ghost in the shell", "dr stone", "86", "trigun",
+        ],
+        MediaGenre::Thriller => &[
+            "death note", "attack on titan", "monster", "steins gate", "erased",
+            "the promised neverland", "summertime rendering", "pluto", "parasyte", "code geass",
+        ],
+    }
+}
+
+fn genre_discover_seeds(
+    category: MediaCategory,
+    genre: MediaGenre,
+) -> Vec<(String, Option<&'static str>, bool)> {
+    let g_label = genre.label();
+    match category {
+        MediaCategory::Movies => {
+            let mut seeds = vec![(format!("{g_label} movies"), Some("movie"), false)];
+            for &t in genre_movie_titles(genre) {
+                seeds.push((t.to_string(), Some("movie"), false));
+            }
+            seeds
+        }
+        MediaCategory::WebSeries => {
+            let mut seeds = vec![(format!("best {g_label} series"), Some("tv"), false)];
+            for &t in genre_series_titles(genre) {
+                seeds.push((t.to_string(), Some("tv"), false));
+            }
+            seeds
+        }
+        MediaCategory::Anime => {
+            let mut seeds = vec![(format!("popular {g_label} anime"), None, true)];
+            for &t in genre_anime_titles(genre) {
+                seeds.push((t.to_string(), None, true));
+            }
+            seeds
+        }
+        MediaCategory::All => {
+            let mut combined = Vec::new();
+            let movies = genre_movie_titles(genre);
+            let series = genre_series_titles(genre);
+            let anime = genre_anime_titles(genre);
+            let max_len = movies.len().min(series.len()).min(anime.len()).min(6);
+            for i in 0..max_len {
+                combined.push((movies[i].to_string(), Some("movie"), false));
+                combined.push((series[i].to_string(), Some("tv"), false));
+                combined.push((anime[i].to_string(), None, true));
+            }
+            combined
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct ImdbClient {
@@ -235,41 +437,57 @@ impl ImdbClient {
     }
 
     /// Native keyless Discover powered by IMDb Suggestion JSON + `imdb_ratings` dataset.
+    #[allow(dead_code)]
     pub async fn fetch_discover(
         &self,
         category: MediaCategory,
         page: u32,
         db_path: &Path,
     ) -> Result<PaginatedResults, String> {
+        self.fetch_discover_with_genre(category, MediaGenre::All, page, db_path)
+            .await
+    }
+
+    /// Native keyless Discover filtered by `(category, genre)`.
+    pub async fn fetch_discover_with_genre(
+        &self,
+        category: MediaCategory,
+        genre: MediaGenre,
+        page: u32,
+        db_path: &Path,
+    ) -> Result<PaginatedResults, String> {
         let page_num = page.max(1);
-        let seeds: Vec<(&str, Option<&str>, bool)> = match category {
-            MediaCategory::Movies => DISCOVER_MOVIE_SEEDS
-                .iter()
-                .map(|&s| (s, Some("movie"), false))
-                .collect(),
-            MediaCategory::WebSeries => DISCOVER_SERIES_SEEDS
-                .iter()
-                .map(|&s| (s, Some("tv"), false))
-                .collect(),
-            MediaCategory::Anime => DISCOVER_ANIME_SEEDS
-                .iter()
-                .map(|&s| (s, None, true))
-                .collect(),
-            MediaCategory::All => {
-                let mut combined = Vec::new();
-                for i in 0..6 {
-                    combined.push((DISCOVER_MOVIE_SEEDS[i], Some("movie"), false));
-                    combined.push((DISCOVER_SERIES_SEEDS[i], Some("tv"), false));
-                    combined.push((DISCOVER_ANIME_SEEDS[i], None, true));
+        let seeds: Vec<(String, Option<&'static str>, bool)> = if genre == MediaGenre::All {
+            match category {
+                MediaCategory::Movies => DISCOVER_MOVIE_SEEDS
+                    .iter()
+                    .map(|&s| (s.to_string(), Some("movie"), false))
+                    .collect(),
+                MediaCategory::WebSeries => DISCOVER_SERIES_SEEDS
+                    .iter()
+                    .map(|&s| (s.to_string(), Some("tv"), false))
+                    .collect(),
+                MediaCategory::Anime => DISCOVER_ANIME_SEEDS
+                    .iter()
+                    .map(|&s| (s.to_string(), None, true))
+                    .collect(),
+                MediaCategory::All => {
+                    let mut combined = Vec::new();
+                    for i in 0..6 {
+                        combined.push((DISCOVER_MOVIE_SEEDS[i].to_string(), Some("movie"), false));
+                        combined.push((DISCOVER_SERIES_SEEDS[i].to_string(), Some("tv"), false));
+                        combined.push((DISCOVER_ANIME_SEEDS[i].to_string(), None, true));
+                    }
+                    combined
                 }
-                combined
             }
+        } else {
+            genre_discover_seeds(category, genre)
         };
 
         let mut handles = Vec::with_capacity(seeds.len());
-        for (seed, expected_type, force_anime) in seeds {
+        for (seed_owned, expected_type, force_anime) in seeds {
             let client = self.clone();
-            let seed_owned = seed.to_string();
             let type_owned = expected_type.map(str::to_string);
             handles.push(tokio::spawn(async move {
                 let res = client.fetch_suggestions_with_rank(&seed_owned).await;
@@ -299,9 +517,12 @@ impl ImdbClient {
                         if force_anime {
                             item.is_anime = true;
                         }
+                        if genre != MediaGenre::All && item.genres.is_empty() {
+                            item.genres.push(genre.label().to_string());
+                        }
                         if seen.insert(item.imdb_id.clone()) {
                             collected.push((item, rank));
-                            // Keep top 2 primary hits per seed for diverse Discover grid
+                            // Keep top hits per seed for diverse Discover grid
                             if collected.len() >= 48 {
                                 break;
                             }
@@ -333,6 +554,23 @@ impl ImdbClient {
 
         let items: Vec<MediaItem> = collected.into_iter().map(|(item, _)| item).collect();
         Ok(paginate_slice(items, page_num, 24))
+    }
+
+    pub async fn fetch_suggestion_items(
+        &self,
+        query: &str,
+        category: MediaCategory,
+    ) -> Result<Vec<MediaItem>, String> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ranked = self.fetch_suggestions_with_rank(trimmed).await?;
+        Ok(ranked
+            .into_iter()
+            .map(|(item, _)| item)
+            .filter(|item| matches_category(item, category))
+            .collect())
     }
 
     async fn fetch_suggestions_with_rank(&self, query: &str) -> Result<Vec<(MediaItem, i64)>, String> {
@@ -1190,6 +1428,80 @@ pub async fn fetch_tvmaze_details(
     None
 }
 
+fn parse_jikan_anime_entry(entry: &Value) -> MediaItem {
+    let entry_type = entry
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let media_type = if entry_type.eq_ignore_ascii_case("movie") {
+        "movie"
+    } else {
+        "tv"
+    };
+
+    let mut item = empty_keyless_media_item(media_type, true, "Jikan");
+    item.title = entry
+        .get("title_english")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| entry.get("title").and_then(Value::as_str))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    item.overview = entry
+        .get("synopsis")
+        .and_then(Value::as_str)
+        .map(clean_jikan_synopsis)
+        .unwrap_or_default();
+    item.genres = entry
+        .get("genres")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|g| g.get("name").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|g| !g.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    item.total_episodes = entry
+        .get("episodes")
+        .and_then(Value::as_i64)
+        .unwrap_or(0) as i32;
+    item.runtime = entry
+        .get("duration")
+        .and_then(Value::as_str)
+        .map(parse_jikan_duration_minutes)
+        .unwrap_or(0);
+    item.release_year = entry
+        .get("year")
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            entry
+                .get("aired")
+                .and_then(|a| a.get("prop"))
+                .and_then(|p| p.get("from"))
+                .and_then(|f| f.get("year"))
+                .and_then(Value::as_i64)
+        })
+        .map(|y| y.to_string())
+        .unwrap_or_default();
+    item.poster_path = entry
+        .get("images")
+        .and_then(|img| img.get("jpg"))
+        .and_then(|jpg| {
+            jpg.get("large_image_url")
+                .or_else(|| jpg.get("image_url"))
+        })
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    item
+}
+
 /// Parses Jikan v4 `/anime` search JSON and picks the best matching anime entry.
 pub fn parse_jikan_anime_search_response(
     val: &Value,
@@ -1257,67 +1569,7 @@ pub fn parse_jikan_anime_search_response(
     }
 
     let (_, idx) = best_idx?;
-    let entry = &data[idx];
-
-    let mut item = empty_keyless_media_item("tv", true, "Jikan");
-    item.title = entry
-        .get("title_english")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| entry.get("title").and_then(Value::as_str))
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    item.overview = entry
-        .get("synopsis")
-        .and_then(Value::as_str)
-        .map(clean_jikan_synopsis)
-        .unwrap_or_default();
-    item.genres = entry
-        .get("genres")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|g| g.get("name").and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|g| !g.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    item.total_episodes = entry
-        .get("episodes")
-        .and_then(Value::as_i64)
-        .unwrap_or(0) as i32;
-    item.runtime = entry
-        .get("duration")
-        .and_then(Value::as_str)
-        .map(parse_jikan_duration_minutes)
-        .unwrap_or(0);
-    item.release_year = entry
-        .get("year")
-        .and_then(Value::as_i64)
-        .or_else(|| {
-            entry
-                .get("aired")
-                .and_then(|a| a.get("prop"))
-                .and_then(|p| p.get("from"))
-                .and_then(|f| f.get("year"))
-                .and_then(Value::as_i64)
-        })
-        .map(|y| y.to_string())
-        .unwrap_or_default();
-    item.poster_path = entry
-        .get("images")
-        .and_then(|img| img.get("jpg"))
-        .and_then(|jpg| {
-            jpg.get("large_image_url")
-                .or_else(|| jpg.get("image_url"))
-        })
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let item = parse_jikan_anime_entry(&data[idx]);
 
     if item.overview.is_empty()
         && item.genres.is_empty()
@@ -1328,6 +1580,94 @@ pub fn parse_jikan_anime_search_response(
     } else {
         Some(item)
     }
+}
+
+/// Parses Jikan v4 `/anime` paginated list response into `(items, total_pages)`.
+pub fn parse_jikan_anime_list_response(val: &Value) -> (Vec<MediaItem>, u32) {
+    let Some(data) = val.get("data").and_then(Value::as_array) else {
+        return (Vec::new(), 1);
+    };
+    let total_pages = val
+        .get("pagination")
+        .and_then(|p| p.get("last_visible_page"))
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .max(1) as u32;
+    let mut items = Vec::with_capacity(data.len());
+    for entry in data {
+        let item = parse_jikan_anime_entry(entry);
+        if !item.title.is_empty() && !item.poster_path.is_empty() {
+            items.push(item);
+        }
+    }
+    (items, total_pages)
+}
+
+/// Keyless Jikan (MyAnimeList) genre discovery endpoint for Anime.
+pub async fn fetch_jikan_discover_by_genre(
+    client: &reqwest::Client,
+    mal_id: u32,
+    page: u32,
+) -> Result<PaginatedResults, String> {
+    let page_num = page.max(1);
+    let url = format!(
+        "https://api.jikan.moe/v4/anime?genres={mal_id}&order_by=popularity&sort=asc&limit=24&page={page_num}"
+    );
+    let resp = send_with_retry(|| {
+        client
+            .get(&url)
+            .header(USER_AGENT, KEYLESS_API_USER_AGENT)
+            .header(ACCEPT, "application/json")
+    })
+    .await?;
+    if !resp.status().is_success() {
+        return Err(format!("Jikan API HTTP {}", resp.status().as_u16()));
+    }
+    let val: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Failed parsing Jikan JSON: {e}"))?;
+    let (items, total_pages) = parse_jikan_anime_list_response(&val);
+    Ok(PaginatedResults {
+        items,
+        page: page_num,
+        total_pages,
+    })
+}
+
+/// Keyless Jikan search for Anime queries (optionally filtered by MAL genre ID).
+pub async fn fetch_jikan_search(
+    client: &reqwest::Client,
+    query: &str,
+    mal_id: Option<u32>,
+) -> Result<Vec<MediaItem>, String> {
+    let clean = query.trim();
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut url = format!(
+        "https://api.jikan.moe/v4/anime?q={}&limit=12",
+        encode_uri_component(clean)
+    );
+    if let Some(id) = mal_id {
+        url.push_str(&format!("&genres={id}"));
+    }
+    let resp = send_with_retry(|| {
+        client
+            .get(&url)
+            .header(USER_AGENT, KEYLESS_API_USER_AGENT)
+            .header(ACCEPT, "application/json")
+    })
+    .await?;
+    if !resp.status().is_success() {
+        return Err(format!("Jikan search HTTP {}", resp.status().as_u16()));
+    }
+    let val: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Failed parsing Jikan search JSON: {e}"))?;
+    let (items, _) = parse_jikan_anime_list_response(&val);
+    Ok(items)
 }
 
 /// Keyless Jikan (MyAnimeList) lookup for Anime (`is_anime == true`).

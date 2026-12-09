@@ -29,6 +29,7 @@ pub struct AppConfig {
     pub tmdb_api_key: String,
     pub omdb_api_key: String,
     pub region: String,
+    pub developer_mode: bool,
 }
 
 impl fmt::Debug for AppConfig {
@@ -51,6 +52,7 @@ impl fmt::Debug for AppConfig {
             .field("tmdb_api_key", &tmdb_state)
             .field("omdb_api_key", &omdb_state)
             .field("region", &self.region)
+            .field("developer_mode", &self.developer_mode)
             .finish()
     }
 }
@@ -76,6 +78,7 @@ impl AppConfig {
             tmdb_api_key: String::new(),
             omdb_api_key: String::new(),
             region: DEFAULT_REGION.to_string(),
+            developer_mode: false,
         };
         cfg.reload_env();
         cfg
@@ -104,11 +107,12 @@ impl AppConfig {
         region_name(&self.region)
     }
 
-    /// Reload `TMDB_API_KEY`, `OMDB_API_KEY`, and `TMDB_REGION` from `.env` (ignoring placeholders).
+    /// Reload `TMDB_API_KEY`, `OMDB_API_KEY`, `TMDB_REGION`, and `DEVELOPER_MODE` from `.env` (ignoring placeholders).
     pub fn reload_env(&mut self) {
         let mut tmdb_key: Option<String> = None;
         let mut omdb_key: Option<String> = None;
         let mut region: Option<String> = None;
+        let mut developer_mode: Option<bool> = None;
 
         if self.env_path.exists() {
             if let Ok(iter) = dotenvy::from_path_iter(&self.env_path) {
@@ -117,6 +121,7 @@ impl AppConfig {
                         "TMDB_API_KEY" => tmdb_key = normalize_api_key(&item.1),
                         "OMDB_API_KEY" => omdb_key = normalize_api_key(&item.1),
                         "TMDB_REGION" => region = normalize_region(&item.1),
+                        "DEVELOPER_MODE" => developer_mode = Some(parse_developer_mode(&item.1)),
                         _ => {}
                     }
                 }
@@ -141,17 +146,25 @@ impl AppConfig {
             }
         }
 
+        if developer_mode.is_none() {
+            if let Ok(val) = std::env::var("DEVELOPER_MODE") {
+                developer_mode = Some(parse_developer_mode(&val));
+            }
+        }
+
         self.tmdb_api_key = tmdb_key.unwrap_or_default();
         self.omdb_api_key = omdb_key.unwrap_or_default();
         self.region = region.unwrap_or_else(|| DEFAULT_REGION.to_string());
+        self.developer_mode = developer_mode.unwrap_or(false);
     }
 
-    /// Update `TMDB_API_KEY`, `OMDB_API_KEY`, and `TMDB_REGION` in `.env` without corrupting other lines.
+    /// Update `TMDB_API_KEY`, `OMDB_API_KEY`, `TMDB_REGION`, and `DEVELOPER_MODE` in `.env` without corrupting other lines.
     pub fn save_settings(
         &mut self,
         new_tmdb_key: &str,
         new_omdb_key: &str,
         new_region: &str,
+        developer_mode: bool,
     ) -> Result<(), String> {
         let cleaned_tmdb = sanitize_env_value(new_tmdb_key);
         let cleaned_tmdb = normalize_api_key(&cleaned_tmdb).unwrap_or_default();
@@ -160,13 +173,27 @@ impl AppConfig {
         let cleaned_region =
             normalize_region(new_region).unwrap_or_else(|| DEFAULT_REGION.to_string());
 
-        update_env_file(&self.env_path, &cleaned_tmdb, &cleaned_omdb, &cleaned_region)?;
+        update_env_file(
+            &self.env_path,
+            &cleaned_tmdb,
+            &cleaned_omdb,
+            &cleaned_region,
+            developer_mode,
+        )?;
 
         self.tmdb_api_key = cleaned_tmdb;
         self.omdb_api_key = cleaned_omdb;
         self.region = cleaned_region;
+        self.developer_mode = developer_mode;
         Ok(())
     }
+}
+
+pub fn parse_developer_mode(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 pub fn normalize_api_key(raw: &str) -> Option<String> {
@@ -212,6 +239,7 @@ fn update_env_file(
     tmdb_key: &str,
     omdb_key: &str,
     region: &str,
+    developer_mode: bool,
 ) -> Result<(), String> {
     if let Some(parent) = env_path.parent() {
         fs::create_dir_all(parent)
@@ -237,6 +265,8 @@ fn update_env_file(
     let mut found_tmdb = false;
     let mut found_omdb = false;
     let mut found_region = false;
+    let mut found_dev_mode = false;
+    let dev_val = if developer_mode { "true" } else { "false" };
 
     for line in &mut lines {
         if let Some((prefix, key_name)) = parse_env_assignment_key(line) {
@@ -249,6 +279,9 @@ fn update_env_file(
             } else if key_name == "TMDB_REGION" {
                 *line = format!("{prefix}TMDB_REGION={region}");
                 found_region = true;
+            } else if key_name == "DEVELOPER_MODE" {
+                *line = format!("{prefix}DEVELOPER_MODE={dev_val}");
+                found_dev_mode = true;
             }
         }
     }
@@ -261,6 +294,9 @@ fn update_env_file(
     }
     if !found_region {
         lines.push(format!("TMDB_REGION={region}"));
+    }
+    if !found_dev_mode {
+        lines.push(format!("DEVELOPER_MODE={dev_val}"));
     }
 
     let mut output = lines.join(line_ending);
@@ -457,8 +493,10 @@ mod tests {
         let mut cfg = AppConfig::load_from_dir(dir.clone());
         assert!(!cfg.has_api_key());
         assert_eq!(cfg.region, "US");
+        assert!(!cfg.developer_mode);
 
-        cfg.save_settings("my_test_v3_key", "my_omdb_key", "JP").unwrap();
+        cfg.save_settings("my_test_v3_key", "my_omdb_key", "JP", false)
+            .unwrap();
 
         let written = fs::read_to_string(&env_path).unwrap();
         assert!(written.contains("# CineVault config"));
@@ -468,11 +506,61 @@ mod tests {
         assert!(written.contains("TMDB_API_KEY=my_test_v3_key"));
         assert!(written.contains("OMDB_API_KEY=my_omdb_key"));
         assert!(written.contains("TMDB_REGION=JP"));
+        assert!(written.contains("DEVELOPER_MODE=false"));
 
         let reloaded = AppConfig::load_from_dir(dir.clone());
         assert_eq!(reloaded.tmdb_api_key, "my_test_v3_key");
         assert_eq!(reloaded.omdb_api_key, "my_omdb_key");
         assert_eq!(reloaded.region, "JP");
+        assert!(!reloaded.developer_mode);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn developer_mode_defaults_false_and_round_trips_preserving_keys() {
+        let dir = temp_test_dir("dev_mode_roundtrip");
+        let env_path = dir.join(".env");
+        fs::write(&env_path, "TMDB_API_KEY=tmdb_secret\nOMDB_API_KEY=omdb_secret\nTMDB_REGION=IN\n")
+            .unwrap();
+
+        let mut cfg = AppConfig::load_from_dir(dir.clone());
+        assert!(!cfg.developer_mode);
+        assert_eq!(cfg.tmdb_api_key, "tmdb_secret");
+        assert_eq!(cfg.omdb_api_key, "omdb_secret");
+        assert_eq!(cfg.region, "IN");
+
+        // Enable developer_mode and save
+        cfg.save_settings(&cfg.tmdb_api_key.clone(), &cfg.omdb_api_key.clone(), &cfg.region.clone(), true)
+            .unwrap();
+        let reloaded_on = AppConfig::load_from_dir(dir.clone());
+        assert!(reloaded_on.developer_mode);
+        assert_eq!(reloaded_on.tmdb_api_key, "tmdb_secret");
+        assert_eq!(reloaded_on.omdb_api_key, "omdb_secret");
+
+        // Also test DEVELOPER_MODE=1 / yes / on parsing
+        for truthy in ["1", "yes", "on"] {
+            fs::write(
+                &env_path,
+                format!("DEVELOPER_MODE={truthy}\nTMDB_API_KEY=tmdb_secret\n"),
+            )
+            .unwrap();
+            let reloaded_truthy = AppConfig::load_from_dir(dir.clone());
+            assert!(
+                reloaded_truthy.developer_mode,
+                "expected DEVELOPER_MODE={truthy} to parse true"
+            );
+        }
+
+        // Turn developer_mode back OFF -> must preserve keys untouched
+        let mut cfg2 = reloaded_on;
+        cfg2.save_settings(&cfg2.tmdb_api_key.clone(), &cfg2.omdb_api_key.clone(), &cfg2.region.clone(), false)
+            .unwrap();
+        let reloaded_off = AppConfig::load_from_dir(dir.clone());
+        assert!(!reloaded_off.developer_mode);
+        assert_eq!(reloaded_off.tmdb_api_key, "tmdb_secret");
+        assert_eq!(reloaded_off.omdb_api_key, "omdb_secret");
+        assert_eq!(reloaded_off.region, "IN");
 
         let _ = fs::remove_dir_all(&dir);
     }
