@@ -1,10 +1,10 @@
+use crate::media_service::{format_reqwest_error, resilient_client_builder, send_with_retry};
 use crate::models::{
     CastMember, MediaCategory, MediaItem, PaginatedResults, WatchProvider, WatchProvidersResult,
 };
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, ACCEPT};
 use serde_json::Value;
 use std::sync::Once;
-use std::time::Duration;
 
 const TMDB_BASE_URL: &str = "https://api.themoviedb.org/3";
 static CRYPTO_INIT: Once = Once::new();
@@ -66,11 +66,9 @@ impl TmdbClient {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
 
-        let http = reqwest::Client::builder()
+        let http = resilient_client_builder()
             .default_headers(headers)
             .user_agent("CineVault-Rust/0.1")
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(20))
             .build()
             .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
 
@@ -89,18 +87,19 @@ impl TmdbClient {
         }
 
         let url = format!("{TMDB_BASE_URL}{path}");
-        let mut req = self.http.get(&url).query(query);
-
-        match classify_auth(trimmed_key) {
-            AuthMode::Bearer(token) => {
-                req = req.header(AUTHORIZATION, format!("Bearer {token}"));
+        let resp = send_with_retry(|| {
+            let mut req = self.http.get(&url).query(query);
+            match classify_auth(trimmed_key) {
+                AuthMode::Bearer(token) => {
+                    req = req.header(AUTHORIZATION, format!("Bearer {token}"));
+                }
+                AuthMode::ApiKey(key) => {
+                    req = req.query(&[("api_key", key)]);
+                }
             }
-            AuthMode::ApiKey(key) => {
-                req = req.query(&[("api_key", key)]);
-            }
-        }
-
-        let resp = req.send().await.map_err(|e| redact_reqwest_error(&e))?;
+            req
+        })
+        .await?;
         let status = resp.status();
 
         if !status.is_success() {
@@ -121,9 +120,13 @@ impl TmdbClient {
             return Err(format!("TMDB API error ({}): {body_msg}", status.as_u16()));
         }
 
-        resp.json::<Value>()
-            .await
-            .map_err(|e| format!("Failed to parse TMDB JSON response: {e}"))
+        resp.json::<Value>().await.map_err(|e| {
+            if e.is_timeout() || e.is_connect() || e.is_request() {
+                format_reqwest_error(&e)
+            } else {
+                format!("Failed to parse TMDB JSON response: {e}")
+            }
+        })
     }
 
     pub async fn discover(
@@ -328,20 +331,6 @@ impl TmdbClient {
             .map(str::trim)
             .filter(|s| s.starts_with("tt"))
             .map(str::to_string))
-    }
-}
-
-fn redact_reqwest_error(err: &reqwest::Error) -> String {
-    let raw = err.to_string();
-    if let Some(idx) = raw.find("api_key=") {
-        let before = &raw[..idx];
-        let rest = &raw[idx + "api_key=".len()..];
-        let end_idx = rest
-            .find(|c: char| c == '&' || c == ' ' || c == ')' || c == '"')
-            .unwrap_or(rest.len());
-        format!("{before}api_key=<redacted>{}", &rest[end_idx..])
-    } else {
-        format!("Network error: {raw}")
     }
 }
 

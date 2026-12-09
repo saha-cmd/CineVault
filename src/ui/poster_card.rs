@@ -1,9 +1,9 @@
 use crate::image_cache::ImageCache;
-use crate::models::{AppEvent, LibraryEntry, MediaItem, WatchStatus};
+use crate::models::{format_timestamp, AppEvent, LibraryEntry, MediaItem, WatchStatus};
 use crate::ui::theme;
 use egui::{
-    vec2, Align, Color32, CornerRadius, CursorIcon, Layout, Margin, Rect, RichText, Sense, Stroke,
-    StrokeKind,
+    vec2, Align, Color32, CornerRadius, CursorIcon, Layout, Margin, Pos2, Rect, RichText, Sense,
+    Stroke, StrokeKind,
 };
 use std::sync::mpsc;
 
@@ -124,6 +124,65 @@ pub fn draw_poster_card(
                         egui::FontId::proportional(13.0),
                         theme::TEXT_MUTED,
                     );
+                }
+
+                if let PosterCardMode::Library { entry } = &mode {
+                    if entry.status == WatchStatus::Watching && entry.paused_at_seconds > 0 {
+                        let bottom_offset = if entry.runtime > 0 { 3.0 } else { 0.0 };
+                        if entry.runtime > 0 {
+                            let total_secs = (entry.runtime * 60).max(1) as f32;
+                            let frac = (entry.paused_at_seconds as f32 / total_secs).clamp(0.0, 1.0);
+                            let bar_track = Rect::from_min_max(
+                                Pos2::new(poster_rect.left(), poster_rect.bottom() - 3.0),
+                                poster_rect.max,
+                            );
+                            ui.painter().rect_filled(
+                                bar_track,
+                                CornerRadius::ZERO,
+                                Color32::from_rgba_unmultiplied(11, 15, 23, 190),
+                            );
+                            let fill_w = (bar_track.width() * frac).max(3.0);
+                            let bar_fill = Rect::from_min_size(bar_track.min, vec2(fill_w, 3.0));
+                            ui.painter().rect_filled(
+                                bar_fill,
+                                CornerRadius::ZERO,
+                                Color32::from_rgb(0x3B, 0x82, 0xF6),
+                            );
+                        }
+
+                        let badge_label =
+                            format!("⏱ Paused {}", format_timestamp(entry.paused_at_seconds));
+                        let galley = ui.painter().layout_no_wrap(
+                            badge_label,
+                            egui::FontId::proportional(11.0),
+                            Color32::from_rgb(0xE2, 0xE8, 0xF0),
+                        );
+                        let badge_w = (galley.size().x + 12.0).min(poster_rect.width() - 12.0);
+                        let badge_h = galley.size().y + 6.0;
+                        let badge_rect = Rect::from_min_size(
+                            Pos2::new(
+                                poster_rect.left() + 6.0,
+                                poster_rect.bottom() - bottom_offset - 6.0 - badge_h,
+                            ),
+                            vec2(badge_w, badge_h),
+                        );
+                        ui.painter().rect_filled(
+                            badge_rect,
+                            CornerRadius::same(6),
+                            Color32::from_rgba_unmultiplied(11, 15, 23, 215),
+                        );
+                        ui.painter().rect_stroke(
+                            badge_rect,
+                            CornerRadius::same(6),
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(59, 130, 246, 140)),
+                            StrokeKind::Inside,
+                        );
+                        ui.painter().galley(
+                            Pos2::new(badge_rect.left() + 6.0, badge_rect.top() + 3.0),
+                            galley,
+                            Color32::from_rgb(0xE2, 0xE8, 0xF0),
+                        );
+                    }
                 }
 
                 if poster_resp.hovered() {
@@ -609,6 +668,8 @@ mod tests {
         anime_entry.current_season = 1;
         anime_entry.current_episode = 3;
         anime_entry.total_episodes = 24;
+        anime_entry.runtime = 24;
+        anime_entry.paused_at_seconds = 872; // 14:32
 
         let mut movie_rect = Rect::NOTHING;
         let mut anime_rect = Rect::NOTHING;
@@ -676,6 +737,12 @@ mod tests {
         assert!(personal_rect.right() < ep_rect.left());
         assert!(ep_rect.right() < plus_rect.left());
         assert!(plus_rect.right() <= anime_rect.right());
+        assert!(texts
+            .iter()
+            .any(|(t, r)| t == "⏱ Paused 14:32" && anime_rect.contains(r.center())));
+        assert!(!texts
+            .iter()
+            .any(|(t, r)| t.contains("Paused") && movie_rect.contains(r.center())));
     }
 
     #[test]

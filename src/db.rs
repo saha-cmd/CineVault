@@ -1,5 +1,6 @@
 use crate::models::{
-    infer_data_source, parse_genres_value, LibraryEntry, LibrarySort, MediaItem, WatchStatus,
+    infer_data_source, parse_genres_value, LibraryEntry, LibrarySort, MediaCategory, MediaItem,
+    WatchStatus,
 };
 use chrono::{SecondsFormat, Utc};
 use flate2::read::GzDecoder;
@@ -37,6 +38,7 @@ CREATE TABLE IF NOT EXISTS library (
     personal_notes TEXT NOT NULL DEFAULT '',
     current_season INTEGER NOT NULL DEFAULT 1,
     current_episode INTEGER NOT NULL DEFAULT 0,
+    paused_at_seconds INTEGER NOT NULL DEFAULT 0,
     date_added TEXT NOT NULL,
     date_updated TEXT NOT NULL,
     UNIQUE(tmdb_id, media_type)
@@ -52,6 +54,11 @@ CREATE TABLE IF NOT EXISTS imdb_sync_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS discover_cache (
+    cache_key TEXT PRIMARY KEY,
+    payload_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 ";
 
 const SELECT_COLUMNS: &str = "
@@ -59,7 +66,8 @@ const SELECT_COLUMNS: &str = "
     overview, release_year, poster_path, backdrop_path, tmdb_rating,
     imdb_id, imdb_rating, genres,
     runtime, total_seasons, total_episodes, status, personal_rating,
-    personal_notes, current_season, current_episode, date_added, date_updated
+    personal_notes, current_season, current_episode, date_added, date_updated,
+    paused_at_seconds
 ";
 
 #[derive(Debug, Default, Clone)]
@@ -130,6 +138,20 @@ impl Database {
             .map_err(|e| format!("Failed to initialize SQLite schema: {e}"))?;
         run_migrations(&conn)?;
         Ok(Self { conn })
+    }
+
+    #[allow(dead_code)]
+    pub fn save_discover_cache(
+        &self,
+        cache_key: &str,
+        items: &[MediaItem],
+    ) -> Result<(), String> {
+        save_discover_cache_on_conn(&self.conn, cache_key, items)
+    }
+
+    #[allow(dead_code)]
+    pub fn load_discover_cache(&self, cache_key: &str) -> Result<Option<Vec<MediaItem>>, String> {
+        load_discover_cache_on_conn(&self.conn, cache_key)
     }
 
     pub fn needs_imdb_ratings_sync(&self) -> Result<bool, String> {
@@ -332,6 +354,11 @@ impl Database {
         let clamped_rating = entry.personal_rating.clamp(0, 10);
         let clamped_season = entry.current_season.max(1);
         let clamped_episode = clamp_episode(entry.current_episode, entry.total_episodes);
+        let clamped_paused = if entry.status == WatchStatus::Completed {
+            0
+        } else {
+            entry.paused_at_seconds.max(0)
+        };
         let stored_tmdb_id = db_tmdb_id(&merged_imdb, merged_tmdb_id);
 
         if let Some(dup_id) = duplicate_id_to_remove {
@@ -367,8 +394,9 @@ impl Database {
                             personal_notes = ?20,
                             current_season = ?21,
                             current_episode = ?22,
-                            date_updated = ?23
-                        WHERE id = ?24",
+                            date_updated = ?23,
+                            paused_at_seconds = ?24
+                        WHERE id = ?25",
                         params![
                             stored_tmdb_id,
                             entry.media_type,
@@ -393,6 +421,7 @@ impl Database {
                             clamped_season,
                             clamped_episode,
                             date_updated,
+                            clamped_paused,
                             row_id,
                         ],
                     )
@@ -411,13 +440,13 @@ impl Database {
                     overview, release_year, poster_path, backdrop_path, tmdb_rating,
                     imdb_id, imdb_rating, genres, runtime, total_seasons, total_episodes,
                     status, personal_rating, personal_notes, current_season,
-                    current_episode, date_added, date_updated
+                    current_episode, date_added, date_updated, paused_at_seconds
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6,
                     ?7, ?8, ?9, ?10, ?11,
                     ?12, ?13, ?14, ?15, ?16, ?17,
                     ?18, ?19, ?20, ?21,
-                    ?22, ?23, ?24
+                    ?22, ?23, ?24, ?25
                 )",
                 params![
                     stored_tmdb_id,
@@ -444,6 +473,7 @@ impl Database {
                     clamped_episode,
                     date_added,
                     date_updated,
+                    clamped_paused,
                 ],
             )
             .map_err(|e| format!("Failed to save library entry: {e}"))?;
@@ -487,7 +517,11 @@ impl Database {
         let affected = self
             .conn
             .execute(
-                "UPDATE library SET status = ?1, date_updated = ?2 WHERE id = ?3",
+                "UPDATE library SET
+                    status = ?1,
+                    paused_at_seconds = CASE WHEN ?1 = 'Completed' THEN 0 ELSE paused_at_seconds END,
+                    date_updated = ?2
+                 WHERE id = ?3",
                 params![status.as_str(), now, row_id],
             )
             .map_err(|e| format!("Failed to update status: {e}"))?;
@@ -519,7 +553,11 @@ impl Database {
         let now = utc_now_iso();
         self.conn
             .execute(
-                "UPDATE library SET current_episode = ?1, date_updated = ?2 WHERE id = ?3",
+                "UPDATE library SET
+                    current_episode = ?1,
+                    paused_at_seconds = CASE WHEN ?1 > current_episode THEN 0 ELSE paused_at_seconds END,
+                    date_updated = ?2
+                 WHERE id = ?3",
                 params![next_ep, now, row_id],
             )
             .map_err(|e| format!("Failed to increment episode: {e}"))?;
@@ -755,6 +793,11 @@ impl Database {
             let clamped_rating = entry.personal_rating.clamp(0, 10);
             let clamped_season = entry.current_season.max(1);
             let clamped_episode = clamp_episode(entry.current_episode, entry.total_episodes);
+            let clamped_paused = if entry.status == WatchStatus::Completed {
+                0
+            } else {
+                entry.paused_at_seconds.max(0)
+            };
 
             let existing_id: Option<i64> = if !entry.imdb_id.is_empty() {
                 tx.query_row(
@@ -809,8 +852,9 @@ impl Database {
                         personal_notes = ?20,
                         current_season = ?21,
                         current_episode = ?22,
-                        date_updated = ?23
-                    WHERE id = ?24",
+                        date_updated = ?23,
+                        paused_at_seconds = ?24
+                    WHERE id = ?25",
                     params![
                         stored_tmdb_id,
                         entry.media_type,
@@ -835,6 +879,7 @@ impl Database {
                         clamped_season,
                         clamped_episode,
                         date_updated,
+                        clamped_paused,
                         row_id,
                     ],
                 )
@@ -846,13 +891,13 @@ impl Database {
                         overview, release_year, poster_path, backdrop_path, tmdb_rating,
                         imdb_id, imdb_rating, genres, runtime, total_seasons, total_episodes,
                         status, personal_rating, personal_notes, current_season,
-                        current_episode, date_added, date_updated
+                        current_episode, date_added, date_updated, paused_at_seconds
                     ) VALUES (
                         ?1, ?2, ?3, ?4, ?5, ?6,
                         ?7, ?8, ?9, ?10, ?11,
                         ?12, ?13, ?14, ?15, ?16, ?17,
                         ?18, ?19, ?20, ?21,
-                        ?22, ?23, ?24
+                        ?22, ?23, ?24, ?25
                     )",
                     params![
                         stored_tmdb_id,
@@ -879,6 +924,7 @@ impl Database {
                         clamped_episode,
                         date_added,
                         date_updated,
+                        clamped_paused,
                     ],
                 )
                 .map_err(|e| format!("Failed importing entry '{}': {e}", entry.title))?;
@@ -1009,6 +1055,117 @@ pub fn sync_imdb_ratings_on_conn<R: Read>(
     Ok(count)
 }
 
+/// Canonical cache key for SQLite `discover_cache`.
+pub fn discover_cache_key(category: MediaCategory, page: u32) -> String {
+    let cat_slug = match category {
+        MediaCategory::All => "all",
+        MediaCategory::Movies => "movies",
+        MediaCategory::WebSeries => "tv",
+        MediaCategory::Anime => "anime",
+    };
+    format!("discover:{cat_slug}:page:{}", page.max(1))
+}
+
+fn ensure_discover_cache_table(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS discover_cache (
+            cache_key TEXT PRIMARY KEY,
+            payload_json TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+        );",
+    )
+    .map_err(|e| format!("Failed preparing discover_cache table: {e}"))
+}
+
+fn save_discover_cache_on_conn(
+    conn: &Connection,
+    cache_key: &str,
+    items: &[MediaItem],
+) -> Result<(), String> {
+    ensure_discover_cache_table(conn)?;
+    let payload_json = serde_json::to_string(items)
+        .map_err(|e| format!("Failed serializing discover cache payload: {e}"))?;
+    let updated_at = Utc::now().timestamp();
+    conn.execute(
+        "INSERT INTO discover_cache (cache_key, payload_json, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(cache_key) DO UPDATE SET
+             payload_json = excluded.payload_json,
+             updated_at = excluded.updated_at",
+        params![cache_key, payload_json, updated_at],
+    )
+    .map_err(|e| format!("Failed saving discover cache '{cache_key}': {e}"))?;
+    Ok(())
+}
+
+fn load_discover_cache_on_conn(
+    conn: &Connection,
+    cache_key: &str,
+) -> Result<Option<Vec<MediaItem>>, String> {
+    ensure_discover_cache_table(conn)?;
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT payload_json FROM discover_cache WHERE cache_key = ?1 LIMIT 1",
+            params![cache_key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Failed querying discover cache '{cache_key}': {e}"))?;
+
+    match raw {
+        Some(json) => {
+            let items: Vec<MediaItem> = serde_json::from_str(&json)
+                .map_err(|e| format!("Failed parsing discover cache JSON: {e}"))?;
+            if items.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(items))
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+/// Persist a successful Discover response for offline/slow-network fallback.
+pub fn save_discover_cache_at_path(
+    db_path: &Path,
+    category: MediaCategory,
+    page: u32,
+    items: &[MediaItem],
+) -> Result<(), String> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = db_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create database directory: {e}"))?;
+        }
+    }
+    let conn = Connection::open(db_path)
+        .map_err(|e| format!("Failed opening SQLite for discover cache save: {e}"))?;
+    let _ = conn.pragma_update(None, "journal_mode", "WAL");
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(3));
+    let key = discover_cache_key(category, page);
+    save_discover_cache_on_conn(&conn, &key, items)
+}
+
+/// Load the last cached Discover items for `(category, page)` if present.
+pub fn load_discover_cache_at_path(
+    db_path: &Path,
+    category: MediaCategory,
+    page: u32,
+) -> Result<Option<Vec<MediaItem>>, String> {
+    if !db_path.exists() {
+        return Ok(None);
+    }
+    let conn = Connection::open(db_path)
+        .map_err(|e| format!("Failed opening SQLite for discover cache read: {e}"))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(3));
+    let key = discover_cache_key(category, page);
+    load_discover_cache_on_conn(&conn, &key)
+}
+
 /// Fast read-only batch lookup helper for async background tasks.
 pub fn lookup_imdb_ratings_at_path(
     db_path: &Path,
@@ -1086,6 +1243,18 @@ fn run_migrations(conn: &Connection) -> Result<(), String> {
             [],
         )
         .map_err(|e| format!("Failed adding imdb_rating column: {e}"))?;
+    }
+
+    if !existing_cols.contains("paused_at_seconds") {
+        if let Err(e) = conn.execute(
+            "ALTER TABLE library ADD COLUMN paused_at_seconds INTEGER NOT NULL DEFAULT 0",
+            [],
+        ) {
+            let msg = e.to_string().to_ascii_lowercase();
+            if !msg.contains("duplicate column") {
+                return Err(format!("Failed adding paused_at_seconds column: {e}"));
+            }
+        }
     }
 
     conn.execute(
@@ -1213,6 +1382,7 @@ fn row_to_entry(row: &Row<'_>) -> rusqlite::Result<LibraryEntry> {
         current_episode: row.get(22)?,
         date_added: row.get(23)?,
         date_updated: row.get(24)?,
+        paused_at_seconds: row.get::<_, i32>(25).unwrap_or(0).max(0),
     })
 }
 
@@ -1511,5 +1681,93 @@ mod tests {
             )
             .unwrap();
         assert!(db.needs_imdb_ratings_sync().unwrap());
+    }
+
+    #[test]
+    fn discover_cache_round_trip_persistence_and_updates() {
+        let db = Database::open_in_memory().unwrap();
+        let key_movies = discover_cache_key(MediaCategory::Movies, 1);
+        let key_anime = discover_cache_key(MediaCategory::Anime, 1);
+
+        assert_eq!(db.load_discover_cache(&key_movies).unwrap(), None);
+
+        let initial_items = vec![
+            sample_imdb_movie("tt0111161", "The Shawshank Redemption", 9.3),
+            sample_imdb_movie("tt0468569", "The Dark Knight", 9.0),
+        ];
+        db.save_discover_cache(&key_movies, &initial_items).unwrap();
+
+        let loaded = db
+            .load_discover_cache(&key_movies)
+            .unwrap()
+            .expect("cached movies should load");
+        assert_eq!(loaded, initial_items);
+        assert_eq!(db.load_discover_cache(&key_anime).unwrap(), None);
+
+        let updated_items = vec![sample_imdb_movie("tt1375666", "Inception", 8.8)];
+        db.save_discover_cache(&key_movies, &updated_items).unwrap();
+        let reloaded = db
+            .load_discover_cache(&key_movies)
+            .unwrap()
+            .expect("updated cache should replace old payload");
+        assert_eq!(reloaded, updated_items);
+
+        // Path-based helper round-trip
+        let tmp_path = std::env::temp_dir().join(format!(
+            "cinevault_discover_cache_test_{}.db",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp_path);
+        assert_eq!(
+            load_discover_cache_at_path(&tmp_path, MediaCategory::WebSeries, 2).unwrap(),
+            None
+        );
+        save_discover_cache_at_path(&tmp_path, MediaCategory::WebSeries, 2, &initial_items)
+            .unwrap();
+        let disk_loaded = load_discover_cache_at_path(&tmp_path, MediaCategory::WebSeries, 2)
+            .unwrap()
+            .expect("disk cache should load");
+        assert_eq!(disk_loaded, initial_items);
+        let _ = fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn paused_at_seconds_persists_round_trips_and_resets_on_episode_or_completion() {
+        let db = Database::open_in_memory().unwrap();
+        let show = sample_tv_item(9901, 12);
+        let mut saved = db.upsert_from_media_item(&show, WatchStatus::Watching).unwrap();
+        assert_eq!(saved.paused_at_seconds, 0);
+
+        saved.paused_at_seconds = 4465;
+        let updated = db.upsert_entry(&saved).unwrap();
+        assert_eq!(updated.paused_at_seconds, 4465);
+
+        // JSON export & import round-trip preserves paused_at_seconds
+        let export_path = std::env::temp_dir().join(format!(
+            "cinevault_paused_export_test_{}.json",
+            std::process::id()
+        ));
+        db.export_json(&export_path).unwrap();
+        let exported_json = fs::read_to_string(&export_path).unwrap();
+        let _ = fs::remove_file(&export_path);
+
+        let mut db2 = Database::open_in_memory().unwrap();
+        let (imported, _) = db2.import_json_str(&exported_json).unwrap();
+        assert_eq!(imported, 1);
+        let restored = db2.get_by_tmdb(9901, "tv").unwrap().unwrap();
+        assert_eq!(restored.paused_at_seconds, 4465);
+
+        // increment_episode resets paused_at_seconds to 0
+        let advanced = db.increment_episode(9901, "tv").unwrap().unwrap();
+        assert_eq!(advanced.current_episode, 1);
+        assert_eq!(advanced.paused_at_seconds, 0);
+
+        // Setting status to Completed resets paused_at_seconds to 0
+        let mut paused_again = advanced;
+        paused_again.paused_at_seconds = 872;
+        db.upsert_entry(&paused_again).unwrap();
+        db.update_status(9901, "tv", WatchStatus::Completed).unwrap();
+        let completed = db.get_by_tmdb(9901, "tv").unwrap().unwrap();
+        assert_eq!(completed.paused_at_seconds, 0);
     }
 }

@@ -292,7 +292,7 @@ fn parse_env_assignment_key(line: &str) -> Option<(&str, &str)> {
     Some((&line[..prefix_end], key))
 }
 
-fn resolve_base_dir() -> PathBuf {
+pub fn resolve_base_dir() -> PathBuf {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));

@@ -1,5 +1,14 @@
+use crate::db::clamp_episode;
 use crate::image_cache::ImageCache;
-use crate::models::{AppEvent, LibraryEntry, MediaItem, WatchProvider, WatchStatus};
+use crate::models::{
+    format_timestamp, parse_timestamp, AppEvent, LibraryEntry, MediaItem, WatchProvider,
+    WatchStatus,
+};
+pub use crate::trailer_player::supports_inline_trailer;
+use crate::trailer_player::{
+    extract_youtube_video_id, playable_trailer_video_id, set_session_muted, HeroStageMeta,
+    InlineTrailerPlayer, TrailerIpcEvent,
+};
 use crate::ui::theme;
 use egui::{
     vec2, Align, Align2, Color32, CornerRadius, CursorIcon, Key, Layout, Margin, Pos2, Rect,
@@ -10,7 +19,7 @@ use std::sync::mpsc;
 const MAX_CONTAINER_WIDTH: f32 = 1440.0;
 const OUTER_SIDE_MARGIN: f32 = 28.0;
 const HERO_MIN_HEIGHT: f32 = 344.0;
-const HERO_MAX_INFO_WIDTH: f32 = 580.0;
+const HERO_MAX_INFO_WIDTH: f32 = 560.0;
 const TWO_COL_BREAKPOINT: f32 = 960.0;
 const COL_GUTTER: f32 = 16.0;
 
@@ -42,6 +51,13 @@ pub struct DetailsViewState {
     pub current_episode: i32,
     pub personal_notes: String,
     pub date_added: String,
+    pub paused_at_seconds: i32,
+    pub timestamp_input: String,
+    pub active_trailer_video_id: Option<String>,
+    pub banner_video_enabled: bool,
+    pub trailer_pip_pinned: bool,
+    pub auto_started_key: Option<String>,
+    pub trailer_player: Option<InlineTrailerPlayer>,
 }
 
 impl DetailsViewState {
@@ -90,6 +106,12 @@ impl DetailsViewState {
                 if merged.total_episodes == 0 {
                     merged.total_episodes = entry.total_episodes;
                 }
+                let trailer_supported = supports_inline_trailer(&merged);
+                let paused = if entry.status == WatchStatus::Completed {
+                    0
+                } else {
+                    entry.paused_at_seconds.max(0)
+                };
                 Self {
                     item: merged,
                     in_library: true,
@@ -101,11 +123,19 @@ impl DetailsViewState {
                     current_episode: entry.current_episode.max(0),
                     personal_notes: entry.personal_notes.clone(),
                     date_added: entry.date_added.clone(),
+                    paused_at_seconds: paused,
+                    timestamp_input: format_timestamp(paused),
+                    active_trailer_video_id: None,
+                    banner_video_enabled: trailer_supported,
+                    trailer_pip_pinned: false,
+                    auto_started_key: None,
+                    trailer_player: None,
                 }
             }
             None => {
                 let mut fresh_item = item;
                 fresh_item.watch_providers = None;
+                let trailer_supported = supports_inline_trailer(&fresh_item);
                 Self {
                     item: fresh_item,
                     in_library: false,
@@ -117,9 +147,20 @@ impl DetailsViewState {
                     current_episode: 0,
                     personal_notes: String::new(),
                     date_added: String::new(),
+                    paused_at_seconds: 0,
+                    timestamp_input: "00:00".to_string(),
+                    active_trailer_video_id: None,
+                    banner_video_enabled: trailer_supported,
+                    trailer_pip_pinned: false,
+                    auto_started_key: None,
+                    trailer_player: None,
                 }
             }
         }
+    }
+
+    pub fn is_trailer_suppressed(&self) -> bool {
+        !supports_inline_trailer(&self.item)
     }
 
     pub fn apply_loaded_details(&mut self, full: MediaItem, is_final: bool) {
@@ -128,6 +169,48 @@ impl DetailsViewState {
         self.details_error = None;
         if self.item.total_episodes > 0 && self.current_episode > self.item.total_episodes {
             self.current_episode = self.item.total_episodes;
+        }
+        if self.is_trailer_suppressed() {
+            self.banner_video_enabled = false;
+            self.close_trailer();
+        }
+    }
+
+    pub fn close_trailer(&mut self) {
+        self.active_trailer_video_id = None;
+        self.trailer_pip_pinned = false;
+        if let Some(player) = self.trailer_player.take() {
+            player.close();
+        }
+    }
+
+    fn build_hero_stage_meta(&self, image_cache: &ImageCache) -> HeroStageMeta {
+        let (bg, fg, cat_label) = theme::category_badge_colors(self.item.badge_category());
+        let rating_label = if self.item.imdb_rating > 0.0 {
+            Some(format!("★ {:.1} IMDb", self.item.imdb_rating))
+        } else if self.item.tmdb_rating > 0.0 {
+            Some(format!("★ {:.1} TMDB (Fallback)", self.item.tmdb_rating))
+        } else {
+            None
+        };
+        let (poster_disk_path, poster_fallback_url) =
+            image_cache.cached_poster_disk_path_and_url(&self.item.poster_path);
+
+        HeroStageMeta {
+            title: self.item.title.clone(),
+            original_title: self.item.original_title.clone(),
+            tagline: self.item.tagline.clone(),
+            category_label: cat_label.to_ascii_uppercase(),
+            category_bg_hex: format!("#{:02X}{:02X}{:02X}", bg.r(), bg.g(), bg.b()),
+            category_fg_hex: format!("#{:02X}{:02X}{:02X}", fg.r(), fg.g(), fg.b()),
+            release_year: self.item.release_year.clone(),
+            rating_label,
+            rotten_tomatoes: self.item.rotten_tomatoes.clone(),
+            duration_parts: format_duration_parts(&self.item),
+            genres: self.item.genres.clone(),
+            overview: self.item.overview.clone(),
+            poster_disk_path,
+            poster_fallback_url,
         }
     }
 
@@ -161,6 +244,11 @@ impl DetailsViewState {
             } else {
                 self.current_episode.max(0)
             },
+            paused_at_seconds: if self.status == WatchStatus::Completed {
+                0
+            } else {
+                self.paused_at_seconds.max(0)
+            },
             date_added: self.date_added.clone(),
             date_updated: String::new(),
         }
@@ -170,16 +258,19 @@ impl DetailsViewState {
 pub enum DetailsViewAction {
     Close,
     SaveEntry(LibraryEntry),
+    SavePausedTimestamp(LibraryEntry),
     RemoveEntry {
         imdb_id: String,
         tmdb_id: i64,
         media_type: String,
     },
     OpenUrl { url: String, label: Option<&'static str> },
+    TrailerFallback { url: String, message: String },
 }
 
 pub fn render_details_view(
     ui: &mut egui::Ui,
+    frame: Option<&eframe::Frame>,
     state: &mut DetailsViewState,
     source_tab_label: &str,
     _region: &str,
@@ -193,87 +284,232 @@ pub fn render_details_view(
     let popup_was_open = egui::Popup::is_any_open(&ctx);
     let mut notes_active = false;
 
-    ui.add_space(14.0);
+    // Drain any IPC events from the embedded WebView2 Hero/PiP HUD
+    if let Some(ref player) = state.trailer_player {
+        let events = player.drain_ipc_events();
+        for ev in events {
+            match ev {
+                TrailerIpcEvent::Unmute => set_session_muted(false),
+                TrailerIpcEvent::Mute => set_session_muted(true),
+                TrailerIpcEvent::Pip => {
+                    state.trailer_pip_pinned = true;
+                }
+                TrailerIpcEvent::Hide => {
+                    state.banner_video_enabled = false;
+                    state.close_trailer();
+                    break;
+                }
+                TrailerIpcEvent::OpenYoutube => {
+                    if let Some(ref video_id) = state.active_trailer_video_id {
+                        let external_url = state
+                            .item
+                            .trailer_url
+                            .clone()
+                            .unwrap_or_else(|| format!("https://www.youtube.com/watch?v={video_id}"));
+                        action = Some(DetailsViewAction::OpenUrl {
+                            url: external_url,
+                            label: Some("YouTube"),
+                        });
+                    }
+                }
+                TrailerIpcEvent::Ready | TrailerIpcEvent::Play | TrailerIpcEvent::Pause => {}
+            }
+        }
+    }
 
+    // Remove/destroy any trailer player immediately for Anime & Web Series
+    let suppress_trailer = state.is_trailer_suppressed();
+    if suppress_trailer {
+        state.banner_video_enabled = false;
+        state.close_trailer();
+    } else if state.banner_video_enabled {
+        // Auto-start YouTube trailer across the full Hero Banner when opening or when details arrive
+        if let Some(video_id) = playable_trailer_video_id(&state.item) {
+            let auto_key = format!("{}:{video_id}", state.item.unique_key());
+            if state.auto_started_key.as_deref() != Some(auto_key.as_str()) {
+                state.auto_started_key = Some(auto_key);
+                if state.active_trailer_video_id.as_deref() != Some(video_id.as_str()) {
+                    state.close_trailer();
+                    state.active_trailer_video_id = Some(video_id);
+                }
+            }
+        }
+    }
+
+    ui.spacing_mut().item_spacing.y = 0.0;
     let (header_w, header_pad) = widescreen_container_metrics(ui.available_width());
 
-    // Top sub-header bar: Back button + Breadcrumb trail
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.add_space(header_pad);
-        ui.allocate_ui_with_layout(
-            vec2(header_w, 34.0),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.set_width(header_w);
-                ui.set_max_width(header_w);
-                ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+    // Sticky top sub-header bar pinned strictly above ScrollArea: Back button + Breadcrumb trail
+    let header_resp = egui::Frame::new()
+        .fill(theme::BG_WINDOW)
+        .inner_margin(Margin {
+            left: 0,
+            right: 0,
+            top: 12,
+            bottom: 10,
+        })
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add_space(header_pad);
+                ui.allocate_ui_with_layout(
+                    vec2(header_w, 34.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_width(header_w);
+                        ui.set_max_width(header_w);
+                        ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
 
-                let back_btn = egui::Button::new(
-                    RichText::new(format!("← Back to {source_tab_label}"))
-                        .size(13.0)
-                        .strong()
-                        .color(theme::TEXT_PRIMARY),
-                )
-                .fill(Color32::from_rgb(0x1B, 0x22, 0x2C))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(0x2D, 0x36, 0x46)))
-                .corner_radius(CornerRadius::same(8))
-                .min_size(vec2(0.0, 30.0));
+                        let back_btn = egui::Button::new(
+                            RichText::new(format!("← Back to {source_tab_label}"))
+                                .size(13.0)
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        )
+                        .fill(Color32::from_rgb(0x1B, 0x22, 0x2C))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(0x2D, 0x36, 0x46)))
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(vec2(0.0, 30.0));
 
-                let back_resp = ui.add(back_btn).on_hover_cursor(CursorIcon::PointingHand);
-                if back_resp.clicked() {
-                    action = Some(DetailsViewAction::Close);
-                }
+                        let back_resp = ui.add(back_btn).on_hover_cursor(CursorIcon::PointingHand);
+                        if back_resp.clicked() {
+                            action = Some(DetailsViewAction::Close);
+                        }
 
-                ui.add_space(4.0);
+                        ui.add_space(4.0);
 
-                let (_, _, cat_label) = theme::category_badge_colors(state.item.badge_category());
-                ui.label(
-                    RichText::new(source_tab_label)
-                        .size(12.5)
-                        .color(theme::TEXT_MUTED),
+                        let (_, _, cat_label) =
+                            theme::category_badge_colors(state.item.badge_category());
+                        ui.label(
+                            RichText::new(source_tab_label)
+                                .size(12.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.label(RichText::new("/").size(12.5).color(theme::TEXT_MUTED));
+                        ui.label(
+                            RichText::new(cat_label)
+                                .size(12.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.label(RichText::new("/").size(12.5).color(theme::TEXT_MUTED));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&state.item.title)
+                                    .size(12.5)
+                                    .strong()
+                                    .color(Color32::from_rgb(0xF8, 0xFA, 0xFC)),
+                            )
+                            .truncate()
+                            .selectable(false),
+                        );
+                    },
                 );
-                ui.label(RichText::new("/").size(12.5).color(theme::TEXT_MUTED));
-                ui.label(
-                    RichText::new(cat_label)
-                        .size(12.5)
-                        .color(theme::TEXT_MUTED),
-                );
-                ui.label(RichText::new("/").size(12.5).color(theme::TEXT_MUTED));
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&state.item.title)
-                            .size(12.5)
-                            .strong()
-                            .color(Color32::from_rgb(0xF8, 0xFA, 0xFC)),
-                    )
-                    .truncate()
-                    .selectable(false),
-                );
-            },
-        );
-    });
+            });
+        });
 
-    ui.add_space(12.0);
+    let mut scroll_viewport_rect = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+    if scroll_viewport_rect.top() < header_resp.response.rect.bottom() {
+        scroll_viewport_rect.min.y = header_resp.response.rect.bottom();
+    }
 
-    ScrollArea::vertical()
+    let scroll_top_id = ui.make_persistent_id(("details_scroll_to_top", state.item.unique_key()));
+    let scroll_to_top = ctx.data_mut(|d| d.remove_temp::<bool>(scroll_top_id).unwrap_or(false));
+
+    let mut hero_outcome = HeroCardOutcome::default();
+
+    let mut scroll_area = ScrollArea::vertical()
         .id_salt(("details_scroll", state.item.unique_key()))
         .hscroll(false)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let (content_w, side_pad) = widescreen_container_metrics(ui.available_width());
+        .auto_shrink([false, false]);
+    if scroll_to_top {
+        scroll_area = scroll_area.vertical_scroll_offset(0.0);
+    }
 
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.add_space(side_pad);
+    scroll_area.show(ui, |ui| {
+        scroll_viewport_rect = ui.clip_rect();
+        if scroll_viewport_rect.top() < header_resp.response.rect.bottom() {
+            scroll_viewport_rect.min.y = header_resp.response.rect.bottom();
+        }
+        let (content_w, side_pad) = widescreen_container_metrics(ui.available_width());
 
-                ui.vertical(|ui| {
-                    ui.set_width(content_w);
-                    ui.set_max_width(content_w);
-                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(side_pad);
 
-                    // 1. Unified Full-Bleed Gradient Hero Card
-                    if let Some(hero_act) = draw_hero_card(
+            ui.vertical(|ui| {
+                ui.set_width(content_w);
+                ui.set_max_width(content_w);
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+
+                // 1. Unified Full-Bleed Gradient Hero Card (or In-Hero Cinema Stage when playing)
+                hero_outcome = draw_hero_card(
+                    ui,
+                    &ctx,
+                    state,
+                    content_w,
+                    scroll_viewport_rect,
+                    image_cache,
+                    runtime,
+                    tx,
+                );
+
+                if let Some(ref err) = state.details_error {
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new(format!("Could not refresh live details: {err}"))
+                            .size(12.5)
+                            .color(theme::TEXT_DANGER),
+                    );
+                }
+
+                ui.add_space(16.0);
+
+                // 2. Asymmetric 2-Column Lower Grid (or stacked when narrow)
+                if content_w >= TWO_COL_BREAKPOINT {
+                    let col_w = (content_w - COL_GUTTER) * 0.5;
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(COL_GUTTER, 0.0);
+                        ui.horizontal_top(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(col_w);
+                                ui.set_max_width(col_w);
+                                if let Some(wtw_act) = draw_where_to_watch_card(
+                                    ui,
+                                    &ctx,
+                                    state,
+                                    col_w,
+                                    image_cache,
+                                    runtime,
+                                    tx,
+                                ) {
+                                    action = Some(wtw_act);
+                                }
+                                ui.add_space(16.0);
+                                draw_top_cast_card(
+                                    ui,
+                                    &ctx,
+                                    state,
+                                    col_w,
+                                    image_cache,
+                                    runtime,
+                                    tx,
+                                );
+                            });
+
+                            ui.vertical(|ui| {
+                                ui.set_width(col_w);
+                                ui.set_max_width(col_w);
+                                let (wl_act, wl_notes_active) =
+                                    draw_watchlist_card(ui, state, col_w);
+                                notes_active = wl_notes_active;
+                                if let Some(a) = wl_act {
+                                    action = Some(a);
+                                }
+                            });
+                        });
+                    });
+                } else {
+                    if let Some(wtw_act) = draw_where_to_watch_card(
                         ui,
                         &ctx,
                         state,
@@ -282,98 +518,146 @@ pub fn render_details_view(
                         runtime,
                         tx,
                     ) {
-                        action = Some(hero_act);
+                        action = Some(wtw_act);
                     }
-
-                    if let Some(ref err) = state.details_error {
-                        ui.add_space(12.0);
-                        ui.label(
-                            RichText::new(format!("Could not refresh live details: {err}"))
-                                .size(12.5)
-                                .color(theme::TEXT_DANGER),
-                        );
-                    }
-
                     ui.add_space(16.0);
+                    draw_top_cast_card(
+                        ui,
+                        &ctx,
+                        state,
+                        content_w,
+                        image_cache,
+                        runtime,
+                        tx,
+                    );
+                    ui.add_space(16.0);
+                    let (wl_act, wl_notes_active) = draw_watchlist_card(ui, state, content_w);
+                    notes_active = wl_notes_active;
+                    if let Some(a) = wl_act {
+                        action = Some(a);
+                    }
+                }
+            });
+        });
 
-                    // 2. Asymmetric 2-Column Lower Grid (or stacked when narrow)
-                    if content_w >= TWO_COL_BREAKPOINT {
-                        let col_w = (content_w - COL_GUTTER) * 0.5;
-                        ui.scope(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(COL_GUTTER, 0.0);
-                            ui.horizontal_top(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.set_width(col_w);
-                                    ui.set_max_width(col_w);
-                                    if let Some(wtw_act) = draw_where_to_watch_card(
-                                        ui,
-                                        &ctx,
-                                        state,
-                                        col_w,
-                                        image_cache,
-                                        runtime,
-                                        tx,
-                                    ) {
-                                        action = Some(wtw_act);
-                                    }
-                                    ui.add_space(16.0);
-                                    draw_top_cast_card(
-                                        ui,
-                                        &ctx,
-                                        state,
-                                        col_w,
-                                        image_cache,
-                                        runtime,
-                                        tx,
-                                    );
-                                });
+        ui.add_space(24.0);
+    });
 
-                                ui.vertical(|ui| {
-                                    ui.set_width(col_w);
-                                    ui.set_max_width(col_w);
-                                    let (wl_act, wl_notes_active) =
-                                        draw_watchlist_card(ui, state, col_w);
-                                    notes_active = wl_notes_active;
-                                    if let Some(a) = wl_act {
-                                        action = Some(a);
-                                    }
-                                });
-                            });
-                        });
-                    } else {
-                        if let Some(wtw_act) = draw_where_to_watch_card(
-                            ui,
-                            &ctx,
-                            state,
-                            content_w,
-                            image_cache,
-                            runtime,
-                            tx,
-                        ) {
-                            action = Some(wtw_act);
+    if !suppress_trailer {
+        if let Some(trailer_url) = hero_outcome.clicked_trailer_url {
+            if let Some(video_id) = extract_youtube_video_id(&trailer_url) {
+                state.banner_video_enabled = true;
+                state.trailer_pip_pinned = false;
+                state.auto_started_key = Some(format!("{}:{video_id}", state.item.unique_key()));
+                if state.active_trailer_video_id.as_deref() != Some(video_id.as_str()) {
+                    state.close_trailer();
+                    state.active_trailer_video_id = Some(video_id);
+                }
+                ctx.request_repaint();
+            } else {
+                state.close_trailer();
+                action = Some(DetailsViewAction::TrailerFallback {
+                    url: trailer_url,
+                    message: "Opened trailer search in external browser".to_string(),
+                });
+            }
+        }
+    }
+
+    if hero_outcome.exit_theatre {
+        state.banner_video_enabled = false;
+        state.close_trailer();
+    } else if hero_outcome.expand_to_banner {
+        state.trailer_pip_pinned = false;
+        ctx.data_mut(|d| d.insert_temp(scroll_top_id, true));
+        ctx.request_repaint();
+    }
+
+    // Active trailer viewport synchronization (Full-Bleed Hero Banner vs Floating Bottom-Right PiP)
+    if !suppress_trailer && state.banner_video_enabled {
+        if let (Some(video_id), Some(hero_rect)) = (
+            state.active_trailer_video_id.clone(),
+            hero_outcome.hero_rect,
+        ) {
+            let mut pip_close_requested = false;
+            let mut pip_expand_requested = false;
+            let pip_active =
+                state.trailer_pip_pinned || hero_rect.top() < scroll_viewport_rect.top() - 4.0;
+
+            let (desired_mode, target_video_rect) = if pip_active {
+                let (pip_video_rect, expand_clicked, close_clicked) =
+                    draw_pip_mini_player(&ctx, scroll_viewport_rect);
+                pip_expand_requested = expand_clicked;
+                pip_close_requested = close_clicked;
+                ("pip", pip_video_rect.intersect(scroll_viewport_rect))
+            } else {
+                ("hero", hero_rect.intersect(scroll_viewport_rect))
+            };
+
+            if pip_close_requested {
+                state.banner_video_enabled = false;
+                state.close_trailer();
+            } else if pip_expand_requested {
+                state.trailer_pip_pinned = false;
+                ctx.data_mut(|d| d.insert_temp(scroll_top_id, true));
+                ctx.request_repaint();
+            } else if let Some(frame) = frame {
+                let needs_open = state
+                    .trailer_player
+                    .as_ref()
+                    .map(|p| p.video_id() != video_id)
+                    .unwrap_or(true);
+
+                if needs_open {
+                    if let Some(old) = state.trailer_player.take() {
+                        old.close();
+                    }
+                    let meta = state.build_hero_stage_meta(image_cache);
+                    match InlineTrailerPlayer::open(
+                        frame,
+                        &ctx,
+                        &video_id,
+                        meta,
+                        desired_mode,
+                        target_video_rect,
+                        ctx.pixels_per_point(),
+                    ) {
+                        Ok(player) => {
+                            player.set_stage_mode(desired_mode);
+                            player.update_bounds(target_video_rect, ctx.pixels_per_point());
+                            if !player.is_reveal_ready() {
+                                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                            }
+                            state.trailer_player = Some(player);
                         }
-                        ui.add_space(16.0);
-                        draw_top_cast_card(
-                            ui,
-                            &ctx,
-                            state,
-                            content_w,
-                            image_cache,
-                            runtime,
-                            tx,
-                        );
-                        ui.add_space(16.0);
-                        let (wl_act, wl_notes_active) = draw_watchlist_card(ui, state, content_w);
-                        notes_active = wl_notes_active;
-                        if let Some(a) = wl_act {
-                            action = Some(a);
+                        Err(err) => {
+                            let external_url = state
+                                .item
+                                .trailer_url
+                                .clone()
+                                .unwrap_or_else(|| {
+                                    format!("https://www.youtube.com/watch?v={video_id}")
+                                });
+                            state.banner_video_enabled = false;
+                            state.close_trailer();
+                            action = Some(DetailsViewAction::TrailerFallback {
+                                url: external_url,
+                                message: format!(
+                                    "Opened trailer in browser (inline player unavailable: {err})"
+                                ),
+                            });
                         }
                     }
-                });
-            });
-
-            ui.add_space(24.0);
-        });
+                } else if let Some(ref player) = state.trailer_player {
+                    player.set_stage_mode(desired_mode);
+                    player.update_bounds(target_video_rect, ctx.pixels_per_point());
+                    if !player.is_reveal_ready() {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                    }
+                }
+            }
+        }
+    }
 
     if action.is_none()
         && allow_escape
@@ -382,22 +666,46 @@ pub fn render_details_view(
         && !ctx.text_edit_focused()
         && ctx.input(|i| i.key_pressed(Key::Escape))
     {
-        action = Some(DetailsViewAction::Close);
+        if state.active_trailer_video_id.is_some() || state.trailer_player.is_some() {
+            state.banner_video_enabled = false;
+            state.close_trailer();
+        } else {
+            action = Some(DetailsViewAction::Close);
+        }
+    }
+
+    if matches!(
+        action,
+        Some(DetailsViewAction::Close) | Some(DetailsViewAction::RemoveEntry { .. })
+    ) {
+        state.close_trailer();
     }
 
     action
 }
 
+#[derive(Default)]
+struct HeroCardOutcome {
+    clicked_trailer_url: Option<String>,
+    hero_rect: Option<Rect>,
+    exit_theatre: bool,
+    expand_to_banner: bool,
+}
+
 fn draw_hero_card(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
-    state: &DetailsViewState,
+    state: &mut DetailsViewState,
     content_w: f32,
+    central_clip_rect: Rect,
     image_cache: &mut ImageCache,
     runtime: &tokio::runtime::Runtime,
     tx: &mpsc::Sender<AppEvent>,
-) -> Option<DetailsViewAction> {
-    let mut action: Option<DetailsViewAction> = None;
+) -> HeroCardOutcome {
+    let mut outcome = HeroCardOutcome::default();
+    let suppress_trailer = state.is_trailer_suppressed();
+    let trailer_active =
+        !suppress_trailer && state.banner_video_enabled && state.active_trailer_video_id.is_some();
 
     let bg_base_idx = ui.painter().add(Shape::Noop);
     let bg_img_idx = ui.painter().add(Shape::Noop);
@@ -451,7 +759,7 @@ fn draw_hero_card(
                         StrokeKind::Inside,
                     );
 
-                    // Right — Info & Action Buttons Column (capped at 580px)
+                    // Right — Info & Action Buttons Column (capped at 560px)
                     let avail_info_w = (inner_w - 210.0 - 24.0).max(220.0);
                     let info_w = avail_info_w.min(HERO_MAX_INFO_WIDTH);
                     ui.vertical(|ui| {
@@ -633,81 +941,101 @@ fn draw_hero_card(
                             .wrap(),
                         );
 
-                        // 6. Action Buttons Row (Watch Trailer + Watch Now)
-                        ui.add_space(14.0);
-                        ui.scope(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(12.0, 8.0);
-                            ui.horizontal_wrapped(|ui| {
-                                if let Some(ref trailer) = state.item.trailer_url {
-                                    let tr_hovered_id = ui.make_persistent_id("hero_trailer_btn");
-                                    let was_tr_hov = ui
-                                        .data(|d| d.get_temp::<bool>(tr_hovered_id).unwrap_or(false));
-                                    let tr_btn = egui::Button::new(
-                                        RichText::new("▶  Watch Trailer")
-                                            .size(13.5)
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    )
-                                    .fill(if was_tr_hov {
-                                        Color32::from_rgb(0x4F, 0x46, 0xE5)
-                                    } else {
-                                        Color32::from_rgb(0x5B, 0x61, 0xF6)
-                                    })
-                                    .stroke(Stroke::NONE)
-                                    .corner_radius(CornerRadius::same(8))
-                                    .min_size(vec2(148.0, 38.0));
-                                    let tr_resp = ui
-                                        .add(tr_btn)
-                                        .on_hover_cursor(CursorIcon::PointingHand);
-                                    ui.data_mut(|d| {
-                                        d.insert_temp(tr_hovered_id, tr_resp.hovered());
-                                    });
-                                    if tr_resp.clicked() {
-                                        action = Some(DetailsViewAction::OpenUrl {
-                                            url: trailer.clone(),
-                                            label: None,
-                                        });
+                        // 6. Action Buttons Row (only restore controls when hero video isn't covering card, plus fallback/spinner)
+                        let has_playable_yt = playable_trailer_video_id(&state.item).is_some();
+                        let show_restore_pip_btn =
+                            !suppress_trailer && trailer_active && state.trailer_pip_pinned;
+                        let show_play_or_fallback_btn = !suppress_trailer
+                            && ((!state.banner_video_enabled && state.item.trailer_url.is_some())
+                                || (state.banner_video_enabled
+                                    && !has_playable_yt
+                                    && state.item.trailer_url.is_some()));
+                        let show_action_row = show_restore_pip_btn
+                            || show_play_or_fallback_btn
+                            || state.is_loading_details;
+
+                        if show_action_row {
+                            ui.add_space(14.0);
+                            ui.scope(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if show_restore_pip_btn {
+                                        let restore_btn = egui::Button::new(
+                                            RichText::new("⬆ Restore Video")
+                                                .size(12.5)
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(Color32::from_rgba_unmultiplied(30, 27, 75, 210))
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            Color32::from_rgba_unmultiplied(129, 140, 248, 128),
+                                        ))
+                                        .corner_radius(CornerRadius::same(16))
+                                        .min_size(vec2(138.0, 32.0));
+                                        if ui
+                                            .add(restore_btn)
+                                            .on_hover_text("Restore video to Hero Banner")
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            outcome.expand_to_banner = true;
+                                        }
+                                    } else if show_play_or_fallback_btn {
+                                        if let Some(ref trailer) = state.item.trailer_url {
+                                            let is_yt = extract_youtube_video_id(trailer).is_some();
+                                            let label = if is_yt {
+                                                "▶ Play Background Trailer"
+                                            } else {
+                                                "▶  Watch Trailer"
+                                            };
+                                            let tooltip = if is_yt {
+                                                "Play background trailer"
+                                            } else {
+                                                "Watch trailer"
+                                            };
+                                            let tr_hovered_id =
+                                                ui.make_persistent_id("hero_trailer_btn");
+                                            let was_tr_hov = ui.data(|d| {
+                                                d.get_temp::<bool>(tr_hovered_id).unwrap_or(false)
+                                            });
+                                            let tr_btn = egui::Button::new(
+                                                RichText::new(label)
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(if was_tr_hov {
+                                                Color32::from_rgb(0x4F, 0x46, 0xE5)
+                                            } else {
+                                                Color32::from_rgb(0x5B, 0x61, 0xF6)
+                                            })
+                                            .stroke(Stroke::new(
+                                                1.0,
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+                                            ))
+                                            .corner_radius(CornerRadius::same(16))
+                                            .min_size(vec2(148.0, 32.0));
+                                            let tr_resp = ui
+                                                .add(tr_btn)
+                                                .on_hover_text(tooltip)
+                                                .on_hover_cursor(CursorIcon::PointingHand);
+                                            ui.data_mut(|d| {
+                                                d.insert_temp(tr_hovered_id, tr_resp.hovered());
+                                            });
+                                            if tr_resp.clicked() {
+                                                outcome.clicked_trailer_url =
+                                                    Some(trailer.clone());
+                                            }
+                                        }
                                     }
-                                }
 
-                                let &(primary_name, primary_url) =
-                                    &watch_links_for_category(state.item.is_anime)[0];
-                                let wn_hovered_id = ui.make_persistent_id("hero_watch_now_btn");
-                                let was_wn_hov = ui
-                                    .data(|d| d.get_temp::<bool>(wn_hovered_id).unwrap_or(false));
-                                let wn_btn = egui::Button::new(
-                                    RichText::new("⚡  Watch Now")
-                                        .size(13.5)
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(if was_wn_hov {
-                                    Color32::from_rgb(0xBE, 0x12, 0x3C)
-                                } else {
-                                    theme::WATCH_NOW
-                                })
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(8))
-                                .min_size(vec2(144.0, 38.0));
-                                let wn_resp = ui
-                                    .add(wn_btn)
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text(primary_url);
-                                ui.data_mut(|d| {
-                                    d.insert_temp(wn_hovered_id, wn_resp.hovered());
+                                    if state.is_loading_details {
+                                        ui.spinner();
+                                    }
                                 });
-                                if wn_resp.clicked() {
-                                    action = Some(DetailsViewAction::OpenUrl {
-                                        url: primary_url.to_string(),
-                                        label: Some(primary_name),
-                                    });
-                                }
-
-                                if state.is_loading_details {
-                                    ui.spinner();
-                                }
                             });
-                        });
+                        }
                     });
                 });
             });
@@ -719,10 +1047,27 @@ fn draw_hero_card(
         Shape::rect_filled(hero_rect, CornerRadius::same(14), Color32::from_rgb(0x0F, 0x14, 0x1C)),
     );
 
-    if !state.item.backdrop_path.is_empty() {
-        if let Some(tid) =
-            image_cache.get_or_request(ctx, "w1280", &state.item.backdrop_path, runtime, tx)
-        {
+    let has_poster = !state.item.poster_path.trim().is_empty();
+    let banner_path = if has_poster {
+        state.item.poster_path.trim()
+    } else {
+        state.item.backdrop_path.trim()
+    };
+
+    if !banner_path.is_empty() {
+        let banner_tid = image_cache
+            .get_or_request(ctx, "banner", banner_path, runtime, tx)
+            .or_else(|| {
+                if has_poster {
+                    image_cache
+                        .get_cached("w500", banner_path)
+                        .or_else(|| image_cache.get_or_request(ctx, "w342", banner_path, runtime, tx))
+                } else {
+                    None
+                }
+            });
+
+        if let Some(tid) = banner_tid {
             let uv = cover_uv_rect(ctx, tid, hero_rect);
             ui.painter().set(
                 bg_img_idx,
@@ -742,7 +1087,128 @@ fn draw_hero_card(
         StrokeKind::Inside,
     );
 
-    action
+    let _ = central_clip_rect;
+    outcome.hero_rect = Some(hero_rect);
+    outcome
+}
+
+fn draw_pip_mini_player(ctx: &egui::Context, central_clip_rect: Rect) -> (Rect, bool, bool) {
+    let pip_w = 352.0_f32.min((central_clip_rect.width() - 36.0).max(200.0));
+    let strip_h = 30.0;
+    let pip_video_h = pip_w * 9.0 / 16.0;
+    let pip_total_h = strip_h + pip_video_h;
+    let pip_pos = Pos2::new(
+        (central_clip_rect.right() - 18.0 - pip_w).max(central_clip_rect.left() + 8.0),
+        (central_clip_rect.bottom() - 18.0 - pip_total_h).max(central_clip_rect.top() + 8.0),
+    );
+
+    let mut expand_clicked = false;
+    let mut close_clicked = false;
+    let mut pip_video_rect = Rect::NOTHING;
+
+    egui::Area::new(egui::Id::unique("details_trailer_pip_area"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pip_pos)
+        .default_size(vec2(pip_w, pip_total_h))
+        .fade_in(false)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(Color32::from_rgb(0x0B, 0x0F, 0x17))
+                .stroke(Stroke::new(1.5, Color32::from_rgb(0x63, 0x66, 0xF1)))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::ZERO)
+                .show(ui, |ui| {
+                    ui.set_width(pip_w);
+                    ui.set_max_width(pip_w);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+
+                    // Top 30.0 px control strip
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(0x11, 0x17, 0x26))
+                        .corner_radius(CornerRadius {
+                            nw: 12,
+                            ne: 12,
+                            sw: 0,
+                            se: 0,
+                        })
+                        .inner_margin(Margin::symmetric(10, 4))
+                        .show(ui, |ui| {
+                            ui.allocate_ui_with_layout(
+                                vec2(pip_w - 20.0, strip_h - 8.0),
+                                Layout::right_to_left(Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+
+                                    let close_btn = egui::Button::new(
+                                        RichText::new("✕")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(Color32::from_rgb(0xF8, 0xFA, 0xFC)),
+                                    )
+                                    .fill(Color32::from_rgb(0x28, 0x1A, 0x24))
+                                    .stroke(Stroke::new(1.0, Color32::from_rgb(0x9F, 0x12, 0x39)))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(vec2(24.0, 22.0));
+                                    if ui
+                                        .add(close_btn)
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        close_clicked = true;
+                                    }
+
+                                    let expand_btn = egui::Button::new(
+                                        RichText::new("⬆ Expand to Banner")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(Color32::from_rgb(0xE2, 0xE8, 0xF0)),
+                                    )
+                                    .fill(Color32::from_rgb(0x1E, 0x1B, 0x4B))
+                                    .stroke(Stroke::new(1.0, Color32::from_rgb(0x63, 0x66, 0xF1)))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(vec2(0.0, 22.0));
+                                    if ui
+                                        .add(expand_btn)
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        expand_clicked = true;
+                                    }
+
+                                    let label_w = ui.available_width().max(80.0);
+                                    ui.allocate_ui_with_layout(
+                                        vec2(label_w, strip_h - 8.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new("🎬 Trailer PiP")
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(Color32::from_rgb(0xF8, 0xFA, 0xFC)),
+                                            );
+                                        },
+                                    );
+                                },
+                            );
+                        });
+
+                    let (rect, _) =
+                        ui.allocate_exact_size(vec2(pip_w, pip_video_h), Sense::hover());
+                    ui.painter().rect_filled(
+                        rect,
+                        CornerRadius {
+                            nw: 0,
+                            ne: 0,
+                            sw: 12,
+                            se: 12,
+                        },
+                        Color32::from_rgb(0x05, 0x07, 0x0B),
+                    );
+                    pip_video_rect = rect;
+                });
+        });
+
+    (pip_video_rect, expand_clicked, close_clicked)
 }
 
 fn draw_where_to_watch_card(
@@ -1311,6 +1777,135 @@ fn draw_cast_card(
     );
 }
 
+fn draw_progress_stepper(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    value: &mut i32,
+    min_val: i32,
+    max_val: i32,
+) -> (Rect, bool) {
+    *value = (*value).clamp(min_val, max_val);
+    let mut changed = false;
+
+    let (capsule_rect, _) = ui.allocate_exact_size(vec2(82.0, 36.0), Sense::hover());
+    let bg = Color32::from_rgb(0x1A, 0x20, 0x2C);
+    let border = Color32::from_rgb(0x2E, 0x37, 0x48);
+    let hover_bg = Color32::from_rgb(0x25, 0x2F, 0x42);
+
+    ui.painter()
+        .rect_filled(capsule_rect, CornerRadius::same(10), bg);
+    ui.painter().rect_stroke(
+        capsule_rect,
+        CornerRadius::same(10),
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+
+    let divider_x = capsule_rect.right() - 26.0;
+    let mid_y = capsule_rect.center().y;
+
+    // 1. Value area
+    let val_rect = Rect::from_min_max(capsule_rect.min, Pos2::new(divider_x, capsule_rect.bottom()));
+    ui.painter().text(
+        val_rect.center(),
+        Align2::CENTER_CENTER,
+        value.to_string(),
+        egui::FontId::proportional(14.0),
+        Color32::from_rgb(0xF8, 0xFA, 0xFC),
+    );
+
+    // 2. Top "+" button
+    let plus_rect = Rect::from_min_max(
+        Pos2::new(divider_x, capsule_rect.top()),
+        Pos2::new(capsule_rect.right(), mid_y),
+    );
+    let plus_resp = ui
+        .interact(plus_rect, id.with("inc"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    if plus_resp.hovered() {
+        ui.painter().rect_filled(
+            Rect::from_min_max(
+                Pos2::new(divider_x + 1.0, capsule_rect.top() + 1.0),
+                Pos2::new(capsule_rect.right() - 1.0, mid_y),
+            ),
+            CornerRadius {
+                nw: 0,
+                ne: 9,
+                sw: 0,
+                se: 0,
+            },
+            hover_bg,
+        );
+    }
+    ui.painter().text(
+        plus_rect.center(),
+        Align2::CENTER_CENTER,
+        "+",
+        egui::FontId::proportional(13.0),
+        Color32::from_rgb(0xE2, 0xE8, 0xF0),
+    );
+    if plus_resp.clicked() {
+        let next = (*value + 1).min(max_val);
+        if next != *value {
+            *value = next;
+            changed = true;
+        }
+    }
+
+    // 3. Bottom "−" button
+    let minus_rect = Rect::from_min_max(Pos2::new(divider_x, mid_y), capsule_rect.max);
+    let minus_resp = ui
+        .interact(minus_rect, id.with("dec"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    if minus_resp.hovered() {
+        ui.painter().rect_filled(
+            Rect::from_min_max(
+                Pos2::new(divider_x + 1.0, mid_y + 1.0),
+                Pos2::new(capsule_rect.right() - 1.0, capsule_rect.bottom() - 1.0),
+            ),
+            CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 0,
+                se: 9,
+            },
+            hover_bg,
+        );
+    }
+    ui.painter().text(
+        minus_rect.center(),
+        Align2::CENTER_CENTER,
+        "−",
+        egui::FontId::proportional(13.0),
+        Color32::from_rgb(0xE2, 0xE8, 0xF0),
+    );
+    if minus_resp.clicked() {
+        let next = (*value - 1).max(min_val);
+        if next != *value {
+            *value = next;
+            changed = true;
+        }
+    }
+
+    // Hairline divider lines
+    ui.painter().line_segment(
+        [
+            Pos2::new(divider_x, capsule_rect.top() + 1.0),
+            Pos2::new(divider_x, capsule_rect.bottom() - 1.0),
+        ],
+        Stroke::new(1.0, border),
+    );
+    ui.painter().line_segment(
+        [
+            Pos2::new(divider_x, mid_y),
+            Pos2::new(capsule_rect.right() - 1.0, mid_y),
+        ],
+        Stroke::new(1.0, border),
+    );
+
+    (capsule_rect, changed)
+}
+
 fn draw_watchlist_card(
     ui: &mut egui::Ui,
     state: &mut DetailsViewState,
@@ -1322,61 +1917,72 @@ fn draw_watchlist_card(
     egui::Frame::new()
         .fill(Color32::from_rgb(0x14, 0x19, 0x21))
         .stroke(Stroke::new(1.0, Color32::from_rgb(0x23, 0x2B, 0x38)))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(18))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::symmetric(24, 22))
         .show(ui, |ui| {
-            let inner_w = (col_w - 36.0).max(200.0);
+            let inner_w = (col_w - 48.0).max(200.0);
             ui.set_width(inner_w);
             ui.set_max_width(inner_w);
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
 
             ui.label(
                 RichText::new("My Library & Watchlist")
-                    .size(16.0)
+                    .size(20.0)
                     .strong()
                     .color(Color32::from_rgb(0xF8, 0xFA, 0xFC)),
             );
-            ui.add_space(12.0);
+            ui.add_space(16.0);
 
-            // Row 1 — Status Dropdown (~52% width) + 5-Star Personal Rating
-            ui.horizontal(|ui| {
-                ui.set_width(inner_w);
-                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-
-                let combo_w = (inner_w * 0.52).max(140.0);
-                ui.scope(|ui| {
-                    ui.spacing_mut().interact_size.y = 34.0;
-                    egui::ComboBox::from_id_salt("details_status_combo")
-                        .width(combo_w)
-                        .selected_text(
-                            RichText::new(state.status.as_str())
-                                .size(13.0)
-                                .color(theme::status_accent(state.status)),
-                        )
-                        .show_ui(ui, |ui| {
-                            for s in WatchStatus::ALL {
-                                ui.selectable_value(&mut state.status, s, s.as_str());
-                            }
-                        });
-                });
-
-                ui.add_space(14.0);
-
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
-                    ui.label(
-                        RichText::new("Personal rating:")
-                            .size(13.0)
-                            .color(Color32::from_rgb(0xCB, 0xD5, 0xE1)),
-                    );
+            // Row 1 — Compact Status Dropdown + 5-Star Personal Rating
+            ui.allocate_ui_with_layout(
+                vec2(inner_w, 36.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_width(inner_w);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
 
                     ui.scope(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
+                        ui.spacing_mut().interact_size.y = 36.0;
+                        let visuals = &mut ui.visuals_mut().widgets;
+                        visuals.inactive.weak_bg_fill = Color32::from_rgb(0x1A, 0x20, 0x2C);
+                        visuals.inactive.bg_fill = Color32::from_rgb(0x1A, 0x20, 0x2C);
+                        visuals.inactive.bg_stroke =
+                            Stroke::new(1.0, Color32::from_rgb(0x2E, 0x37, 0x48));
+                        visuals.inactive.corner_radius = CornerRadius::same(10);
+                        visuals.hovered.weak_bg_fill = Color32::from_rgb(0x1E, 0x26, 0x34);
+                        visuals.hovered.bg_fill = Color32::from_rgb(0x1E, 0x26, 0x34);
+                        visuals.hovered.bg_stroke =
+                            Stroke::new(1.0, Color32::from_rgb(0x63, 0x66, 0xF1));
+                        visuals.hovered.corner_radius = CornerRadius::same(10);
+                        visuals.active.weak_bg_fill = Color32::from_rgb(0x1A, 0x20, 0x2C);
+                        visuals.active.bg_stroke =
+                            Stroke::new(1.0, Color32::from_rgb(0x63, 0x66, 0xF1));
+                        visuals.active.corner_radius = CornerRadius::same(10);
+                        egui::ComboBox::from_id_salt("details_status_combo")
+                            .width(184.0)
+                            .selected_text(
+                                RichText::new(state.status.as_str())
+                                    .size(13.5)
+                                    .color(Color32::from_rgb(0xF1, 0xF5, 0xF9)),
+                            )
+                            .show_ui(ui, |ui| {
+                                for s in WatchStatus::ALL {
+                                    ui.selectable_value(&mut state.status, s, s.as_str());
+                                }
+                            });
+                    });
+                    if state.status == WatchStatus::Completed && state.paused_at_seconds != 0 {
+                        state.paused_at_seconds = 0;
+                        state.timestamp_input = "00:00".to_string();
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing = vec2(3.0, 0.0);
                         ui.spacing_mut().button_padding = vec2(1.0, 0.0);
                         let filled_stars = (state.personal_rating + 1) / 2;
                         let rating_tooltip = format!("{}/10", state.personal_rating);
 
-                        for star_idx in 1..=5 {
+                        for star_idx in (1..=5).rev() {
                             let is_filled = star_idx <= filled_stars;
                             let star_col = if is_filled {
                                 Color32::from_rgb(0xFB, 0xBF, 0x24)
@@ -1384,7 +1990,7 @@ fn draw_watchlist_card(
                                 Color32::from_rgb(0x37, 0x41, 0x51)
                             };
                             let star_btn = egui::Button::new(
-                                RichText::new("★").size(19.0).color(star_col),
+                                RichText::new("★").size(21.0).color(star_col),
                             )
                             .frame(false);
                             let resp = ui
@@ -1400,97 +2006,388 @@ fn draw_watchlist_card(
                                 }
                             }
                         }
+
+                        ui.add_space(7.0);
+                        ui.label(
+                            RichText::new("Personal rating:")
+                                .size(14.0)
+                                .color(Color32::from_rgb(0xCB, 0xD5, 0xE1)),
+                        );
                     });
-                });
-            });
+                },
+            );
+            ui.add_space(16.0);
 
-            // Row 2 — Season / Episode Progress
+            // Row 2 — Season / Episode Progress (episodic shows only)
             if state.item.is_episodic() {
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    ui.set_width(inner_w);
-                    ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                let max_seasons = if state.item.total_seasons > 0 {
+                    state.item.total_seasons
+                } else {
+                    999
+                };
+                let max_ep = if state.item.total_episodes > 0 {
+                    state.item.total_episodes
+                } else {
+                    9999
+                };
+                state.current_episode =
+                    clamp_episode(state.current_episode, state.item.total_episodes);
 
+                let compact_two_line = inner_w < 504.0;
+                if compact_two_line {
                     ui.label(
                         RichText::new("Season / Episode Progress:")
-                            .size(13.0)
+                            .size(14.0)
                             .color(Color32::from_rgb(0xCB, 0xD5, 0xE1)),
                     );
-                    ui.label(
-                        RichText::new(format!(
-                            "S{} Ep {}",
-                            state.current_season.max(1),
-                            state.current_episode
-                        ))
-                        .size(13.0)
-                        .strong()
-                        .color(Color32::from_rgb(0xF8, 0xFA, 0xFC)),
-                    );
+                    ui.add_space(8.0);
+                }
 
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("S").size(12.0).color(theme::TEXT_MUTED));
-                    ui.add(
-                        egui::DragValue::new(&mut state.current_season)
-                            .range(1..=999)
-                            .speed(0.2),
-                    );
-                    ui.label(RichText::new("Ep").size(12.0).color(theme::TEXT_MUTED));
-                    let max_ep = if state.item.total_episodes > 0 {
-                        state.item.total_episodes
-                    } else {
-                        9999
-                    };
-                    ui.add(
-                        egui::DragValue::new(&mut state.current_episode)
-                            .range(0..=max_ep)
-                            .speed(0.2),
-                    );
+                ui.allocate_ui_with_layout(
+                    vec2(inner_w, 36.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_width(inner_w);
+                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let at_cap = state.item.total_episodes > 0
-                            && state.current_episode >= state.item.total_episodes;
-                        ui.scope(|ui| {
-                            ui.spacing_mut().button_padding = vec2(12.0, 5.0);
-                            let ep_btn = egui::Button::new(
-                                RichText::new("+1 Ep")
-                                    .size(12.5)
+                        if !compact_two_line {
+                            ui.label(
+                                RichText::new("Season / Episode Progress:")
+                                    .size(14.0)
+                                    .color(Color32::from_rgb(0xCB, 0xD5, 0xE1)),
+                            );
+                            ui.add_space(12.0);
+                        }
+
+                        ui.label(
+                            RichText::new("S")
+                                .size(14.0)
+                                .color(Color32::from_rgb(0x94, 0xA3, 0xB8)),
+                        );
+                        ui.add_space(8.0);
+                        let (_, _season_changed) = draw_progress_stepper(
+                            ui,
+                            ui.make_persistent_id("season_stepper"),
+                            &mut state.current_season,
+                            1,
+                            max_seasons,
+                        );
+                        ui.add_space(16.0);
+                        ui.label(
+                            RichText::new("Ep")
+                                .size(14.0)
+                                .color(Color32::from_rgb(0x94, 0xA3, 0xB8)),
+                        );
+                        ui.add_space(8.0);
+                        let (_, _ep_changed) = draw_progress_stepper(
+                            ui,
+                            ui.make_persistent_id("episode_stepper"),
+                            &mut state.current_episode,
+                            0,
+                            max_ep,
+                        );
+                        ui.add_space(16.0);
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                            let at_cap = state.item.total_episodes > 0
+                                && state.current_episode >= state.item.total_episodes;
+                            let plus_ep_hov_id = ui.make_persistent_id("details_plus_ep_hov");
+                            let was_ep_hov =
+                                ui.data(|d| d.get_temp::<bool>(plus_ep_hov_id).unwrap_or(false));
+                            ui.scope(|ui| {
+                                ui.spacing_mut().button_padding = vec2(12.0, 6.0);
+                                let ep_btn = egui::Button::new(
+                                    RichText::new("+1 Ep")
+                                        .size(13.5)
+                                        .strong()
+                                        .color(Color32::from_rgb(0xF1, 0xF5, 0xF9)),
+                                )
+                                .fill(Color32::from_rgb(0x1A, 0x22, 0x32))
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if was_ep_hov && !at_cap {
+                                        Color32::from_rgb(0x63, 0x66, 0xF1)
+                                    } else {
+                                        Color32::from_rgb(0x33, 0x41, 0x55)
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(10))
+                                .min_size(vec2(76.0, 36.0));
+                                let resp = ui
+                                    .add_enabled(!at_cap, ep_btn)
+                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                ui.data_mut(|d| {
+                                    d.insert_temp(plus_ep_hov_id, resp.hovered());
+                                });
+                                if resp.clicked() {
+                                    state.current_episode = clamp_episode(
+                                        state.current_episode.saturating_add(1),
+                                        state.item.total_episodes,
+                                    );
+                                    state.paused_at_seconds = 0;
+                                    state.timestamp_input = "00:00".to_string();
+                                    if state.item.total_episodes > 0
+                                        && state.current_episode >= state.item.total_episodes
+                                    {
+                                        state.status = WatchStatus::Completed;
+                                    }
+                                    if state.in_library {
+                                        action = Some(DetailsViewAction::SaveEntry(
+                                            state.to_library_entry(),
+                                        ));
+                                    }
+                                }
+                            });
+                        });
+                    },
+                );
+                ui.add_space(16.0);
+            }
+
+            // Last Paused Timeline (shown whenever status == Watching)
+            if state.status == WatchStatus::Watching {
+                let total_secs = if state.item.runtime > 0 {
+                    state.item.runtime * 60
+                } else {
+                    0
+                };
+                if total_secs > 0 && state.paused_at_seconds > total_secs {
+                    state.paused_at_seconds = total_secs;
+                    state.timestamp_input = format_timestamp(total_secs);
+                }
+
+                let prev_paused = state.paused_at_seconds;
+                let mut timestamp_committed = false;
+
+                // 1. Timeline Header Row
+                ui.allocate_ui_with_layout(
+                    vec2(inner_w, 24.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_width(inner_w);
+                        ui.label(
+                            RichText::new("⏱ Last Paused At:")
+                                .size(14.0)
+                                .color(Color32::from_rgb(0xCB, 0xD5, 0xE1)),
+                        );
+
+                        let paused_fmt = format_timestamp(state.paused_at_seconds);
+                        let readout = if total_secs > 0 {
+                            let pct = ((state.paused_at_seconds as f64 / total_secs as f64)
+                                * 100.0)
+                                .round()
+                                .clamp(0.0, 100.0) as i32;
+                            format!("{paused_fmt} / {} ({pct}%)", format_timestamp(total_secs))
+                        } else {
+                            paused_fmt
+                        };
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(readout)
+                                    .size(13.5)
                                     .strong()
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(Color32::from_rgb(0x1E, 0x29, 0x3B))
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(0x33, 0x41, 0x55)))
-                            .corner_radius(CornerRadius::same(6));
-                            let resp = ui
-                                .add_enabled(!at_cap, ep_btn)
-                                .on_hover_cursor(CursorIcon::PointingHand);
-                            if resp.clicked() {
-                                state.current_episode += 1;
-                                if state.item.total_episodes > 0 {
-                                    state.current_episode =
-                                        state.current_episode.min(state.item.total_episodes);
+                                    .color(Color32::from_rgb(0x93, 0xC5, 0xFD)),
+                            );
+                        });
+                    },
+                );
+                ui.add_space(8.0);
+
+                // 2. Interactive Visual Scrubber Bar (when runtime > 0)
+                if total_secs > 0 {
+                    let (hit_rect, scrub_resp) =
+                        ui.allocate_exact_size(vec2(inner_w, 22.0), Sense::click_and_drag());
+                    if scrub_resp.hovered() || scrub_resp.dragged() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if scrub_resp.clicked() || scrub_resp.dragged() {
+                        if let Some(pos) = scrub_resp.interact_pointer_pos() {
+                            let frac = ((pos.x - hit_rect.left()) / hit_rect.width().max(1.0))
+                                .clamp(0.0, 1.0);
+                            let new_secs =
+                                ((frac * total_secs as f32).round() as i32).clamp(0, total_secs);
+                            if new_secs != state.paused_at_seconds {
+                                state.paused_at_seconds = new_secs;
+                                state.timestamp_input = format_timestamp(new_secs);
+                            }
+                        }
+                    }
+                    if scrub_resp.clicked() || scrub_resp.drag_stopped() {
+                        timestamp_committed = true;
+                    }
+
+                    let track_rect =
+                        Rect::from_center_size(hit_rect.center(), vec2(inner_w, 8.0));
+                    ui.painter().rect_filled(
+                        track_rect,
+                        CornerRadius::same(4),
+                        Color32::from_rgb(0x1A, 0x20, 0x2C),
+                    );
+                    ui.painter().rect_stroke(
+                        track_rect,
+                        CornerRadius::same(4),
+                        Stroke::new(1.0, Color32::from_rgb(0x2E, 0x37, 0x48)),
+                        StrokeKind::Inside,
+                    );
+
+                    let frac = (state.paused_at_seconds as f32 / total_secs as f32).clamp(0.0, 1.0);
+                    let handle_x = track_rect.left() + track_rect.width() * frac;
+                    if frac > 0.0 {
+                        let fill_rect = Rect::from_min_max(
+                            track_rect.min,
+                            Pos2::new(handle_x.max(track_rect.left() + 4.0), track_rect.bottom()),
+                        );
+                        ui.painter().rect_filled(
+                            fill_rect,
+                            CornerRadius::same(4),
+                            Color32::from_rgb(0x3B, 0x82, 0xF6),
+                        );
+                    }
+                    ui.painter().circle(
+                        Pos2::new(handle_x, track_rect.center().y),
+                        7.0,
+                        Color32::from_rgb(0xF8, 0xFA, 0xFC),
+                        Stroke::new(2.0, Color32::from_rgb(0x3B, 0x82, 0xF6)),
+                    );
+                    ui.add_space(10.0);
+                }
+
+                // 3. Precision Nudge & Exact Timestamp Input Row
+                let apply_paused = |state: &mut DetailsViewState, target: i32| {
+                    let clamped = if total_secs > 0 {
+                        target.clamp(0, total_secs)
+                    } else {
+                        target.max(0)
+                    };
+                    state.paused_at_seconds = clamped;
+                    state.timestamp_input = format_timestamp(clamped);
+                };
+                let draw_nudge_pill = |ui: &mut egui::Ui, label: &str| -> bool {
+                    ui.scope(|ui| {
+                        ui.spacing_mut().button_padding = vec2(9.0, 4.0);
+                        let btn = egui::Button::new(
+                            RichText::new(label)
+                                .size(12.0)
+                                .color(Color32::from_rgb(0xE2, 0xE8, 0xF0)),
+                        )
+                        .fill(Color32::from_rgb(0x1A, 0x20, 0x2C))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(0x2E, 0x37, 0x48)))
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(vec2(0.0, 30.0));
+                        ui.add(btn)
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                    })
+                    .inner
+                };
+
+                let ts_id = egui::Id::unique("details_paused_ts_input");
+                let ts_focused_prev = ui
+                    .data(|d| d.get_temp::<bool>(ts_id.with("was_focused")).unwrap_or(false));
+                let mut ts_focused_now = false;
+
+                ui.allocate_ui_with_layout(
+                    vec2(inner_w, 32.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_width(inner_w);
+                        ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+
+                        if draw_nudge_pill(ui, "-1m") {
+                            apply_paused(state, state.paused_at_seconds.saturating_sub(60));
+                            timestamp_committed = true;
+                        }
+                        if draw_nudge_pill(ui, "-15s") {
+                            apply_paused(state, state.paused_at_seconds.saturating_sub(15));
+                            timestamp_committed = true;
+                        }
+
+                        ui.scope(|ui| {
+                            ui.visuals_mut().extreme_bg_color = Color32::from_rgb(0x10, 0x15, 0x1E);
+                            ui.visuals_mut().widgets.inactive.bg_stroke =
+                                Stroke::new(1.0, Color32::from_rgb(0x2E, 0x37, 0x48));
+                            ui.visuals_mut().override_text_color =
+                                Some(Color32::from_rgb(0xF8, 0xFA, 0xFC));
+                            let ts_resp = ui.add(
+                                egui::TextEdit::singleline(&mut state.timestamp_input)
+                                    .id(ts_id)
+                                    .align(Align2::CENTER_CENTER)
+                                    .desired_width(78.0)
+                                    .hint_text("00:00"),
+                            );
+                            ts_focused_now = ts_resp.has_focus();
+                            let enter_pressed = ts_resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(Key::Enter));
+                            if enter_pressed || ts_resp.lost_focus() {
+                                if let Some(parsed) = parse_timestamp(&state.timestamp_input) {
+                                    apply_paused(state, parsed);
+                                    timestamp_committed = true;
+                                } else {
+                                    state.timestamp_input =
+                                        format_timestamp(state.paused_at_seconds);
                                 }
                             }
                         });
-                    });
-                });
+
+                        if draw_nudge_pill(ui, "+15s") {
+                            apply_paused(state, state.paused_at_seconds.saturating_add(15));
+                            timestamp_committed = true;
+                        }
+                        if draw_nudge_pill(ui, "+1m") {
+                            apply_paused(state, state.paused_at_seconds.saturating_add(60));
+                            timestamp_committed = true;
+                        }
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if draw_nudge_pill(ui, "Reset") {
+                                apply_paused(state, 0);
+                                timestamp_committed = true;
+                            }
+                        });
+                    },
+                );
+
+                ui.data_mut(|d| d.insert_temp(ts_id.with("was_focused"), ts_focused_now));
+                if ts_focused_now || ts_focused_prev {
+                    notes_active = true;
+                }
+
+                if state.in_library
+                    && timestamp_committed
+                    && state.paused_at_seconds != prev_paused
+                    && action.is_none()
+                {
+                    action = Some(DetailsViewAction::SavePausedTimestamp(
+                        state.to_library_entry(),
+                    ));
+                }
+
+                ui.add_space(16.0);
             }
 
             // Row 3 — Personal Notes
-            ui.add_space(12.0);
             let notes_id = egui::Id::unique("details_personal_notes");
             let notes_focused_prev = ui.data(|d| {
                 d.get_temp::<bool>(notes_id.with("was_focused"))
                     .unwrap_or(false)
             });
-            let notes_focused_now = ui
-                .scope(|ui| {
-                    ui.visuals_mut().extreme_bg_color = Color32::from_rgb(0x11, 0x16, 0x1E);
-                    ui.visuals_mut().widgets.inactive.bg_stroke =
-                        Stroke::new(1.0, Color32::from_rgb(0x26, 0x2F, 0x3D));
+            let notes_focused_now = egui::Frame::new()
+                .fill(Color32::from_rgb(0x10, 0x15, 0x1E))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(0x27, 0x30, 0x3F)))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    let notes_inner_w = (inner_w - 24.0).max(160.0);
+                    ui.set_width(notes_inner_w);
+                    ui.set_max_width(notes_inner_w);
+                    ui.visuals_mut().override_text_color =
+                        Some(Color32::from_rgb(0xF1, 0xF5, 0xF9));
                     let notes_resp = ui.add(
                         egui::TextEdit::multiline(&mut state.personal_notes)
                             .id(notes_id)
-                            .desired_width(inner_w)
+                            .frame(egui::Frame::NONE)
+                            .desired_width(notes_inner_w)
                             .desired_rows(4)
                             .hint_text("Personal Notes"),
                     );
@@ -1498,10 +2395,10 @@ fn draw_watchlist_card(
                 })
                 .inner;
             ui.data_mut(|d| d.insert_temp(notes_id.with("was_focused"), notes_focused_now));
-            notes_active = notes_focused_now || notes_focused_prev;
+            notes_active = notes_active || notes_focused_now || notes_focused_prev;
+            ui.add_space(16.0);
 
             // Row 4 — Full-Width Save Action Row (+ Remove if saved)
-            ui.add_space(12.0);
             ui.horizontal(|ui| {
                 ui.set_width(inner_w);
                 ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
@@ -1523,14 +2420,14 @@ fn draw_watchlist_card(
                 let was_save_hov = ui.data(|d| d.get_temp::<bool>(save_hov_id).unwrap_or(false));
                 let save_btn = egui::Button::new(
                     RichText::new(save_label)
-                        .size(13.5)
+                        .size(14.0)
                         .strong()
-                        .color(Color32::WHITE),
+                        .color(Color32::from_rgb(0xF8, 0xFA, 0xFC)),
                 )
                 .fill(if was_save_hov {
-                    Color32::from_rgb(0x63, 0x66, 0xF1)
+                    Color32::from_rgb(0x25, 0x2F, 0x42)
                 } else {
-                    Color32::from_rgb(0x1E, 0x25, 0x32)
+                    Color32::from_rgb(0x1A, 0x21, 0x2E)
                 })
                 .stroke(Stroke::new(
                     1.0,
@@ -1540,8 +2437,8 @@ fn draw_watchlist_card(
                         Color32::from_rgb(0x33, 0x41, 0x55)
                     },
                 ))
-                .corner_radius(CornerRadius::same(8))
-                .min_size(vec2(save_w, 36.0));
+                .corner_radius(CornerRadius::same(10))
+                .min_size(vec2(save_w, 40.0));
                 let save_resp = ui
                     .add(save_btn)
                     .on_hover_cursor(CursorIcon::PointingHand);
@@ -1553,14 +2450,14 @@ fn draw_watchlist_card(
                 if state.in_library {
                     let rm_btn = egui::Button::new(
                         RichText::new("Remove")
-                            .size(13.0)
+                            .size(13.5)
                             .strong()
                             .color(Color32::from_rgb(0xFC, 0xA5, 0xA5)),
                     )
-                    .fill(Color32::from_rgb(0x2A, 0x16, 0x1B))
+                    .fill(Color32::from_rgb(0x29, 0x16, 0x1B))
                     .stroke(Stroke::new(1.0, Color32::from_rgb(0x7F, 0x1D, 0x1D)))
-                    .corner_radius(CornerRadius::same(8))
-                    .min_size(vec2(rm_width, 36.0));
+                    .corner_radius(CornerRadius::same(10))
+                    .min_size(vec2(rm_width, 40.0));
                     if ui
                         .add(rm_btn)
                         .on_hover_cursor(CursorIcon::PointingHand)
@@ -1667,36 +2564,46 @@ fn widescreen_container_metrics(available_width: f32) -> (f32, f32) {
     (content_w, side_pad)
 }
 
+fn compute_cover_uv(tex_size: egui::Vec2, target_rect: Rect, focal_y: f32) -> Rect {
+    if tex_size.x <= 0.0 || tex_size.y <= 0.0 {
+        return Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    }
+    let tex_aspect = tex_size.x / tex_size.y.max(1.0);
+    let rect_aspect = target_rect.width() / target_rect.height().max(1.0);
+    if tex_aspect < rect_aspect {
+        let uv_h = (tex_aspect / rect_aspect).clamp(0.18, 1.0);
+        let uv_top = ((1.0 - uv_h) * focal_y).clamp(0.0, 1.0 - uv_h);
+        let uv_bottom = (uv_top + uv_h).clamp(0.0, 1.0);
+        Rect::from_min_max(Pos2::new(0.0, uv_top), Pos2::new(1.0, uv_bottom))
+    } else {
+        let uv_w = (rect_aspect / tex_aspect).clamp(0.18, 1.0);
+        let uv_left = ((1.0 - uv_w) * 0.5).clamp(0.0, 1.0 - uv_w);
+        let uv_right = (uv_left + uv_w).clamp(0.0, 1.0);
+        Rect::from_min_max(Pos2::new(uv_left, 0.0), Pos2::new(uv_right, 1.0))
+    }
+}
+
 fn cover_uv_rect(ctx: &egui::Context, tid: egui::TextureId, target_rect: Rect) -> Rect {
-    let tex_aspect = ctx
+    let tex_size = ctx
         .tex_manager()
         .read()
         .meta(tid)
-        .filter(|m| m.resolution[1] > 0)
-        .map(|m| m.resolution[0] as f32 / m.resolution[1] as f32)
-        .unwrap_or(16.0 / 9.0);
-    let rect_aspect = target_rect.width() / target_rect.height().max(1.0);
-    if rect_aspect > tex_aspect {
-        let v_span = (tex_aspect / rect_aspect).clamp(0.1, 1.0);
-        let v_min = (1.0 - v_span) * 0.35;
-        Rect::from_min_max(Pos2::new(0.0, v_min), Pos2::new(1.0, v_min + v_span))
-    } else {
-        let u_span = (rect_aspect / tex_aspect).clamp(0.1, 1.0);
-        let u_min = (1.0 - u_span) * 0.5;
-        Rect::from_min_max(Pos2::new(u_min, 0.0), Pos2::new(u_min + u_span, 1.0))
-    }
+        .filter(|m| m.resolution[0] > 0 && m.resolution[1] > 0)
+        .map(|m| vec2(m.resolution[0] as f32, m.resolution[1] as f32))
+        .unwrap_or_else(|| vec2(1000.0, 1500.0));
+    compute_cover_uv(tex_size, target_rect, 0.24)
 }
 
 fn scrim_color_at_fraction(x_frac: f32) -> Color32 {
     let f = x_frac.clamp(0.0, 1.0);
-    let alpha = if f <= 0.48 {
-        238.0
-    } else if f <= 0.68 {
-        let t = (f - 0.48) / 0.20;
-        238.0 + (135.0 - 238.0) * t
+    let alpha = if f <= 0.46 {
+        242.0
+    } else if f <= 0.66 {
+        let t = (f - 0.46) / 0.20;
+        242.0 + (145.0 - 242.0) * t
     } else {
-        let t = (f - 0.68) / 0.32;
-        135.0 + (55.0 - 135.0) * t
+        let t = (f - 0.66) / 0.34;
+        145.0 + (45.0 - 145.0) * t
     };
     Color32::from_rgba_unmultiplied(15, 20, 28, alpha.round() as u8)
 }
@@ -1712,8 +2619,8 @@ fn build_hero_scrim_mesh(rect: Rect, radius: f32) -> Shape {
         let theta = std::f32::consts::FRAC_PI_2 * (i as f32 / corner_steps as f32);
         xs.push(rect.left() + r * (1.0 - theta.cos()));
     }
-    let mid1 = rect.left() + w * 0.48;
-    let mid2 = rect.left() + w * 0.68;
+    let mid1 = rect.left() + w * 0.46;
+    let mid2 = rect.left() + w * 0.66;
     if mid1 > rect.left() + r && mid1 < rect.right() - r {
         xs.push(mid1);
     }
@@ -1916,6 +2823,7 @@ mod tests {
                         .show(ui, |ui| {
                             render_details_view(
                                 ui,
+                                None,
                                 &mut state,
                                 "Discover",
                                 "US",
@@ -1932,8 +2840,8 @@ mod tests {
 
             assert!(texts.iter().any(|(t, _)| t == "← Back to Discover"));
             assert!(texts.iter().any(|(t, _)| t == "Whalefall"));
-            assert!(texts.iter().any(|(t, _)| t == "▶  Watch Trailer"));
-            assert!(texts.iter().any(|(t, _)| t == "⚡  Watch Now"));
+            assert!(!texts.iter().any(|(t, _)| t == "▶  Watch Trailer"));
+            assert!(!texts.iter().any(|(t, _)| t.contains("Watch Now")));
 
             if win_h >= 960.0 {
                 let wtw = texts
@@ -1988,6 +2896,7 @@ mod tests {
                 egui::CentralPanel::default().show(ui, |ui| {
                     render_details_view(
                         ui,
+                        None,
                         &mut state,
                         "My Library",
                         "US",
@@ -2012,6 +2921,7 @@ mod tests {
                 egui::CentralPanel::default().show(ui, |ui| {
                     render_details_view(
                         ui,
+                        None,
                         &mut state,
                         "My Library",
                         "US",
@@ -2042,6 +2952,7 @@ mod tests {
             egui::CentralPanel::default().show(ui, |ui| {
                 blocked_act = render_details_view(
                     ui,
+                    None,
                     &mut state,
                     "My Library",
                     "US",
@@ -2066,6 +2977,7 @@ mod tests {
                 egui::CentralPanel::default().show(ui, |ui| {
                     render_details_view(
                         ui,
+                        None,
                         &mut state,
                         "My Library",
                         "US",
@@ -2084,6 +2996,7 @@ mod tests {
             egui::CentralPanel::default().show(ui, |ui| {
                 notes_esc_act = render_details_view(
                     ui,
+                    None,
                     &mut state,
                     "My Library",
                     "US",
@@ -2102,6 +3015,7 @@ mod tests {
             egui::CentralPanel::default().show(ui, |ui| {
                 close_act = render_details_view(
                     ui,
+                    None,
                     &mut state,
                     "My Library",
                     "US",
@@ -2135,6 +3049,7 @@ mod tests {
                 egui::CentralPanel::default().show(ui, |ui| {
                     render_details_view(
                         ui,
+                        None,
                         &mut movie_state,
                         "Discover",
                         "US",
@@ -2159,6 +3074,7 @@ mod tests {
         assert!(texts.iter().any(|(t, _)| t == "Amazon Prime Video"));
         assert!(texts.iter().any(|(t, _)| t == "with Ads"));
         assert!(!texts.iter().any(|(t, _)| t == "Rent" || t == "Buy" || t == "Check TMDB Watch Page"));
+        assert!(!texts.iter().any(|(t, _)| t.contains("Watch Now")));
         assert!(!texts.iter().any(|(t, _)| t == "Anikoto"));
         assert!(!texts.iter().any(|(t, _)| t == "AniWatch"));
 
@@ -2195,6 +3111,7 @@ mod tests {
                         egui::CentralPanel::default().show(ui, |ui| {
                             render_details_view(
                                 ui,
+                                None,
                                 &mut movie_state,
                                 "Discover",
                                 "US",
@@ -2211,7 +3128,41 @@ mod tests {
             assert_eq!(movie_state.personal_rating, expected);
         }
 
-        // Anime -> Anikoto & AniWatch + Watch Now opens Anikoto
+        // Web Series (non-anime tv) -> Watch Now is absent, Quick Links keep Net11 & Vidbox
+        let mut series_state = sample_details_state();
+        series_state.item.media_type = "tv".to_string();
+        series_state.item.is_anime = false;
+        series_state.item.trailer_url = None;
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1000.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_details_view(
+                        ui,
+                        None,
+                        &mut series_state,
+                        "Discover",
+                        "US",
+                        true,
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    );
+                });
+            },
+        );
+        let series_texts = collect_text_rects(&out.shapes);
+        out.textures_delta.clear();
+        assert!(!series_texts.iter().any(|(t, _)| t.contains("Watch Now")));
+        assert!(!series_texts.iter().any(|(t, _)| t == "▶  Watch Trailer"));
+        assert!(series_texts.iter().any(|(t, _)| t == "Where to Watch 🎬"));
+        assert!(series_texts.iter().any(|(t, _)| t == "Net11"));
+        assert!(series_texts.iter().any(|(t, _)| t == "Vidbox"));
+
+        // Anime -> Anikoto & AniWatch in Quick Links, no Watch Now button
         let mut anime_state = sample_details_state();
         anime_state.item.is_anime = true;
         anime_state.item.media_type = "tv".to_string();
@@ -2224,6 +3175,7 @@ mod tests {
                 egui::CentralPanel::default().show(ui, |ui| {
                     render_details_view(
                         ui,
+                        None,
                         &mut anime_state,
                         "Discover",
                         "US",
@@ -2241,22 +3193,23 @@ mod tests {
         assert!(anime_texts.iter().any(|(t, _)| t == "AniWatch"));
         assert!(!anime_texts.iter().any(|(t, _)| t == "Net11"));
         assert!(!anime_texts.iter().any(|(t, _)| t == "Vidbox"));
+        assert!(!anime_texts.iter().any(|(t, _)| t.contains("Watch Now")));
 
-        let wn_pos = anime_texts
+        let anikoto_pos = anime_texts
             .iter()
-            .find(|(t, _)| t == "⚡  Watch Now")
-            .expect("missing Watch Now button")
+            .find(|(t, _)| t == "Ani")
+            .expect("missing Anikoto tile logo")
             .1
             .center();
-        let mut wn_act = None;
+        let mut quick_act = None;
         for pressed in [true, false] {
             let mut out = ctx.run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1000.0))),
                     events: vec![
-                        Event::PointerMoved(wn_pos),
+                        Event::PointerMoved(anikoto_pos),
                         Event::PointerButton {
-                            pos: wn_pos,
+                            pos: anikoto_pos,
                             button: egui::PointerButton::Primary,
                             pressed,
                             modifiers: Modifiers::NONE,
@@ -2268,6 +3221,7 @@ mod tests {
                     egui::CentralPanel::default().show(ui, |ui| {
                         let act = render_details_view(
                             ui,
+                            None,
                             &mut anime_state,
                             "Discover",
                             "US",
@@ -2277,7 +3231,7 @@ mod tests {
                             &tx,
                         );
                         if act.is_some() {
-                            wn_act = act;
+                            quick_act = act;
                         }
                     });
                 },
@@ -2285,7 +3239,7 @@ mod tests {
             out.textures_delta.clear();
         }
         assert!(matches!(
-            wn_act,
+            quick_act,
             Some(DetailsViewAction::OpenUrl {
                 ref url,
                 label: Some("Anikoto")
@@ -2315,6 +3269,7 @@ mod tests {
                 egui::CentralPanel::default().show(ui, |ui| {
                     render_details_view(
                         ui,
+                        None,
                         &mut empty_stream_state,
                         "Discover",
                         "IN",
@@ -2335,5 +3290,1265 @@ mod tests {
         assert!(!empty_texts
             .iter()
             .any(|(t, _)| t == "Rent" || t == "Buy" || t == "Check TMDB Watch Page"));
+    }
+
+    #[test]
+    fn inline_trailer_theatre_opens_renders_above_where_to_watch_and_falls_back_for_search_urls() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut cache = test_image_cache();
+
+        // 1. Standard YouTube watch URL -> auto-starts Full-Bleed Hero Banner trailer immediately
+        let mut state = sample_details_state();
+        state.item.trailer_url = Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string());
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1200.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_details_view(
+                        ui,
+                        None,
+                        &mut state,
+                        "Discover",
+                        "US",
+                        true,
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    );
+                });
+            },
+        );
+        let open_texts = collect_text_rects(&out.shapes);
+        out.textures_delta.clear();
+        assert!(state.banner_video_enabled);
+        assert_eq!(state.active_trailer_video_id.as_deref(), Some("dQw4w9WgXcQ"));
+        assert!(!state.trailer_pip_pinned);
+        let wtw_before_rect = open_texts
+            .iter()
+            .find(|(t, _)| t == "Where to Watch 🎬")
+            .expect("missing Where to Watch")
+            .1;
+        assert!(!open_texts.iter().any(|(t, _)| t.contains("Mini Player")));
+        assert!(!open_texts.iter().any(|(t, _)| t.contains("Hide Video")));
+        assert!(!open_texts.iter().any(|(t, _)| t.contains("Watch Now")));
+
+        // Pin PiP mode (triggered via WebView2 HUD IPC) -> shows Hero "⬆ Restore Video" and bottom-right PiP bar
+        state.trailer_pip_pinned = true;
+        let mut pip_texts = Vec::new();
+        for step in 0..2 {
+            let mut pip_repaint_out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1200.0))),
+                    time: Some(step as f64 * 0.05),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        render_details_view(
+                            ui,
+                            None,
+                            &mut state,
+                            "Discover",
+                            "US",
+                            true,
+                            &mut cache,
+                            &rt,
+                            &tx,
+                        );
+                    });
+                },
+            );
+            pip_texts = collect_text_rects(&pip_repaint_out.shapes);
+            pip_repaint_out.textures_delta.clear();
+        }
+
+        assert!(pip_texts.iter().any(|(t, _)| t == "🎬 Trailer PiP"));
+        assert!(pip_texts.iter().any(|(t, _)| t == "⬆ Restore Video"));
+        assert!(pip_texts.iter().any(|(t, _)| t == "⬆ Expand to Banner"));
+        assert!(pip_texts.iter().any(|(t, _)| t == "✕"));
+
+        // Click "⬆ Restore Video" -> restores Full-Bleed Hero Banner mode without shifting Hero Card
+        let expand_pos = pip_texts
+            .iter()
+            .find(|(t, _)| t == "⬆ Restore Video")
+            .unwrap()
+            .1
+            .center();
+        for e_pressed in [true, false] {
+            let mut e_out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1200.0))),
+                    events: vec![
+                        Event::PointerMoved(expand_pos),
+                        Event::PointerButton {
+                            pos: expand_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: e_pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        render_details_view(
+                            ui,
+                            None,
+                            &mut state,
+                            "Discover",
+                            "US",
+                            true,
+                            &mut cache,
+                            &rt,
+                            &tx,
+                        );
+                    });
+                },
+            );
+            e_out.textures_delta.clear();
+        }
+        assert!(!state.trailer_pip_pinned);
+
+        // First Esc hides background video without closing Details View; shows "▶ Play Background Trailer"
+        let esc_input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1200.0))),
+            events: vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut first_esc_act = None;
+        let mut esc1_out = ctx.run_ui(esc_input.clone(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                first_esc_act = render_details_view(
+                    ui,
+                    None,
+                    &mut state,
+                    "Discover",
+                    "US",
+                    true,
+                    &mut cache,
+                    &rt,
+                    &tx,
+                );
+            });
+        });
+        let hidden_texts = collect_text_rects(&esc1_out.shapes);
+        esc1_out.textures_delta.clear();
+        assert!(first_esc_act.is_none());
+        assert!(!state.banner_video_enabled);
+        assert!(state.active_trailer_video_id.is_none());
+        let wtw_after_rect = hidden_texts
+            .iter()
+            .find(|(t, _)| t == "Where to Watch 🎬")
+            .unwrap()
+            .1;
+        assert!((wtw_after_rect.top() - wtw_before_rect.top()).abs() < 1.0);
+
+        // Next frame shows "▶ Play Background Trailer" and clicking it re-enables video
+        let mut hidden_frame = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1200.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_details_view(
+                        ui,
+                        None,
+                        &mut state,
+                        "Discover",
+                        "US",
+                        true,
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    );
+                });
+            },
+        );
+        let replay_texts = collect_text_rects(&hidden_frame.shapes);
+        hidden_frame.textures_delta.clear();
+        let replay_pos = replay_texts
+            .iter()
+            .find(|(t, _)| t == "▶ Play Background Trailer")
+            .expect("missing Play Background Trailer button")
+            .1
+            .center();
+        for p in [true, false] {
+            let mut r_out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1200.0))),
+                    events: vec![
+                        Event::PointerMoved(replay_pos),
+                        Event::PointerButton {
+                            pos: replay_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: p,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        render_details_view(
+                            ui,
+                            None,
+                            &mut state,
+                            "Discover",
+                            "US",
+                            true,
+                            &mut cache,
+                            &rt,
+                            &tx,
+                        );
+                    });
+                },
+            );
+            r_out.textures_delta.clear();
+        }
+        assert!(state.banner_video_enabled);
+        assert_eq!(state.active_trailer_video_id.as_deref(), Some("dQw4w9WgXcQ"));
+
+        // Press Esc twice: first hides video, second closes Details View
+        for step in 0..2 {
+            let mut esc_act = None;
+            let mut e_out = ctx.run_ui(esc_input.clone(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    esc_act = render_details_view(
+                        ui,
+                        None,
+                        &mut state,
+                        "Discover",
+                        "US",
+                        true,
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    );
+                });
+            });
+            e_out.textures_delta.clear();
+            if step == 0 {
+                assert!(esc_act.is_none());
+                assert!(!state.banner_video_enabled);
+            } else {
+                assert!(matches!(esc_act, Some(DetailsViewAction::Close)));
+            }
+        }
+
+        // 2. Fallback YouTube search URL -> emits TrailerFallback instead of inline theatre
+        let mut search_state = sample_details_state();
+        search_state.item.trailer_url =
+            Some("https://www.youtube.com/results?search_query=whalefall+trailer".to_string());
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1200.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_details_view(
+                        ui,
+                        None,
+                        &mut search_state,
+                        "Discover",
+                        "US",
+                        true,
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    );
+                });
+            },
+        );
+        let s_texts = collect_text_rects(&out.shapes);
+        out.textures_delta.clear();
+        let s_btn_pos = s_texts
+            .iter()
+            .find(|(t, _)| t == "▶  Watch Trailer")
+            .unwrap()
+            .1
+            .center();
+        let mut fallback_act = None;
+        for pressed in [true, false] {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1200.0))),
+                    events: vec![
+                        Event::PointerMoved(s_btn_pos),
+                        Event::PointerButton {
+                            pos: s_btn_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let act = render_details_view(
+                            ui,
+                            None,
+                            &mut search_state,
+                            "Discover",
+                            "US",
+                            true,
+                            &mut cache,
+                            &rt,
+                            &tx,
+                        );
+                        if act.is_some() {
+                            fallback_act = act;
+                        }
+                    });
+                },
+            );
+            out.textures_delta.clear();
+        }
+        assert!(search_state.active_trailer_video_id.is_none());
+        assert!(matches!(
+            fallback_act,
+            Some(DetailsViewAction::TrailerFallback { ref url, .. })
+                if url == "https://www.youtube.com/results?search_query=whalefall+trailer"
+        ));
+    }
+
+    #[test]
+    fn scroll_activates_pip_and_narrow_cinema_stage_stacks_without_overflow() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut cache = test_image_cache();
+
+        let mut state = sample_details_state();
+        state.item.trailer_url = Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string());
+        state.active_trailer_video_id = Some("dQw4w9WgXcQ".to_string());
+        state.trailer_pip_pinned = false;
+
+        // 1. Initial narrow render (< 960px) -> stacked Cinema Stage fits cleanly
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(780.0, 900.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_details_view(
+                        ui,
+                        None,
+                        &mut state,
+                        "Discover",
+                        "US",
+                        true,
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    );
+                });
+            },
+        );
+        let narrow_texts = collect_text_rects(&out.shapes);
+        out.textures_delta.clear();
+        assert!(!narrow_texts.iter().any(|(t, _)| t.contains("Mini Player")));
+        assert!(!narrow_texts.iter().any(|(t, _)| t.contains("Hide Video")));
+        let initial_back_rect = narrow_texts
+            .iter()
+            .find(|(t, _)| t == "← Back to Discover")
+            .expect("missing sticky back button before scroll")
+            .1;
+        for (label, rect) in &narrow_texts {
+            assert!(
+                rect.right() <= 780.0 - 16.0,
+                "narrow Hero text '{label}' overflowed: {rect:?}"
+            );
+        }
+
+        // 2. Scroll down at 1360x700 -> auto-docks PiP without manual pin
+        for step in 0..3 {
+            let mut s_out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 700.0))),
+                    time: Some(step as f64 * 0.1),
+                    events: vec![
+                        Event::PointerMoved(Pos2::new(680.0, 350.0)),
+                        Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: vec2(0.0, -90.0),
+                            phase: egui::TouchPhase::Move,
+                            source: egui::MouseWheelSource::Unknown,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        render_details_view(
+                            ui,
+                            None,
+                            &mut state,
+                            "Discover",
+                            "US",
+                            true,
+                            &mut cache,
+                            &rt,
+                            &tx,
+                        );
+                    });
+                },
+            );
+            s_out.textures_delta.clear();
+        }
+        let mut pip_out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 700.0))),
+                time: Some(0.5),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_details_view(
+                        ui,
+                        None,
+                        &mut state,
+                        "Discover",
+                        "US",
+                        true,
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    );
+                });
+            },
+        );
+        let pip_texts = collect_text_rects(&pip_out.shapes);
+        pip_out.textures_delta.clear();
+
+        assert!(!state.trailer_pip_pinned);
+        assert!(pip_texts.iter().any(|(t, _)| t == "🎬 Trailer PiP"));
+        let scrolled_back_rect = pip_texts
+            .iter()
+            .find(|(t, _)| t == "← Back to Discover")
+            .expect("sticky back button should remain visible while scrolled down")
+            .1;
+        assert!(
+            (scrolled_back_rect.top() - initial_back_rect.top()).abs() < 0.5
+                && scrolled_back_rect.top() >= 10.0,
+            "sticky back button should not scroll or clip: initial={initial_back_rect:?}, scrolled={scrolled_back_rect:?}"
+        );
+        assert!(
+            pip_texts.iter().any(|(t, r)| t == "Movie" && r.top() >= 10.0),
+            "sticky breadcrumb category should remain visible above ScrollArea"
+        );
+        let restore_pos = pip_texts
+            .iter()
+            .find(|(t, _)| t == "⬆ Expand to Banner")
+            .expect("missing Expand to Banner button")
+            .1
+            .center();
+
+        // 3. Click "⬆ Expand to Banner" -> scrolls back to top and exits PiP mode
+        for r_pressed in [true, false] {
+            let mut r_out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 700.0))),
+                    events: vec![
+                        Event::PointerMoved(restore_pos),
+                        Event::PointerButton {
+                            pos: restore_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: r_pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        render_details_view(
+                            ui,
+                            None,
+                            &mut state,
+                            "Discover",
+                            "US",
+                            true,
+                            &mut cache,
+                            &rt,
+                            &tx,
+                        );
+                    });
+                },
+            );
+            r_out.textures_delta.clear();
+        }
+        let mut restored_out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 700.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_details_view(
+                        ui,
+                        None,
+                        &mut state,
+                        "Discover",
+                        "US",
+                        true,
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    );
+                });
+            },
+        );
+        let restored_texts = collect_text_rects(&restored_out.shapes);
+        restored_out.textures_delta.clear();
+        assert!(!restored_texts.iter().any(|(t, _)| t == "🎬 Trailer PiP"));
+        assert!(!restored_texts.iter().any(|(t, _)| t.contains("Mini Player")));
+        assert!(!restored_texts.iter().any(|(t, _)| t.contains("Hide Video")));
+        let restored_back_rect = restored_texts
+            .iter()
+            .find(|(t, _)| t == "← Back to Discover")
+            .expect("sticky back button should remain intact after restoring from PiP")
+            .1;
+        assert!((restored_back_rect.top() - initial_back_rect.top()).abs() < 0.5);
+    }
+
+    #[test]
+    fn compute_cover_uv_preserves_aspect_and_upper_focal_for_portrait_poster() {
+        let hero_rect = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 350.0));
+        let uv = compute_cover_uv(vec2(500.0, 750.0), hero_rect, 0.24);
+
+        assert!(uv.min.x >= 0.0 && uv.max.x <= 1.0);
+        assert!(uv.min.y >= 0.0 && uv.max.y <= 1.0);
+        assert!((uv.min.x - 0.0).abs() < 1e-5);
+        assert!((uv.max.x - 1.0).abs() < 1e-5);
+        assert!(uv.min.y < 0.25, "upper focal region should start above 0.25, got {}", uv.min.y);
+        assert!(uv.height() > 0.18 && uv.height() < 0.25);
+
+        // Landscape texture inside narrower target -> horizontal center crop
+        let narrow_rect = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 400.0));
+        let land_uv = compute_cover_uv(vec2(1600.0, 900.0), narrow_rect, 0.24);
+        assert!((land_uv.min.y - 0.0).abs() < 1e-5);
+        assert!((land_uv.max.y - 1.0).abs() < 1e-5);
+        assert!(land_uv.min.x > 0.0 && land_uv.max.x < 1.0);
+        assert!((land_uv.min.x - (1.0 - land_uv.max.x)).abs() < 1e-5);
+    }
+
+    fn collect_textured_rects(
+        shapes: &[egui::epaint::ClippedShape],
+    ) -> Vec<(Rect, Rect, egui::TextureId)> {
+        fn walk(shape: &Shape, out: &mut Vec<(Rect, Rect, egui::TextureId)>) {
+            match shape {
+                Shape::Vec(children) => {
+                    for ch in children {
+                        walk(ch, out);
+                    }
+                }
+                Shape::Rect(rs) => {
+                    if let Some(ref brush) = rs.brush {
+                        if brush.fill_texture_id != egui::TextureId::default() {
+                            out.push((rs.rect, brush.uv, brush.fill_texture_id));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn hero_banner_uses_poster_for_movie_series_and_anime_without_backdrop() {
+        use crate::image_cache::make_cache_key;
+        use crate::models::DecodedImage;
+
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut cache = test_image_cache();
+
+        let cases = [
+            ("movie", false, "/movie_poster.jpg", "banner"),
+            ("tv", false, "/series_poster.jpg", "banner"),
+            ("tv", true, "/anime_poster.jpg", "w342"),
+        ];
+
+        for (media_type, is_anime, poster_path, preload_size) in cases {
+            let key = make_cache_key(preload_size, poster_path);
+            cache.on_image_ready(
+                &ctx,
+                key,
+                Ok(DecodedImage {
+                    width: 500,
+                    height: 750,
+                    rgba: vec![180; 500 * 750 * 4],
+                }),
+            );
+            let expected_tid = cache
+                .get_cached(preload_size, poster_path)
+                .expect("preloaded texture should exist");
+
+            let mut state = sample_details_state();
+            state.item.media_type = media_type.to_string();
+            state.item.is_anime = is_anime;
+            state.item.poster_path = poster_path.to_string();
+            state.item.backdrop_path = String::new();
+
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1000.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        render_details_view(
+                            ui,
+                            None,
+                            &mut state,
+                            "Discover",
+                            "US",
+                            true,
+                            &mut cache,
+                            &rt,
+                            &tx,
+                        );
+                    });
+                },
+            );
+            let tex_rects = collect_textured_rects(&out.shapes);
+            out.textures_delta.clear();
+
+            let hero_banner = tex_rects
+                .iter()
+                .find(|(rect, _, tid)| rect.width() > 800.0 && *tid == expected_tid)
+                .expect("expected full-bleed hero poster banner for category");
+            assert!(
+                hero_banner.1.min.y < 0.25 && hero_banner.1.max.y <= 1.0,
+                "expected upper-focal cover UV for hero banner, got {:?}",
+                hero_banner.1
+            );
+            assert!((hero_banner.1.min.x - 0.0).abs() < 1e-5);
+            assert!((hero_banner.1.max.x - 1.0).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn supports_inline_trailer_enabled_only_for_movies() {
+        let mut item = sample_details_state().item;
+        item.trailer_url = Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string());
+
+        item.media_type = "movie".to_string();
+        item.is_anime = false;
+        assert!(supports_inline_trailer(&item));
+
+        // Web Series -> false even with valid YouTube trailer
+        item.media_type = "tv".to_string();
+        item.is_anime = false;
+        assert!(!supports_inline_trailer(&item));
+
+        // Anime (both tv and movie flags) -> false even with valid YouTube trailer
+        item.is_anime = true;
+        assert!(!supports_inline_trailer(&item));
+        item.media_type = "movie".to_string();
+        assert!(!supports_inline_trailer(&item));
+    }
+
+    #[test]
+    fn anime_and_web_series_remove_video_ui_and_show_poster_banner() {
+        use crate::image_cache::make_cache_key;
+        use crate::models::DecodedImage;
+
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut cache = test_image_cache();
+
+        let poster_path = "/series_anime_banner_poster.jpg";
+        cache.on_image_ready(
+            &ctx,
+            make_cache_key("banner", poster_path),
+            Ok(DecodedImage {
+                width: 500,
+                height: 750,
+                rgba: vec![200; 500 * 750 * 4],
+            }),
+        );
+        let expected_tid = cache
+            .get_cached("banner", poster_path)
+            .expect("poster banner texture should be cached");
+
+        let cases = [
+            // Anime with valid YouTube trailer -> video UI removed, poster banner shown
+            (
+                "tv",
+                true,
+                Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            ),
+            // Anime with no trailer
+            ("tv", true, None),
+            // Web Series with valid YouTube trailer -> video UI removed, poster banner shown
+            (
+                "tv",
+                false,
+                Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            ),
+            // Web Series with YouTube search fallback URL
+            (
+                "tv",
+                false,
+                Some("https://www.youtube.com/results?search_query=series+trailer"),
+            ),
+        ];
+
+        for (media_type, is_anime, trailer_url) in cases {
+            let mut state = sample_details_state();
+            state.item.media_type = media_type.to_string();
+            state.item.is_anime = is_anime;
+            state.item.poster_path = poster_path.to_string();
+            state.item.backdrop_path = String::new();
+            state.item.trailer_url = trailer_url.map(str::to_string);
+            // Simulate switching from an active Movie trailer into an Anime / Web Series
+            state.banner_video_enabled = true;
+            state.active_trailer_video_id = Some("dQw4w9WgXcQ".to_string());
+            state.trailer_pip_pinned = true;
+
+            assert!(state.is_trailer_suppressed());
+
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1000.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        render_details_view(
+                            ui,
+                            None,
+                            &mut state,
+                            "Discover",
+                            "US",
+                            true,
+                            &mut cache,
+                            &rt,
+                            &tx,
+                        );
+                    });
+                },
+            );
+            let texts = collect_text_rects(&out.shapes);
+            let tex_rects = collect_textured_rects(&out.shapes);
+            out.textures_delta.clear();
+
+            assert!(!state.banner_video_enabled);
+            assert!(state.active_trailer_video_id.is_none());
+            assert!(!state.trailer_pip_pinned);
+            assert!(state.trailer_player.is_none());
+
+            for forbidden in [
+                "Watch Trailer",
+                "Play Background Trailer",
+                "Mini Player",
+                "Expand to Banner",
+                "Hide Video",
+                "Trailer PiP",
+                "Unmute",
+            ] {
+                assert!(
+                    !texts.iter().any(|(t, _)| t.contains(forbidden)),
+                    "did not expect video UI '{forbidden}' for anime/web series"
+                );
+            }
+
+            let hero_banner = tex_rects
+                .iter()
+                .find(|(rect, _, tid)| rect.width() > 800.0 && *tid == expected_tid)
+                .expect("poster should paint across full Hero Banner");
+            assert!(hero_banner.1.min.y < 0.25 && hero_banner.1.max.y <= 1.0);
+        }
+
+        // Movies still keep inline trailer enabled
+        let mut movie_state = sample_details_state();
+        movie_state.item.media_type = "movie".to_string();
+        movie_state.item.is_anime = false;
+        movie_state.item.trailer_url = Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string());
+        assert!(!movie_state.is_trailer_suppressed());
+    }
+
+    #[test]
+    fn watchlist_episodic_steppers_and_non_episodic_movie_layout() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut cache = test_image_cache();
+
+        // 1. Non-episodic Movie omits Season / Episode Progress row
+        let mut movie_state = sample_details_state();
+        movie_state.item.media_type = "movie".to_string();
+        movie_state.item.is_anime = false;
+        movie_state.item.total_seasons = 0;
+        movie_state.item.total_episodes = 0;
+        assert!(!movie_state.item.is_episodic());
+
+        let mut m_out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1000.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_details_view(
+                        ui,
+                        None,
+                        &mut movie_state,
+                        "Discover",
+                        "US",
+                        true,
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    );
+                });
+            },
+        );
+        let m_texts = collect_text_rects(&m_out.shapes);
+        m_out.textures_delta.clear();
+        assert!(!m_texts
+            .iter()
+            .any(|(t, _)| t == "Season / Episode Progress:"));
+        assert!(!m_texts.iter().any(|(t, _)| t == "+1 Ep"));
+
+        // 2. Episodic show (Web Series, Anime, or title with total_seasons/total_episodes > 0)
+        // renders stacked +/- steppers and +1 Ep without redundant "S1 Ep 0" text
+        let mut tv_state = sample_details_state();
+        tv_state.in_library = true;
+        tv_state.item.media_type = "movie".to_string(); // even if media_type isn't "tv"
+        tv_state.item.is_anime = false;
+        tv_state.item.total_seasons = 2;
+        tv_state.item.total_episodes = 2;
+        tv_state.current_season = 1;
+        tv_state.current_episode = 0;
+        assert!(tv_state.item.is_episodic());
+
+        let mut tv_out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1000.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_details_view(
+                        ui,
+                        None,
+                        &mut tv_state,
+                        "Discover",
+                        "US",
+                        true,
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    );
+                });
+            },
+        );
+        let tv_texts = collect_text_rects(&tv_out.shapes);
+        fn collect_filled_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<(Rect, Color32)> {
+            fn walk(shape: &Shape, out: &mut Vec<(Rect, Color32)>) {
+                match shape {
+                    Shape::Vec(children) => {
+                        for ch in children {
+                            walk(ch, out);
+                        }
+                    }
+                    Shape::Rect(rs) => {
+                        out.push((rs.rect, rs.fill));
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for cs in shapes {
+                walk(&cs.shape, &mut out);
+            }
+            out
+        }
+        let filled_rects = collect_filled_rects(&tv_out.shapes);
+        tv_out.textures_delta.clear();
+
+        let prog_lbl = tv_texts
+            .iter()
+            .find(|(t, _)| t == "Season / Episode Progress:")
+            .expect("missing progress label")
+            .1;
+        let s_lbl = tv_texts
+            .iter()
+            .find(|(t, _)| t == "S")
+            .expect("missing S label")
+            .1;
+        let ep_lbl = tv_texts
+            .iter()
+            .find(|(t, _)| t == "Ep")
+            .expect("missing Ep label")
+            .1;
+        let plus_one_lbl = tv_texts
+            .iter()
+            .find(|(t, _)| t == "+1 Ep")
+            .expect("missing +1 Ep label")
+            .1;
+        assert!(!tv_texts.iter().any(|(t, _)| t == "S1 Ep 0"));
+
+        // Verify actual Ep capsule rect (82x36) and +1 Ep button rect do not intersect & share vertical centerline
+        let mut capsule_rects: Vec<Rect> = filled_rects
+            .iter()
+            .filter(|(r, col)| {
+                *col == Color32::from_rgb(0x1A, 0x20, 0x2C)
+                    && (r.width() - 82.0).abs() < 1.5
+                    && (r.height() - 36.0).abs() < 1.5
+            })
+            .map(|(r, _)| *r)
+            .collect();
+        capsule_rects.sort_by(|a, b| a.left().partial_cmp(&b.left()).unwrap());
+        assert_eq!(capsule_rects.len(), 2, "expected S and Ep 82x36 capsules");
+        let season_rect = capsule_rects[0];
+        let ep_stepper_rect = capsule_rects[1];
+
+        let plus_one_ep_rect = filled_rects
+            .iter()
+            .find(|(r, col)| {
+                *col == Color32::from_rgb(0x1A, 0x22, 0x32)
+                    && r.contains(plus_one_lbl.center())
+            })
+            .expect("missing +1 Ep pill rect")
+            .0;
+
+        assert!(
+            (season_rect.top() - ep_stepper_rect.top()).abs() <= 0.5,
+            "Season and Episode capsules misaligned vertically: season={:?}, episode={:?}",
+            season_rect,
+            ep_stepper_rect
+        );
+        assert!(
+            !ep_stepper_rect.intersects(plus_one_ep_rect),
+            "Ep stepper {:?} overlapped +1 Ep {:?}",
+            ep_stepper_rect,
+            plus_one_ep_rect
+        );
+        assert!(
+            plus_one_ep_rect.left() - ep_stepper_rect.right() >= 12.0,
+            "expected >= 12px gap between Ep stepper {:?} and +1 Ep {:?}",
+            ep_stepper_rect,
+            plus_one_ep_rect
+        );
+        assert!((prog_lbl.center().y - plus_one_ep_rect.center().y).abs() <= 2.0);
+        assert!((s_lbl.center().y - plus_one_ep_rect.center().y).abs() <= 2.0);
+        assert!((ep_lbl.center().y - plus_one_ep_rect.center().y).abs() <= 2.0);
+        assert!((ep_stepper_rect.center().y - plus_one_ep_rect.center().y).abs() <= 2.0);
+
+        let plus_buttons: Vec<Rect> = {
+            let mut v: Vec<Rect> = tv_texts
+                .iter()
+                .filter(|(t, _)| t == "+")
+                .map(|(_, r)| *r)
+                .collect();
+            v.sort_by(|a, b| a.left().partial_cmp(&b.left()).unwrap());
+            v
+        };
+        assert_eq!(plus_buttons.len(), 2, "expected S and Ep '+' buttons");
+        let season_plus_pos = plus_buttons[0].center();
+        for pressed in [true, false] {
+            let mut s_out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1000.0))),
+                    events: vec![
+                        Event::PointerMoved(season_plus_pos),
+                        Event::PointerButton {
+                            pos: season_plus_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        render_details_view(
+                            ui,
+                            None,
+                            &mut tv_state,
+                            "Discover",
+                            "US",
+                            true,
+                            &mut cache,
+                            &rt,
+                            &tx,
+                        );
+                    });
+                },
+            );
+            s_out.textures_delta.clear();
+        }
+        assert_eq!(tv_state.current_season, 2);
+
+        // Clicking "+1 Ep" increments current_episode and marks Completed at cap with SaveEntry
+        let ep_plus_one_pos = tv_texts
+            .iter()
+            .find(|(t, _)| t == "+1 Ep")
+            .unwrap()
+            .1
+            .center();
+        tv_state.current_episode = 1;
+        let mut save_triggered = None;
+        for pressed in [true, false] {
+            let mut e_out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1000.0))),
+                    events: vec![
+                        Event::PointerMoved(ep_plus_one_pos),
+                        Event::PointerButton {
+                            pos: ep_plus_one_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let act = render_details_view(
+                            ui,
+                            None,
+                            &mut tv_state,
+                            "Discover",
+                            "US",
+                            true,
+                            &mut cache,
+                            &rt,
+                            &tx,
+                        );
+                        if act.is_some() {
+                            save_triggered = act;
+                        }
+                    });
+                },
+            );
+            e_out.textures_delta.clear();
+        }
+        assert_eq!(tv_state.current_episode, 2);
+        assert_eq!(tv_state.status, WatchStatus::Completed);
+        assert!(matches!(save_triggered, Some(DetailsViewAction::SaveEntry(_))));
+    }
+
+    #[test]
+    fn last_paused_timeline_shows_only_for_watching_and_persists_or_resets() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut cache = test_image_cache();
+
+        // 1. Plan to Watch / Completed -> Last Paused At hidden
+        let mut state = sample_details_state();
+        state.item.runtime = 155; // 02:35:00
+        state.in_library = true;
+        state.status = WatchStatus::PlanToWatch;
+
+        let mut ptw_out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1000.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_details_view(
+                        ui,
+                        None,
+                        &mut state,
+                        "Discover",
+                        "US",
+                        true,
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    );
+                });
+            },
+        );
+        let ptw_texts = collect_text_rects(&ptw_out.shapes);
+        ptw_out.textures_delta.clear();
+        assert!(!ptw_texts.iter().any(|(t, _)| t == "⏱ Last Paused At:"));
+
+        // 2. Watching -> timeline header, readout, and nudge pills render
+        state.status = WatchStatus::Watching;
+        let mut w_out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1000.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_details_view(
+                        ui,
+                        None,
+                        &mut state,
+                        "Discover",
+                        "US",
+                        true,
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    );
+                });
+            },
+        );
+        let w_texts = collect_text_rects(&w_out.shapes);
+        w_out.textures_delta.clear();
+        assert!(w_texts.iter().any(|(t, _)| t == "⏱ Last Paused At:"));
+        assert!(w_texts.iter().any(|(t, _)| t == "00:00 / 02:35:00 (0%)"));
+
+        // Click +1m -> updates paused_at_seconds = 60, timestamp_input = "01:00", emits SavePausedTimestamp
+        let plus_1m_pos = w_texts
+            .iter()
+            .find(|(t, _)| t == "+1m")
+            .expect("missing +1m button")
+            .1
+            .center();
+        let mut nudge_act = None;
+        for pressed in [true, false] {
+            let mut n_out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1000.0))),
+                    events: vec![
+                        Event::PointerMoved(plus_1m_pos),
+                        Event::PointerButton {
+                            pos: plus_1m_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let act = render_details_view(
+                            ui,
+                            None,
+                            &mut state,
+                            "Discover",
+                            "US",
+                            true,
+                            &mut cache,
+                            &rt,
+                            &tx,
+                        );
+                        if act.is_some() {
+                            nudge_act = act;
+                        }
+                    });
+                },
+            );
+            n_out.textures_delta.clear();
+        }
+        assert_eq!(state.paused_at_seconds, 60);
+        assert_eq!(state.timestamp_input, "01:00");
+        assert!(matches!(
+            nudge_act,
+            Some(DetailsViewAction::SavePausedTimestamp(ref e)) if e.paused_at_seconds == 60
+        ));
+
+        // 3. Episodic "+1 Ep" resets paused_at_seconds back to 0 / "00:00"
+        state.item.media_type = "tv".to_string();
+        state.item.total_episodes = 12;
+        state.paused_at_seconds = 872;
+        state.timestamp_input = "14:32".to_string();
+        let mut ep_out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1000.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_details_view(
+                        ui,
+                        None,
+                        &mut state,
+                        "Discover",
+                        "US",
+                        true,
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    );
+                });
+            },
+        );
+        let ep_texts = collect_text_rects(&ep_out.shapes);
+        ep_out.textures_delta.clear();
+        let plus_ep_pos = ep_texts
+            .iter()
+            .find(|(t, _)| t == "+1 Ep")
+            .expect("missing +1 Ep")
+            .1
+            .center();
+        for pressed in [true, false] {
+            let mut c_out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1000.0))),
+                    events: vec![
+                        Event::PointerMoved(plus_ep_pos),
+                        Event::PointerButton {
+                            pos: plus_ep_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        render_details_view(
+                            ui,
+                            None,
+                            &mut state,
+                            "Discover",
+                            "US",
+                            true,
+                            &mut cache,
+                            &rt,
+                            &tx,
+                        );
+                    });
+                },
+            );
+            c_out.textures_delta.clear();
+        }
+        assert_eq!(state.current_episode, 1);
+        assert_eq!(state.paused_at_seconds, 0);
+        assert_eq!(state.timestamp_input, "00:00");
     }
 }

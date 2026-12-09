@@ -13,7 +13,6 @@ pub const BORDER_HOVER: Color32 = Color32::from_rgb(0x63, 0x66, 0xF1);
 
 pub const PRIMARY: Color32 = Color32::from_rgb(0x63, 0x66, 0xF1);
 pub const PRIMARY_HOVER: Color32 = Color32::from_rgb(0x75, 0x78, 0xF5);
-pub const WATCH_NOW: Color32 = Color32::from_rgb(0xE1, 0x1D, 0x48);
 pub const GOLD_RATING: Color32 = Color32::from_rgb(0xFB, 0xBF, 0x24);
 
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF3, 0xF4, 0xF6);

@@ -3,7 +3,7 @@ use crate::db::{Database, LibraryStatusIndex};
 use crate::image_cache::ImageCache;
 use crate::media_service::{hydrate_items_from_ratings_db, MediaService};
 use crate::models::{
-    AppEvent, LibraryEntry, LibrarySort, MediaCategory, MediaItem, WatchStatus,
+    format_timestamp, AppEvent, LibraryEntry, LibrarySort, MediaCategory, MediaItem, WatchStatus,
 };
 use crate::ui::details_modal::{
     render_details_view, DetailsViewAction, DetailsViewState,
@@ -347,7 +347,14 @@ impl CineVaultApp {
         });
     }
 
+    fn close_active_details(&mut self) {
+        if let Some(mut details) = self.active_details.take() {
+            details.close_trailer();
+        }
+    }
+
     fn open_details(&mut self, ctx: &egui::Context, item: MediaItem) {
+        self.close_active_details();
         let existing = self.db.as_ref().and_then(|db| {
             db.get_by_identity(&item.imdb_id, item.tmdb_id, &item.media_type)
                 .ok()
@@ -644,6 +651,9 @@ impl CineVaultApp {
     }
 
     fn open_settings_modal(&mut self) {
+        if let Some(ref mut details) = self.active_details {
+            details.close_trailer();
+        }
         let (count, bytes) = self.image_cache.disk_stats();
         self.settings_modal = Some(SettingsModalState::new(&self.config, count, bytes));
     }
@@ -659,6 +669,7 @@ impl CineVaultApp {
             && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::K))
         {
             self.active_tab = ActiveTab::Discover;
+            self.close_active_details();
             ctx.memory_mut(|m| m.request_focus(search_id));
         }
 
@@ -688,7 +699,7 @@ impl CineVaultApp {
                         .clicked()
                     {
                         self.active_tab = ActiveTab::Discover;
-                        self.active_details = None;
+                        self.close_active_details();
                     }
                     let lib_tab_label = format!("My Library ({})", self.library_total_count);
                     if theme::pill_button(
@@ -699,7 +710,7 @@ impl CineVaultApp {
                     .clicked()
                     {
                         self.active_tab = ActiveTab::Library;
-                        self.active_details = None;
+                        self.close_active_details();
                         self.autocomplete_visible = false;
                     }
 
@@ -754,7 +765,7 @@ impl CineVaultApp {
                             self.autocomplete_visible = false;
                             self.autocomplete_selected = None;
                             self.active_tab = ActiveTab::Discover;
-                            self.active_details = None;
+                            self.close_active_details();
                             if !self.active_search_query.is_empty() {
                                 self.active_search_query.clear();
                                 self.start_discover_or_search(&ctx, 1, false);
@@ -764,7 +775,7 @@ impl CineVaultApp {
 
                     if search_resp.changed() {
                         self.active_tab = ActiveTab::Discover;
-                        self.active_details = None;
+                        self.close_active_details();
                         if self.search_input.trim().len() < 2 {
                             self.autocomplete_items.clear();
                             self.autocomplete_visible = false;
@@ -838,10 +849,16 @@ impl CineVaultApp {
                         }
                         if ui.button("Import JSON").clicked() {
                             self.autocomplete_visible = false;
+                            if let Some(ref mut details) = self.active_details {
+                                details.close_trailer();
+                            }
                             self.trigger_import_json();
                         }
                         if ui.button("Export JSON").clicked() {
                             self.autocomplete_visible = false;
+                            if let Some(ref mut details) = self.active_details {
+                                details.close_trailer();
+                            }
                             self.trigger_export_json();
                         }
                     });
@@ -861,7 +878,7 @@ impl CineVaultApp {
                         if theme::pill_button(ui, cat.label(), selected).clicked() {
                             self.category = cat;
                             self.active_tab = ActiveTab::Discover;
-                            self.active_details = None;
+                            self.close_active_details();
                             self.autocomplete_visible = false;
                             self.start_discover_or_search(&ctx, 1, false);
                         }
@@ -877,7 +894,7 @@ impl CineVaultApp {
         self.autocomplete_visible = false;
         self.autocomplete_selected = None;
         self.active_tab = ActiveTab::Discover;
-        self.active_details = None;
+        self.close_active_details();
         self.active_search_query = self.search_input.trim().to_string();
         self.start_discover_or_search(ctx, 1, false);
     }
@@ -1041,7 +1058,7 @@ impl CineVaultApp {
 }
 
 impl eframe::App for CineVaultApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
         if !self.initial_load_started {
@@ -1076,8 +1093,20 @@ impl eframe::App for CineVaultApp {
                     let allow_escape = self.settings_modal.is_none()
                         && !self.autocomplete_visible
                         && !search_active;
+                    let webview_frame = if self.settings_modal.is_some()
+                        || details_state.is_trailer_suppressed()
+                    {
+                        if details_state.is_trailer_suppressed() {
+                            details_state.banner_video_enabled = false;
+                        }
+                        details_state.close_trailer();
+                        None
+                    } else {
+                        Some(&*frame)
+                    };
                     let details_action = render_details_view(
                         ui,
+                        webview_frame,
                         &mut details_state,
                         source_tab_label,
                         &self.config.region,
@@ -1102,6 +1131,29 @@ impl eframe::App for CineVaultApp {
                                             self.refresh_library();
                                             self.set_toast(
                                                 format!("Saved '{}' to My Library.", saved.title),
+                                                false,
+                                            );
+                                        }
+                                        Err(e) => self.set_toast(e, true),
+                                    }
+                                }
+                            }
+                            DetailsViewAction::SavePausedTimestamp(entry) => {
+                                if let Some(ref db) = self.db {
+                                    match db.upsert_entry(&entry) {
+                                        Ok(saved) => {
+                                            details_state.in_library = true;
+                                            details_state.paused_at_seconds =
+                                                saved.paused_at_seconds;
+                                            details_state.timestamp_input =
+                                                format_timestamp(saved.paused_at_seconds);
+                                            details_state.date_added = saved.date_added;
+                                            self.refresh_library();
+                                            self.set_toast(
+                                                format!(
+                                                    "Saved pause timestamp: {}",
+                                                    format_timestamp(saved.paused_at_seconds)
+                                                ),
                                                 false,
                                             );
                                         }
@@ -1135,11 +1187,20 @@ impl eframe::App for CineVaultApp {
                                     );
                                 }
                             }
+                            DetailsViewAction::TrailerFallback { url, message } => {
+                                if let Err(e) = open::that(&url) {
+                                    self.set_toast(format!("Failed to open browser: {e}"), true);
+                                } else {
+                                    self.set_toast(message, false);
+                                }
+                            }
                         }
                     }
 
                     if keep_open {
                         self.active_details = Some(details_state);
+                    } else {
+                        details_state.close_trailer();
                     }
                     return;
                 }

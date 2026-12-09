@@ -1,10 +1,66 @@
-use crate::db::lookup_imdb_ratings_at_path;
+use crate::db::{
+    load_discover_cache_at_path, lookup_imdb_ratings_at_path, save_discover_cache_at_path,
+};
 use crate::imdb::{round_one_decimal, ImdbClient};
 use crate::models::{AppEvent, MediaCategory, MediaItem, PaginatedResults};
-use crate::tmdb::TmdbClient;
+use crate::tmdb::{install_rustls_provider, TmdbClient};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::mpsc;
+use std::time::Duration;
+
+const RETRY_BACKOFF_MS: [u64; 2] = [700, 1800];
+
+/// Shared `reqwest::ClientBuilder` tuned for slow or high-latency connections.
+pub fn resilient_client_builder() -> reqwest::ClientBuilder {
+    install_rustls_provider();
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(35))
+        .tcp_keepalive(Duration::from_secs(30))
+}
+
+/// Format `reqwest::Error` cleanly without exposing raw URLs or transport internals.
+pub fn format_reqwest_error(err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        "Connection timed out while fetching titles. Your network speed appears slower than usual—click Retry to try again.".to_string()
+    } else if err.is_connect() {
+        "Unable to reach the metadata server. Check your internet connection and click Retry."
+            .to_string()
+    } else {
+        "Network request failed due to an unstable connection. Click Retry to try again."
+            .to_string()
+    }
+}
+
+/// Execute a GET/POST `reqwest::RequestBuilder` with up to 2 automatic retries (`700ms`, `1800ms`)
+/// on timeouts, connection errors, or transient `502`/`503`/`504` gateway responses.
+pub async fn send_with_retry<F>(mut build_request: F) -> Result<reqwest::Response, String>
+where
+    F: FnMut() -> reqwest::RequestBuilder,
+{
+    let total_attempts = 1 + RETRY_BACKOFF_MS.len();
+    for attempt in 0..total_attempts {
+        match build_request().send().await {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                if matches!(code, 502 | 503 | 504) && attempt < RETRY_BACKOFF_MS.len() {
+                    tokio::time::sleep(Duration::from_millis(RETRY_BACKOFF_MS[attempt])).await;
+                    continue;
+                }
+                return Ok(resp);
+            }
+            Err(err) => {
+                if (err.is_timeout() || err.is_connect()) && attempt < RETRY_BACKOFF_MS.len() {
+                    tokio::time::sleep(Duration::from_millis(RETRY_BACKOFF_MS[attempt])).await;
+                    continue;
+                }
+                return Err(format_reqwest_error(&err));
+            }
+        }
+    }
+    unreachable!("retry loop always returns on final attempt")
+}
 
 #[derive(Clone)]
 pub struct MediaService {
@@ -24,6 +80,7 @@ impl MediaService {
     }
 
     /// Native Discover via IMDb Suggestion JSON + `imdb_ratings` dataset; falls back to TMDB only if IMDb fails/empty AND TMDB key is set.
+    /// Persists successful feeds into SQLite `discover_cache` and falls back to cached titles on slow/offline errors.
     pub async fn discover(
         &self,
         category: MediaCategory,
@@ -31,30 +88,40 @@ impl MediaService {
         tmdb_api_key: &str,
         db_path: &Path,
     ) -> Result<PaginatedResults, String> {
-        match self.imdb.fetch_discover(category, page, db_path).await {
+        let live_result = match self.imdb.fetch_discover(category, page, db_path).await {
             Ok(mut res) if !res.items.is_empty() => {
                 hydrate_items_from_ratings_db(&mut res.items, db_path);
                 Ok(res)
             }
             Ok(empty_res) => {
                 if !tmdb_api_key.trim().is_empty() {
-                    let mut tmdb_res = self.tmdb.discover(tmdb_api_key, category, page).await?;
-                    hydrate_items_from_ratings_db(&mut tmdb_res.items, db_path);
-                    Ok(tmdb_res)
+                    match self.tmdb.discover(tmdb_api_key, category, page).await {
+                        Ok(mut tmdb_res) => {
+                            hydrate_items_from_ratings_db(&mut tmdb_res.items, db_path);
+                            Ok(tmdb_res)
+                        }
+                        Err(err) => Err(err),
+                    }
                 } else {
                     Ok(empty_res)
                 }
             }
             Err(err) => {
                 if !tmdb_api_key.trim().is_empty() {
-                    let mut tmdb_res = self.tmdb.discover(tmdb_api_key, category, page).await?;
-                    hydrate_items_from_ratings_db(&mut tmdb_res.items, db_path);
-                    Ok(tmdb_res)
+                    match self.tmdb.discover(tmdb_api_key, category, page).await {
+                        Ok(mut tmdb_res) => {
+                            hydrate_items_from_ratings_db(&mut tmdb_res.items, db_path);
+                            Ok(tmdb_res)
+                        }
+                        Err(tmdb_err) => Err(tmdb_err),
+                    }
                 } else {
                     Err(err)
                 }
             }
-        }
+        };
+
+        finalize_discover_with_cache(live_result, category, page, db_path).await
     }
 
     /// Search IMDb Suggestion JSON + `imdb_ratings` first (with optional OMDb), falling back to TMDB only if IMDb fails or returns zero results.
@@ -277,6 +344,68 @@ impl MediaService {
             }
         }
         ctx.request_repaint();
+    }
+}
+
+async fn load_discover_cache_async(
+    db_path: &Path,
+    category: MediaCategory,
+    page: u32,
+) -> Option<Vec<MediaItem>> {
+    let db_path_owned = db_path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        load_discover_cache_at_path(&db_path_owned, category, page)
+            .ok()
+            .flatten()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+pub(crate) async fn finalize_discover_with_cache(
+    live_result: Result<PaginatedResults, String>,
+    category: MediaCategory,
+    page: u32,
+    db_path: &Path,
+) -> Result<PaginatedResults, String> {
+    match live_result {
+        Ok(res) if !res.items.is_empty() => {
+            let db_path_owned = db_path.to_path_buf();
+            let items_to_cache = res.items.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ =
+                    save_discover_cache_at_path(&db_path_owned, category, page, &items_to_cache);
+            })
+            .await;
+            Ok(res)
+        }
+        Ok(empty_res) => {
+            if let Some(mut cached_items) =
+                load_discover_cache_async(db_path, category, page).await
+            {
+                hydrate_items_from_ratings_db(&mut cached_items, db_path);
+                return Ok(PaginatedResults {
+                    items: cached_items,
+                    page: page.max(1),
+                    total_pages: page.max(1),
+                });
+            }
+            Ok(empty_res)
+        }
+        Err(err) => {
+            if let Some(mut cached_items) =
+                load_discover_cache_async(db_path, category, page).await
+            {
+                hydrate_items_from_ratings_db(&mut cached_items, db_path);
+                return Ok(PaginatedResults {
+                    items: cached_items,
+                    page: page.max(1),
+                    total_pages: page.max(1),
+                });
+            }
+            Err(err)
+        }
     }
 }
 
@@ -526,5 +655,182 @@ mod tests {
         );
         assert_eq!(imdb_item.cast[0].profile_path, "/bryan.jpg");
         assert_eq!(imdb_item.cast[0].character, "Walter White");
+    }
+
+    #[test]
+    fn resilient_http_retry_and_user_friendly_error_formatting() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Slow/hanging server that never responds -> retries 3 times cleanly with timeout message
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let slow_hits = Arc::new(AtomicUsize::new(0));
+        let slow_hits_bg = slow_hits.clone();
+        let slow_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = slow_listener.accept().await {
+                slow_hits_bg.fetch_add(1, Ordering::SeqCst);
+                held.push(sock);
+                if slow_hits_bg.load(Ordering::SeqCst) >= 3 {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    break;
+                }
+            }
+        });
+
+        let fast_timeout_client = resilient_client_builder()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_millis(80))
+            .build()
+            .unwrap();
+        let slow_url = format!("http://{slow_addr}/discover");
+        let timeout_err = send_with_retry(|| fast_timeout_client.get(&slow_url))
+            .await
+            .expect_err("hanging server should return timeout error");
+        let _ = slow_task.await;
+
+        assert_eq!(slow_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            timeout_err,
+            "Connection timed out while fetching titles. Your network speed appears slower than usual—click Retry to try again."
+        );
+        assert!(!timeout_err.contains("error sending request for url"));
+
+        // 2. Unbound localhost port -> clean user-friendly connect error message
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let closed_url = format!("http://{closed_addr}/discover");
+        let connect_client = resilient_client_builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let conn_err = connect_client
+            .get(&closed_url)
+            .send()
+            .await
+            .map_err(|e| format_reqwest_error(&e))
+            .expect_err("closed port should fail to connect");
+        assert_eq!(
+            conn_err,
+            "Unable to reach the metadata server. Check your internet connection and click Retry."
+        );
+        assert!(!conn_err.contains("127.0.0.1"));
+
+        // 3. Transient 503 gateway twice, then 200 OK on 3rd attempt
+        let flaky_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let flaky_addr = flaky_listener.local_addr().unwrap();
+        let flaky_hits = Arc::new(AtomicUsize::new(0));
+        let flaky_hits_bg = flaky_hits.clone();
+        let flaky_task = tokio::spawn(async move {
+            for attempt in 0..3 {
+                let (mut sock, _) = flaky_listener.accept().await.unwrap();
+                flaky_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let resp = if attempt < 2 {
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let flaky_url = format!("http://{flaky_addr}/flaky");
+        let resp = send_with_retry(|| fast_timeout_client.get(&flaky_url))
+            .await
+            .expect("transient 503 should recover on 3rd attempt");
+        let _ = flaky_task.await;
+        assert_eq!(flaky_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(resp.status().as_u16(), 200);
+        });
+    }
+
+    #[test]
+    fn discover_fallback_uses_sqlite_cache_when_live_fails_and_errors_when_both_empty() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+        let tmp_db = std::env::temp_dir().join(format!(
+            "cinevault_discover_fallback_test_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp_db);
+
+        let timeout_msg = "Connection timed out while fetching titles. Your network speed appears slower than usual—click Retry to try again.";
+
+        // When both live and cache are empty -> surface the friendly error
+        let err_empty = finalize_discover_with_cache(
+            Err(timeout_msg.to_string()),
+            MediaCategory::Movies,
+            1,
+            &tmp_db,
+        )
+        .await
+        .expect_err("should fail when both live request and cache are empty");
+        assert_eq!(err_empty, timeout_msg);
+
+        // Save a live response -> populates SQLite discover_cache
+        let sample = vec![MediaItem {
+            imdb_id: "tt0111161".to_string(),
+            tmdb_id: 278,
+            media_type: "movie".to_string(),
+            is_anime: false,
+            title: "The Shawshank Redemption".to_string(),
+            original_title: "The Shawshank Redemption".to_string(),
+            tagline: String::new(),
+            overview: "Hope can set you free.".to_string(),
+            release_year: "1994".to_string(),
+            poster_path: "https://example.com/poster.jpg".to_string(),
+            backdrop_path: String::new(),
+            imdb_rating: 9.3,
+            tmdb_rating: 8.7,
+            data_source: "IMDb".to_string(),
+            genres: vec!["Drama".to_string()],
+            runtime: 142,
+            total_seasons: 0,
+            total_episodes: 0,
+            cast: Vec::new(),
+            trailer_url: None,
+            watch_providers: None,
+            rotten_tomatoes: None,
+            metacritic_score: None,
+        }];
+        let live_ok = Ok(PaginatedResults {
+            items: sample.clone(),
+            page: 1,
+            total_pages: 3,
+        });
+        let saved = finalize_discover_with_cache(live_ok, MediaCategory::Movies, 1, &tmp_db)
+            .await
+            .expect("live discover should succeed");
+        assert_eq!(saved.items, sample);
+
+        // Subsequent offline/timeout failure returns cached items instead of surfacing error banner
+        let cached = finalize_discover_with_cache(
+            Err(timeout_msg.to_string()),
+            MediaCategory::Movies,
+            1,
+            &tmp_db,
+        )
+        .await
+        .expect("cached feed should serve seamlessly when network fails");
+        assert_eq!(cached.items.len(), 1);
+        assert_eq!(cached.items[0].title, "The Shawshank Redemption");
+
+        let _ = std::fs::remove_file(&tmp_db);
+        });
     }
 }

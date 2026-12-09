@@ -155,30 +155,53 @@ impl WatchProvidersResult {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MediaItem {
+    #[serde(default)]
     pub imdb_id: String,
+    #[serde(default)]
     pub tmdb_id: i64,
+    #[serde(default)]
     pub media_type: String,
+    #[serde(default)]
     pub is_anime: bool,
+    #[serde(default)]
     pub title: String,
+    #[serde(default)]
     pub original_title: String,
+    #[serde(default)]
     pub tagline: String,
+    #[serde(default)]
     pub overview: String,
+    #[serde(default)]
     pub release_year: String,
+    #[serde(default)]
     pub poster_path: String,
+    #[serde(default)]
     pub backdrop_path: String,
+    #[serde(default)]
     pub imdb_rating: f64,
+    #[serde(default)]
     pub tmdb_rating: f64,
+    #[serde(default)]
     pub data_source: String,
+    #[serde(default)]
     pub genres: Vec<String>,
+    #[serde(default)]
     pub runtime: i32,
+    #[serde(default)]
     pub total_seasons: i32,
+    #[serde(default)]
     pub total_episodes: i32,
+    #[serde(default)]
     pub cast: Vec<CastMember>,
+    #[serde(default)]
     pub trailer_url: Option<String>,
+    #[serde(default)]
     pub watch_providers: Option<WatchProvidersResult>,
+    #[serde(default)]
     pub rotten_tomatoes: Option<String>,
+    #[serde(default)]
     pub metacritic_score: Option<String>,
 }
 
@@ -194,7 +217,10 @@ impl MediaItem {
     }
 
     pub fn is_episodic(&self) -> bool {
-        self.media_type == "tv" || self.is_anime
+        self.media_type == "tv"
+            || self.is_anime
+            || self.total_seasons > 0
+            || self.total_episodes > 0
     }
 
     /// Canonical identifier used to match items across Discover, Search, and Library.
@@ -237,6 +263,7 @@ impl MediaItem {
             personal_notes: String::new(),
             current_season: 1,
             current_episode: 0,
+            paused_at_seconds: 0,
             date_added: String::new(),
             date_updated: String::new(),
         }
@@ -292,6 +319,8 @@ pub struct LibraryEntry {
     #[serde(default)]
     pub current_episode: i32,
     #[serde(default)]
+    pub paused_at_seconds: i32,
+    #[serde(default)]
     pub date_added: String,
     #[serde(default)]
     pub date_updated: String,
@@ -299,6 +328,69 @@ pub struct LibraryEntry {
 
 fn default_season() -> i32 {
     1
+}
+
+/// Formats non-negative seconds as `HH:MM:SS` (`>= 3600s`) or `MM:SS` (`< 3600s`).
+pub fn format_timestamp(total_seconds: i32) -> String {
+    let secs = total_seconds.max(0);
+    if secs >= 3600 {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        let s = secs % 60;
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        let m = secs / 60;
+        let s = secs % 60;
+        format!("{m:02}:{s:02}")
+    }
+}
+
+/// Safely parses `"HH:MM:SS"`, `"MM:SS"`, `"<N>s"`, `"<N>m"`, or plain integer minutes into seconds.
+pub fn parse_timestamp(input: &str) -> Option<i32> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some(secs_str) = trimmed.strip_suffix('s').or_else(|| trimmed.strip_suffix('S')) {
+        let s: i32 = secs_str.trim().parse().ok()?;
+        return (s >= 0).then_some(s);
+    }
+
+    if let Some(mins_str) = trimmed.strip_suffix('m').or_else(|| trimmed.strip_suffix('M')) {
+        let m: i32 = mins_str.trim().parse().ok()?;
+        return (m >= 0).then(|| m.saturating_mul(60));
+    }
+
+    if trimmed.contains(':') {
+        let parts: Vec<&str> = trimmed.split(':').collect();
+        return match parts.as_slice() {
+            [mm_str, ss_str] => {
+                let mm: i32 = mm_str.trim().parse().ok()?;
+                let ss: i32 = ss_str.trim().parse().ok()?;
+                if mm < 0 || !(0..60).contains(&ss) {
+                    return None;
+                }
+                mm.checked_mul(60)?.checked_add(ss)
+            }
+            [hh_str, mm_str, ss_str] => {
+                let hh: i32 = hh_str.trim().parse().ok()?;
+                let mm: i32 = mm_str.trim().parse().ok()?;
+                let ss: i32 = ss_str.trim().parse().ok()?;
+                if hh < 0 || !(0..60).contains(&mm) || !(0..60).contains(&ss) {
+                    return None;
+                }
+                hh.checked_mul(3600)?
+                    .checked_add(mm.checked_mul(60)?)?
+                    .checked_add(ss)
+            }
+            _ => None,
+        };
+    }
+
+    // Plain integer interpreted as minutes (e.g. "45" -> 2700s)
+    let mins: i32 = trimmed.parse().ok()?;
+    (mins >= 0).then(|| mins.saturating_mul(60))
 }
 
 impl LibraryEntry {
@@ -313,7 +405,10 @@ impl LibraryEntry {
     }
 
     pub fn is_episodic(&self) -> bool {
-        self.media_type == "tv" || self.is_anime
+        self.media_type == "tv"
+            || self.is_anime
+            || self.total_seasons > 0
+            || self.total_episodes > 0
     }
 
     pub fn unique_key(&self) -> String {
@@ -442,7 +537,7 @@ pub fn parse_genres_value(val: &serde_json::Value) -> Vec<String> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaginatedResults {
     pub items: Vec<MediaItem>,
     pub page: u32,
@@ -496,4 +591,30 @@ pub enum AppEvent {
     UpdateDownloadFinished {
         result: Result<(ReleaseInfo, PathBuf), String>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_and_parse_timestamp_handle_hhmmss_mmss_and_units() {
+        assert_eq!(format_timestamp(-10), "00:00");
+        assert_eq!(format_timestamp(0), "00:00");
+        assert_eq!(format_timestamp(872), "14:32");
+        assert_eq!(format_timestamp(4465), "01:14:25");
+
+        assert_eq!(parse_timestamp("1:14:25"), Some(4465));
+        assert_eq!(parse_timestamp("01:14:25"), Some(4465));
+        assert_eq!(parse_timestamp("14:32"), Some(872));
+        assert_eq!(parse_timestamp("45"), Some(2700));
+        assert_eq!(parse_timestamp("45s"), Some(45));
+        assert_eq!(parse_timestamp("12m"), Some(720));
+
+        assert_eq!(parse_timestamp(""), None);
+        assert_eq!(parse_timestamp("-5"), None);
+        assert_eq!(parse_timestamp("12:75"), None);
+        assert_eq!(parse_timestamp("1:2:3:4"), None);
+        assert_eq!(parse_timestamp("not-a-time"), None);
+    }
 }

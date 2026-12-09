@@ -1,4 +1,5 @@
 use crate::db::{lookup_imdb_ratings_at_path, sync_imdb_ratings_from_gzip_reader};
+use crate::media_service::{format_reqwest_error, resilient_client_builder, send_with_retry};
 use crate::models::{CastMember, MediaCategory, MediaItem, PaginatedResults};
 use crate::tmdb::install_rustls_provider;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE};
@@ -71,11 +72,9 @@ impl ImdbClient {
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
         headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
 
-        let http = reqwest::Client::builder()
+        let http = resilient_client_builder()
             .default_headers(headers)
             .user_agent(DESKTOP_USER_AGENT)
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(60))
             .build()
             .map_err(|e| format!("Failed to initialize IMDb HTTP client: {e}"))?;
 
@@ -98,13 +97,13 @@ impl ImdbClient {
 
     /// Download `https://datasets.imdbws.com/title.ratings.tsv.gz` and bulk-insert into `imdb_ratings`.
     pub async fn download_and_sync_ratings(&self, db_path: &Path) -> Result<usize, String> {
-        let resp = self
-            .http
-            .get(IMDB_RATINGS_DATASET_URL)
-            .header(ACCEPT, "*/*")
-            .send()
-            .await
-            .map_err(|e| format!("IMDb ratings dataset download failed: {e}"))?;
+        let resp = send_with_retry(|| {
+            self.http
+                .get(IMDB_RATINGS_DATASET_URL)
+                .header(ACCEPT, "*/*")
+                .timeout(Duration::from_secs(90))
+        })
+        .await?;
 
         if !resp.status().is_success() {
             return Err(format!(
@@ -116,7 +115,7 @@ impl ImdbClient {
         let bytes = resp
             .bytes()
             .await
-            .map_err(|e| format!("Failed reading IMDb ratings dataset bytes: {e}"))?;
+            .map_err(|e| format_reqwest_error(&e))?;
 
         let db_path_owned = db_path.to_path_buf();
         tokio::task::spawn_blocking(move || {
@@ -139,7 +138,7 @@ impl ImdbClient {
             return None;
         }
         let url = Self::suggestion_url(trimmed);
-        let resp = self.http.get(&url).send().await.ok()?;
+        let resp = send_with_retry(|| self.http.get(&url)).await.ok()?;
         if !resp.status().is_success() {
             return None;
         }
@@ -333,21 +332,19 @@ impl ImdbClient {
 
     async fn fetch_suggestions_with_rank(&self, query: &str) -> Result<Vec<(MediaItem, i64)>, String> {
         let url = Self::suggestion_url(query);
-        let resp = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| format!("IMDb suggestion request failed: {e}"))?;
+        let resp = send_with_retry(|| self.http.get(&url)).await?;
 
         if !resp.status().is_success() {
             return Err(format!("IMDb suggestion HTTP {}", resp.status().as_u16()));
         }
 
-        let val: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("Failed to parse IMDb suggestion JSON: {e}"))?;
+        let val: Value = resp.json().await.map_err(|e| {
+            if e.is_timeout() || e.is_connect() || e.is_request() {
+                format_reqwest_error(&e)
+            } else {
+                format!("Failed to parse IMDb suggestion JSON: {e}")
+            }
+        })?;
 
         Ok(parse_suggestion_with_rank(&val))
     }
@@ -443,22 +440,19 @@ impl ImdbClient {
             MediaCategory::All | MediaCategory::Anime => {}
         }
 
-        let resp = self
-            .http
-            .get(OMDB_BASE_URL)
-            .query(&params)
-            .send()
-            .await
-            .map_err(|e| format!("OMDb search failed: {e}"))?;
+        let resp = send_with_retry(|| self.http.get(OMDB_BASE_URL).query(&params)).await?;
 
         if !resp.status().is_success() {
             return Err(format!("OMDb HTTP {}", resp.status().as_u16()));
         }
 
-        let val: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("Failed to parse OMDb JSON: {e}"))?;
+        let val: Value = resp.json().await.map_err(|e| {
+            if e.is_timeout() || e.is_connect() || e.is_request() {
+                format_reqwest_error(&e)
+            } else {
+                format!("Failed to parse OMDb JSON: {e}")
+            }
+        })?;
 
         parse_omdb_search_response(&val, page)
     }
@@ -468,22 +462,24 @@ impl ImdbClient {
         api_key: &str,
         imdb_id: &str,
     ) -> Result<MediaItem, String> {
-        let resp = self
-            .http
-            .get(OMDB_BASE_URL)
-            .query(&[("apikey", api_key), ("i", imdb_id), ("plot", "full")])
-            .send()
-            .await
-            .map_err(|e| format!("OMDb title request failed: {e}"))?;
+        let resp = send_with_retry(|| {
+            self.http
+                .get(OMDB_BASE_URL)
+                .query(&[("apikey", api_key), ("i", imdb_id), ("plot", "full")])
+        })
+        .await?;
 
         if !resp.status().is_success() {
             return Err(format!("OMDb title HTTP {}", resp.status().as_u16()));
         }
 
-        let val: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("Failed to parse OMDb title JSON: {e}"))?;
+        let val: Value = resp.json().await.map_err(|e| {
+            if e.is_timeout() || e.is_connect() || e.is_request() {
+                format_reqwest_error(&e)
+            } else {
+                format!("Failed to parse OMDb title JSON: {e}")
+            }
+        })?;
 
         parse_omdb_detail_response(&val)
             .ok_or_else(|| "OMDb returned invalid or missing title details".to_string())

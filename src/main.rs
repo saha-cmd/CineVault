@@ -7,6 +7,7 @@ mod imdb;
 mod media_service;
 mod models;
 mod tmdb;
+mod trailer_player;
 mod ui;
 mod updater;
 

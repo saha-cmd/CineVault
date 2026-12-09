@@ -5,7 +5,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::Duration;
 
 const TMDB_IMAGE_BASE: &str = "https://image.tmdb.org/t/p";
 
@@ -20,10 +19,8 @@ pub struct ImageCache {
 impl ImageCache {
     pub fn new(cache_dir: PathBuf) -> Result<Self, String> {
         let _ = fs::create_dir_all(&cache_dir);
-        let http = reqwest::Client::builder()
+        let http = crate::media_service::resilient_client_builder()
             .user_agent("CineVault-Rust/0.1")
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(20))
             .build()
             .map_err(|e| format!("Failed to initialize image HTTP client: {e}"))?;
 
@@ -34,6 +31,37 @@ impl ImageCache {
             in_flight: HashSet::new(),
             failed: HashSet::new(),
         })
+    }
+
+    pub fn get_cached(&self, size: &str, image_path_or_url: &str) -> Option<TextureId> {
+        let trimmed = image_path_or_url.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let (normalized_path, _) = resolve_image_url(size, trimmed);
+        let cache_key = make_cache_key(size, &normalized_path);
+        self.textures.get(&cache_key).map(|handle| handle.id())
+    }
+
+    pub fn cached_poster_disk_path_and_url(
+        &self,
+        poster_path_or_url: &str,
+    ) -> (Option<PathBuf>, Option<String>) {
+        let trimmed = poster_path_or_url.trim();
+        if trimmed.is_empty() {
+            return (None, None);
+        }
+        let mut disk_hit = None;
+        for size in ["w500", "w342"] {
+            let (norm, _) = resolve_image_url(size, trimmed);
+            let candidate = disk_cache_path(&self.cache_dir, size, &norm);
+            if candidate.is_file() {
+                disk_hit = Some(candidate);
+                break;
+            }
+        }
+        let (_, fallback_url) = resolve_image_url("w500", trimmed);
+        (disk_hit, Some(fallback_url))
     }
 
     pub fn get_or_request(
@@ -120,17 +148,45 @@ pub fn is_remote_url(path: &str) -> bool {
     trimmed.starts_with("http://") || trimmed.starts_with("https://")
 }
 
+/// Rewrites IMDb / Amazon image URLs containing a `_V1_` resize token to `_V1_SX1080.jpg`
+/// so widescreen hero banners render crisply.
+pub fn resize_amazon_banner_url(url: &str) -> String {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if (lower.starts_with("http://") || lower.starts_with("https://"))
+        && lower.contains("m.media-amazon.com")
+    {
+        if let Some(idx) = trimmed.rfind("_V1_") {
+            let tail = &trimmed[idx..];
+            let tail_no_query = tail.split(['?', '#']).next().unwrap_or(tail);
+            if !tail_no_query.contains('/') {
+                if let Some(q_idx) = tail.find(['?', '#']) {
+                    return format!("{}_V1_SX1080.jpg{}", &trimmed[..idx], &tail[q_idx..]);
+                }
+                return format!("{}_V1_SX1080.jpg", &trimmed[..idx]);
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
 pub fn resolve_image_url(size: &str, image_path_or_url: &str) -> (String, String) {
     let trimmed = image_path_or_url.trim();
     if is_remote_url(trimmed) {
-        (trimmed.to_string(), trimmed.to_string())
+        if matches!(size, "banner" | "w780") {
+            let banner_url = resize_amazon_banner_url(trimmed);
+            (banner_url.clone(), banner_url)
+        } else {
+            (trimmed.to_string(), trimmed.to_string())
+        }
     } else {
         let normalized_path = if trimmed.starts_with('/') {
             trimmed.to_string()
         } else {
             format!("/{trimmed}")
         };
-        let url = format!("{TMDB_IMAGE_BASE}/{size}{normalized_path}");
+        let tmdb_size = if size == "banner" { "w780" } else { size };
+        let url = format!("{TMDB_IMAGE_BASE}/{tmdb_size}{normalized_path}");
         (normalized_path, url)
     }
 }
@@ -287,5 +343,30 @@ mod tests {
         let (tmdb_norm, tmdb_resolved) = resolve_image_url("w500", "/poster.webp");
         assert_eq!(tmdb_norm, "/poster.webp");
         assert_eq!(tmdb_resolved, "https://image.tmdb.org/t/p/w500/poster.webp");
+    }
+
+    #[test]
+    fn banner_and_w780_resolve_high_res_amazon_and_tmdb_urls() {
+        let imdb_sx342 = "https://m.media-amazon.com/images/M/MV5BTEST._V1_SX342.jpg";
+        let (norm_342, url_342) = resolve_image_url("banner", imdb_sx342);
+        assert_eq!(
+            url_342,
+            "https://m.media-amazon.com/images/M/MV5BTEST._V1_SX1080.jpg"
+        );
+        assert_eq!(norm_342, url_342);
+
+        let imdb_sx500 = "https://m.media-amazon.com/images/M/MV5BTEST._V1_SX500.jpg";
+        let (_, url_500) = resolve_image_url("w780", imdb_sx500);
+        assert_eq!(
+            url_500,
+            "https://m.media-amazon.com/images/M/MV5BTEST._V1_SX1080.jpg"
+        );
+
+        let (tmdb_norm, tmdb_banner) = resolve_image_url("banner", "/xyz.jpg");
+        assert_eq!(tmdb_norm, "/xyz.jpg");
+        assert_eq!(tmdb_banner, "https://image.tmdb.org/t/p/w780/xyz.jpg");
+
+        let (_, tmdb_w780) = resolve_image_url("w780", "xyz.jpg");
+        assert_eq!(tmdb_w780, "https://image.tmdb.org/t/p/w780/xyz.jpg");
     }
 }
