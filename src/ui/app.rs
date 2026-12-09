@@ -57,6 +57,7 @@ pub struct CineVaultApp {
     discover_loading_more: bool,
     discover_error: Option<String>,
     discover_req_id: u64,
+    discover_auto_fill_hops: u8,
 
     // Autocomplete popup state
     autocomplete_req_id: u64,
@@ -145,6 +146,7 @@ impl CineVaultApp {
             discover_loading_more: false,
             discover_error: None,
             discover_req_id: 0,
+            discover_auto_fill_hops: 0,
             autocomplete_req_id: 0,
             autocomplete_items: Vec::new(),
             autocomplete_visible: false,
@@ -202,6 +204,11 @@ impl CineVaultApp {
                 self.library_total_count = total;
                 self.library_status_counts = counts;
             }
+        }
+        self.autocomplete_items
+            .retain(|item| !self.library_status_index.is_completed(item));
+        if self.autocomplete_items.is_empty() {
+            self.autocomplete_visible = false;
         }
         if let Some(err) = err_msg {
             self.set_toast(err, true);
@@ -290,6 +297,7 @@ impl CineVaultApp {
             self.discover_loading_more = true;
         } else {
             self.discover_loading = true;
+            self.discover_auto_fill_hops = 0;
         }
 
         self.runtime.spawn(async move {
@@ -312,6 +320,28 @@ impl CineVaultApp {
             }
             ctx_clone.request_repaint();
         });
+    }
+
+    fn maybe_auto_top_up_discover(&mut self, ctx: &egui::Context) {
+        if self.active_tab != ActiveTab::Discover
+            || self.discover_loading
+            || self.discover_loading_more
+            || self.discover_page >= self.discover_total_pages
+            || self.discover_auto_fill_hops >= 2
+            || self.discover_error.is_some()
+        {
+            return;
+        }
+        let visible_count = self
+            .discover_items
+            .iter()
+            .filter(|item| !self.library_status_index.is_completed(item))
+            .count();
+        if visible_count < 12 {
+            self.discover_auto_fill_hops = self.discover_auto_fill_hops.saturating_add(1);
+            let next_page = self.discover_page.saturating_add(1);
+            self.start_discover_or_search(ctx, next_page, true);
+        }
     }
 
     fn start_autocomplete(&mut self, ctx: &egui::Context, query: String) {
@@ -433,6 +463,7 @@ impl CineVaultApp {
                             } else {
                                 self.discover_items = paginated.items;
                             }
+                            self.maybe_auto_top_up_discover(ctx);
                         }
                         Err(err) => {
                             self.discover_error = Some(err);
@@ -451,9 +482,13 @@ impl CineVaultApp {
                         continue;
                     }
                     if let Ok(items) = result {
+                        let visible_autocomplete: Vec<MediaItem> = items
+                            .into_iter()
+                            .filter(|item| !self.library_status_index.is_completed(item))
+                            .collect();
                         self.autocomplete_visible =
-                            self.active_tab == ActiveTab::Discover && !items.is_empty();
-                        self.autocomplete_items = items;
+                            self.active_tab == ActiveTab::Discover && !visible_autocomplete.is_empty();
+                        self.autocomplete_items = visible_autocomplete;
                         self.autocomplete_selected = None;
                     }
                 }
@@ -488,6 +523,7 @@ impl CineVaultApp {
                     }
                     if should_refresh_lib {
                         self.refresh_library();
+                        self.maybe_auto_top_up_discover(ctx);
                     }
                 }
                 AppEvent::ImageReady { cache_key, result } => {
@@ -617,7 +653,7 @@ impl CineVaultApp {
         }
     }
 
-    fn trigger_import_json(&mut self) {
+    fn trigger_import_json(&mut self, ctx: &egui::Context) {
         let Some(path) = rfd::FileDialog::new()
             .set_title("Import CineVault Library JSON")
             .add_filter("JSON Files", &["json"])
@@ -637,6 +673,7 @@ impl CineVaultApp {
         match result {
             Ok((imported, skipped)) => {
                 self.refresh_library();
+                self.maybe_auto_top_up_discover(ctx);
                 if skipped > 0 {
                     self.set_toast(
                         format!("Imported {imported} titles ({skipped} skipped)."),
@@ -700,6 +737,7 @@ impl CineVaultApp {
                     {
                         self.active_tab = ActiveTab::Discover;
                         self.close_active_details();
+                        self.maybe_auto_top_up_discover(&ctx);
                     }
                     let lib_tab_label = format!("My Library ({})", self.library_total_count);
                     if theme::pill_button(
@@ -852,7 +890,7 @@ impl CineVaultApp {
                             if let Some(ref mut details) = self.active_details {
                                 details.close_trailer();
                             }
-                            self.trigger_import_json();
+                            self.trigger_import_json(&ctx);
                         }
                         if ui.button("Export JSON").clicked() {
                             self.autocomplete_visible = false;
@@ -1129,6 +1167,7 @@ impl eframe::App for CineVaultApp {
                                             details_state.in_library = true;
                                             details_state.date_added = saved.date_added;
                                             self.refresh_library();
+                                            self.maybe_auto_top_up_discover(&ctx);
                                             self.set_toast(
                                                 format!("Saved '{}' to My Library.", saved.title),
                                                 false,
@@ -1149,6 +1188,7 @@ impl eframe::App for CineVaultApp {
                                                 format_timestamp(saved.paused_at_seconds);
                                             details_state.date_added = saved.date_added;
                                             self.refresh_library();
+                                            self.maybe_auto_top_up_discover(&ctx);
                                             self.set_toast(
                                                 format!(
                                                     "Saved pause timestamp: {}",
@@ -1170,6 +1210,7 @@ impl eframe::App for CineVaultApp {
                                     match db.remove_entry_by_identity(&imdb_id, tmdb_id, &media_type) {
                                         Ok(_) => {
                                             self.refresh_library();
+                                            self.maybe_auto_top_up_discover(&ctx);
                                             self.set_toast("Removed title from My Library.", false);
                                             keep_open = false;
                                         }
@@ -1252,6 +1293,7 @@ impl eframe::App for CineVaultApp {
                                         match db.upsert_from_media_item(&item, status) {
                                             Ok(_) => {
                                                 self.refresh_library();
+                                                self.maybe_auto_top_up_discover(&ctx);
                                                 self.set_toast(
                                                     format!(
                                                         "Saved '{}' as {}.",
@@ -1372,6 +1414,7 @@ impl eframe::App for CineVaultApp {
                                 }
                                 LibraryUiAction::SwitchToDiscover => {
                                     self.active_tab = ActiveTab::Discover;
+                                    self.maybe_auto_top_up_discover(&ctx);
                                 }
                                 LibraryUiAction::ClearFilters => {
                                     self.library_status_filter = None;

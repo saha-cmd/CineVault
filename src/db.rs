@@ -91,6 +91,10 @@ impl LibraryStatusIndex {
         }
         None
     }
+
+    pub fn is_completed(&self, item: &MediaItem) -> bool {
+        self.get_for_item(item) == Some(WatchStatus::Completed)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1200,6 +1204,23 @@ pub fn lookup_imdb_ratings_at_path(
     Ok(map)
 }
 
+/// Fast lookup of a saved `library` entry by IMDb ID or `(tmdb_id, media_type)` for async details loading.
+pub fn load_library_item_at_path(
+    db_path: &Path,
+    imdb_id: &str,
+    tmdb_id: i64,
+    media_type: &str,
+) -> Option<MediaItem> {
+    if !db_path.exists() {
+        return None;
+    }
+    let db = Database::open(db_path).ok()?;
+    db.get_by_identity(imdb_id, tmdb_id, media_type)
+        .ok()
+        .flatten()
+        .map(|entry| entry.to_media_item())
+}
+
 pub fn utc_now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, false)
 }
@@ -1769,5 +1790,69 @@ mod tests {
         db.update_status(9901, "tv", WatchStatus::Completed).unwrap();
         let completed = db.get_by_tmdb(9901, "tv").unwrap().unwrap();
         assert_eq!(completed.paused_at_seconds, 0);
+    }
+
+    #[test]
+    fn library_status_index_is_completed_matches_only_completed_by_imdb_or_tmdb() {
+        let mut idx = LibraryStatusIndex::default();
+        idx.by_imdb
+            .insert("tt1375666".to_string(), WatchStatus::Completed);
+        idx.by_tmdb
+            .insert((1396, "tv".to_string()), WatchStatus::Completed);
+        idx.by_imdb
+            .insert("tt0000001".to_string(), WatchStatus::Watching);
+        idx.by_imdb
+            .insert("tt0000002".to_string(), WatchStatus::PlanToWatch);
+        idx.by_imdb
+            .insert("tt0000003".to_string(), WatchStatus::WatchLater);
+        idx.by_imdb
+            .insert("tt0000004".to_string(), WatchStatus::OnHold);
+        idx.by_imdb
+            .insert("tt0000005".to_string(), WatchStatus::Dropped);
+
+        let make_item = |imdb_id: &str, tmdb_id: i64, media_type: &str, is_anime: bool| MediaItem {
+            imdb_id: imdb_id.to_string(),
+            tmdb_id,
+            media_type: media_type.to_string(),
+            is_anime,
+            title: "Test".to_string(),
+            original_title: String::new(),
+            tagline: String::new(),
+            overview: String::new(),
+            release_year: String::new(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            imdb_rating: 0.0,
+            tmdb_rating: 0.0,
+            data_source: String::new(),
+            genres: Vec::new(),
+            runtime: 0,
+            total_seasons: 0,
+            total_episodes: 0,
+            cast: Vec::new(),
+            trailer_url: None,
+            watch_providers: None,
+            rotten_tomatoes: None,
+            metacritic_score: None,
+        };
+
+        // Matched by imdb_id -> Completed
+        assert!(idx.is_completed(&make_item("tt1375666", 0, "movie", false)));
+        // Matched by (tmdb_id, media_type) -> Completed
+        assert!(idx.is_completed(&make_item("", 1396, "tv", false)));
+        assert!(idx.is_completed(&make_item("", 1396, "tv", true)));
+
+        // Non-completed statuses & unsaved -> false
+        for non_completed_id in [
+            "tt0000001",
+            "tt0000002",
+            "tt0000003",
+            "tt0000004",
+            "tt0000005",
+            "tt9999999",
+        ] {
+            assert!(!idx.is_completed(&make_item(non_completed_id, 0, "movie", false)));
+        }
+        assert!(!idx.is_completed(&make_item("", 1396, "movie", false)));
     }
 }

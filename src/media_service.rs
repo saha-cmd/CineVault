@@ -1,7 +1,11 @@
 use crate::db::{
-    load_discover_cache_at_path, lookup_imdb_ratings_at_path, save_discover_cache_at_path,
+    load_discover_cache_at_path, load_library_item_at_path, lookup_imdb_ratings_at_path,
+    save_discover_cache_at_path,
 };
-use crate::imdb::{round_one_decimal, ImdbClient};
+use crate::imdb::{
+    fetch_jikan_anime_details, fetch_tvmaze_details, fetch_wikipedia_synopsis, round_one_decimal,
+    ImdbClient,
+};
 use crate::models::{AppEvent, MediaCategory, MediaItem, PaginatedResults};
 use crate::tmdb::{install_rustls_provider, TmdbClient};
 use crate::trailer_player::{
@@ -205,9 +209,9 @@ impl MediaService {
         }
     }
 
-    /// Always resolve `imdb_id` first, apply `imdb_ratings` dataset + OMDb + keyless IMDb JSON-LD
-    /// metadata (plot, genres, runtime, cast), optionally enrich via TMDB when configured, and
-    /// fetch keyless YouTube trailers for Movies regardless of whether any API keys are set.
+    /// Always resolve `imdb_id` first, preserve saved library fields, apply `imdb_ratings` dataset
+    /// + OMDb (if set) + keyless Jikan/TVMaze/Wikidata+Wikipedia metadata, optionally enrich via
+    /// TMDB when configured, and fetch keyless YouTube trailers for Movies.
     pub async fn load_details_progressive(
         &self,
         base_item: MediaItem,
@@ -223,7 +227,7 @@ impl MediaService {
         let has_tmdb = !tmdb_key.is_empty();
         let mut current = base_item.clone();
 
-        // 1. Resolve imdb_id if missing (TMDB /external_ids first if tmdb_id > 0, then IMDb suggestion)
+        // 0. Resolve imdb_id if missing (TMDB /external_ids first if tmdb_id > 0, then IMDb suggestion)
         if current.imdb_id.trim().is_empty() {
             if has_tmdb && current.tmdb_id > 0 {
                 if let Ok(Some(ext_imdb)) = self
@@ -249,10 +253,17 @@ impl MediaService {
             }
         }
 
+        // 1. Check local SQLite library and preserve any saved overview, genres, runtime, seasons/episodes
+        if let Some(saved) =
+            load_library_item_at_path(db_path, &current.imdb_id, current.tmdb_id, &current.media_type)
+        {
+            fill_missing_imdb_details(&mut current, &saved);
+        }
+
+        // 2. Official IMDb dataset rating (imdb_ratings) + OMDb API (if OMDB_API_KEY is configured)
         hydrate_items_from_ratings_db(std::slice::from_mut(&mut current), db_path);
 
-        // 2. Primary IMDb dataset rating + OMDb (if configured) + keyless IMDb JSON-LD fallback
-        let mut imdb_loaded = false;
+        let mut enriched_early = false;
         if !current.imdb_id.trim().is_empty() {
             if let Ok(imdb_full) = self
                 .imdb
@@ -260,24 +271,64 @@ impl MediaService {
                 .await
             {
                 merge_imdb_details(&mut current, &imdb_full);
-                imdb_loaded = true;
+                enriched_early = true;
             }
+        }
 
-            if current.overview.trim().is_empty()
+        // 3. Keyless Jikan (Anime) or TVMaze (Web Series) lookup for overview, genres, runtime, episodes, cast
+        if current.is_anime
+            && (current.overview.trim().is_empty()
                 || current.genres.is_empty()
                 || current.runtime <= 0
-                || current.cast.is_empty()
+                || current.total_episodes <= 0)
+        {
+            if let Some(jikan_item) = fetch_jikan_anime_details(
+                self.imdb.http_client(),
+                &current.title,
+                &current.release_year,
+            )
+            .await
             {
-                if let Some(json_ld_item) =
-                    self.imdb.fetch_imdb_json_ld_details(&current.imdb_id).await
-                {
-                    fill_missing_imdb_details(&mut current, &json_ld_item);
-                    imdb_loaded = true;
+                fill_missing_imdb_details(&mut current, &jikan_item);
+                enriched_early = true;
+            }
+        } else if !current.is_anime
+            && current.media_type == "tv"
+            && (current.overview.trim().is_empty()
+                || current.genres.is_empty()
+                || current.runtime <= 0
+                || current.cast.is_empty())
+        {
+            if let Some(tvmaze_item) =
+                fetch_tvmaze_details(self.imdb.http_client(), &current.imdb_id, &current.title)
+                    .await
+            {
+                fill_missing_imdb_details(&mut current, &tvmaze_item);
+                enriched_early = true;
+            }
+        }
+
+        // 4. Universal keyless Wikidata (P345) + Wikipedia Summary API fallback for Movies, Web Series, and Anime
+        if current.overview.trim().is_empty() {
+            if let Some(wiki_synopsis) = fetch_wikipedia_synopsis(
+                self.imdb.http_client(),
+                &current.imdb_id,
+                &current.title,
+                &current.release_year,
+                current.media_type == "tv",
+                current.is_anime,
+            )
+            .await
+            {
+                let trimmed = wiki_synopsis.trim();
+                if !trimmed.is_empty() {
+                    current.overview = trimmed.to_string();
+                    enriched_early = true;
                 }
             }
         }
 
-        if imdb_loaded {
+        if enriched_early {
             let _ = tx.send(AppEvent::DetailsLoaded {
                 req_id,
                 is_final: false,
@@ -286,7 +337,7 @@ impl MediaService {
             ctx.request_repaint();
         }
 
-        // 3. Optional secondary TMDB enrichment (extra backdrops, providers, cast portraits)
+        // 5. Optional secondary TMDB enrichment (extra backdrops, providers, cast portraits)
         if has_tmdb {
             let prefer_tv = current.media_type == "tv";
             let tmdb_target = if current.tmdb_id > 0 {
@@ -308,7 +359,7 @@ impl MediaService {
             }
         }
 
-        // 4. Keyless YouTube trailer lookup for Movies (runs even with zero API keys configured)
+        // 5b. Keyless YouTube trailer lookup for Movies (runs even with zero API keys configured)
         if supports_inline_trailer(&current) && playable_trailer_video_id(&current).is_none() {
             if let Some(yt_url) = fetch_keyless_youtube_trailer(
                 self.imdb.http_client(),
@@ -321,7 +372,7 @@ impl MediaService {
             }
         }
 
-        // 5. Emit final enriched item (with synopsis, genres, runtime, and Movie trailer if available)
+        // 6. Emit final enriched item (with synopsis, genres, runtime, and Movie trailer if available)
         let _ = tx.send(AppEvent::DetailsLoaded {
             req_id,
             is_final: true,
@@ -426,7 +477,7 @@ pub fn merge_imdb_details(target: &mut MediaItem, imdb: &MediaItem) {
     if !imdb.original_title.is_empty() {
         target.original_title = imdb.original_title.clone();
     }
-    if !imdb.overview.is_empty() {
+    if !imdb.overview.trim().is_empty() {
         target.overview = imdb.overview.clone();
     }
     if !imdb.release_year.is_empty() {
@@ -486,6 +537,12 @@ pub fn fill_missing_imdb_details(target: &mut MediaItem, fallback: &MediaItem) {
     }
     if target.runtime <= 0 && fallback.runtime > 0 {
         target.runtime = fallback.runtime;
+    }
+    if target.total_seasons <= 0 && fallback.total_seasons > 0 {
+        target.total_seasons = fallback.total_seasons;
+    }
+    if target.total_episodes <= 0 && fallback.total_episodes > 0 {
+        target.total_episodes = fallback.total_episodes;
     }
     if target.cast.is_empty() && !fallback.cast.is_empty() {
         target.cast = fallback.cast.clone();

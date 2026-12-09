@@ -164,6 +164,7 @@ impl DetailsViewState {
     }
 
     pub fn apply_loaded_details(&mut self, full: MediaItem, is_final: bool) {
+        let prev_overview_empty = self.item.overview.trim().is_empty();
         self.item = full;
         self.is_loading_details = !is_final;
         self.details_error = None;
@@ -173,6 +174,10 @@ impl DetailsViewState {
         if self.is_trailer_suppressed() {
             self.banner_video_enabled = false;
             self.close_trailer();
+        } else if prev_overview_empty && !self.item.overview.trim().is_empty() {
+            if let Some(player) = self.trailer_player.take() {
+                player.close();
+            }
         }
     }
 
@@ -208,7 +213,11 @@ impl DetailsViewState {
             rotten_tomatoes: self.item.rotten_tomatoes.clone(),
             duration_parts: format_duration_parts(&self.item),
             genres: self.item.genres.clone(),
-            overview: self.item.overview.clone(),
+            overview: if self.item.overview.trim().is_empty() && self.is_loading_details {
+                "Loading synopsis...".to_string()
+            } else {
+                self.item.overview.clone()
+            },
             poster_disk_path,
             poster_fallback_url,
         }
@@ -927,19 +936,50 @@ fn draw_hero_card(
                                 .color(Color32::from_rgb(0xF8, 0xFA, 0xFC)),
                         );
                         ui.add_space(4.0);
-                        let overview = if state.item.overview.trim().is_empty() {
-                            "No synopsis available."
+                        let trimmed_overview = state.item.overview.trim();
+                        if trimmed_overview.is_empty() {
+                            if state.is_loading_details {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new("Loading synopsis...")
+                                            .size(13.0)
+                                            .color(Color32::from_rgb(0x94, 0xA3, 0xB8)),
+                                    )
+                                    .wrap(),
+                                );
+                            } else {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new("No synopsis available.")
+                                            .size(13.0)
+                                            .color(Color32::from_rgb(0x94, 0xA3, 0xB8)),
+                                    )
+                                    .wrap(),
+                                );
+                            }
                         } else {
-                            state.item.overview.as_str()
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(overview)
-                                    .size(13.0)
-                                    .color(Color32::from_rgb(0xD1, 0xD5, 0xDB)),
-                            )
-                            .wrap(),
-                        );
+                            let synopsis_max_w = info_w.min(540.0);
+                            let mut job = egui::text::LayoutJob::single_section(
+                                trimmed_overview.to_string(),
+                                egui::TextFormat {
+                                    font_id: egui::FontId::proportional(13.0),
+                                    color: Color32::from_rgb(0xD1, 0xD5, 0xDB),
+                                    ..Default::default()
+                                },
+                            );
+                            job.wrap = egui::text::TextWrapping {
+                                max_width: synopsis_max_w,
+                                max_rows: 4,
+                                break_anywhere: false,
+                                overflow_character: Some('…'),
+                            };
+                            let galley = ui.fonts_mut(|f| f.layout_job(job));
+                            let was_elided = galley.elided;
+                            let syn_resp = ui.add(egui::Label::new(galley));
+                            if was_elided {
+                                syn_resp.on_hover_text(trimmed_overview);
+                            }
+                        }
 
                         // 6. Action Buttons Row (only restore controls when hero video isn't covering card, plus fallback/spinner)
                         let has_playable_yt = playable_trailer_video_id(&state.item).is_some();
@@ -4550,5 +4590,86 @@ mod tests {
         assert_eq!(state.current_episode, 1);
         assert_eq!(state.paused_at_seconds, 0);
         assert_eq!(state.timestamp_input, "00:00");
+    }
+
+    #[test]
+    fn details_view_shows_loading_synopsis_until_fetch_finishes() {
+        let mut state = sample_details_state();
+        state.item.media_type = "tv".to_string();
+        state.item.overview.clear();
+        state.is_loading_details = true;
+
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let mut cache = test_image_cache();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = mpsc::channel();
+
+        let mut loading_out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 860.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_details_view(
+                        ui,
+                        None,
+                        &mut state,
+                        "Discover",
+                        "US",
+                        true,
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    );
+                });
+            },
+        );
+        let loading_texts: Vec<String> = collect_text_rects(&loading_out.shapes)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        loading_out.textures_delta.clear();
+        assert!(
+            loading_texts.iter().any(|t| t == "Loading synopsis..."),
+            "expected 'Loading synopsis...' while fetching, got: {loading_texts:?}"
+        );
+        assert!(
+            !loading_texts.iter().any(|t| t == "No synopsis available."),
+            "must not show premature 'No synopsis available.' while loading"
+        );
+
+        state.is_loading_details = false;
+        let mut empty_out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 860.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_details_view(
+                        ui,
+                        None,
+                        &mut state,
+                        "Discover",
+                        "US",
+                        true,
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    );
+                });
+            },
+        );
+        let empty_texts: Vec<String> = collect_text_rects(&empty_out.shapes)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        empty_out.textures_delta.clear();
+        assert!(
+            empty_texts.iter().any(|t| t == "No synopsis available."),
+            "expected 'No synopsis available.' after loading finishes with empty overview"
+        );
     }
 }

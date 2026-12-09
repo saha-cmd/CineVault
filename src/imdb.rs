@@ -2,7 +2,7 @@ use crate::db::{lookup_imdb_ratings_at_path, sync_imdb_ratings_from_gzip_reader}
 use crate::media_service::{format_reqwest_error, resilient_client_builder, send_with_retry};
 use crate::models::{CastMember, MediaCategory, MediaItem, PaginatedResults};
 use crate::tmdb::install_rustls_provider;
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, USER_AGENT};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::Path;
@@ -13,6 +13,7 @@ pub const IMDB_RATINGS_DATASET_URL: &str = "https://datasets.imdbws.com/title.ra
 const OMDB_BASE_URL: &str = "https://www.omdbapi.com/";
 const DESKTOP_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+pub const KEYLESS_API_USER_AGENT: &str = "CineVault-Desktop/1.0";
 
 const DISCOVER_MOVIE_SEEDS: &[&str] = &[
     "the odyssey",
@@ -491,6 +492,7 @@ impl ImdbClient {
 
     /// Keyless fallback that scrapes `https://www.imdb.com/title/{imdb_id}/` `<script type="application/ld+json">`
     /// for synopsis (`overview`), `genres`, `runtime` (minutes), `imdb_rating`, `poster_path`, and `cast`.
+    #[allow(dead_code)]
     pub async fn fetch_imdb_json_ld_details(&self, imdb_id: &str) -> Option<MediaItem> {
         let clean_id = imdb_id.trim();
         if !clean_id.starts_with("tt") {
@@ -755,6 +757,595 @@ pub fn parse_imdb_json_ld_html(html: &str, imdb_id: &str) -> Option<MediaItem> {
     }
 
     None
+}
+
+fn empty_keyless_media_item(media_type: &str, is_anime: bool, source: &str) -> MediaItem {
+    MediaItem {
+        imdb_id: String::new(),
+        tmdb_id: 0,
+        media_type: media_type.to_string(),
+        is_anime,
+        title: String::new(),
+        original_title: String::new(),
+        tagline: String::new(),
+        overview: String::new(),
+        release_year: String::new(),
+        poster_path: String::new(),
+        backdrop_path: String::new(),
+        imdb_rating: 0.0,
+        tmdb_rating: 0.0,
+        data_source: source.to_string(),
+        genres: Vec::new(),
+        runtime: 0,
+        total_seasons: 0,
+        total_episodes: 0,
+        cast: Vec::new(),
+        trailer_url: None,
+        watch_providers: None,
+        rotten_tomatoes: None,
+        metacritic_score: None,
+    }
+}
+
+/// Strips HTML tags (`<p>`, `<b>`, `<i>`, `<br>`, etc.), decodes HTML entities, and collapses whitespace.
+pub fn strip_html_tags(input: &str) -> String {
+    let mut plain = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let start = i + 1;
+            if let Some(rel_end) = input[start..].find('>') {
+                let tag_inner = input[start..start + rel_end].trim_start().to_ascii_lowercase();
+                if tag_inner.starts_with("br")
+                    || tag_inner.starts_with("/p")
+                    || tag_inner.starts_with("/div")
+                    || tag_inner.starts_with("/li")
+                {
+                    plain.push(' ');
+                }
+                i = start + rel_end + 1;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        plain.push(ch);
+        i += ch.len_utf8();
+    }
+    let decoded = unescape_html(&plain);
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Cleans MyAnimeList / Jikan synopses by removing trailing `[Written by MAL Rewrite]` attribution.
+pub fn clean_jikan_synopsis(raw: &str) -> String {
+    let mut text = unescape_html(raw).trim().to_string();
+    const MAL_SUFFIX: &str = "[written by mal rewrite]";
+    loop {
+        let lower = text.to_ascii_lowercase();
+        if let Some(stripped_len) = lower.strip_suffix(MAL_SUFFIX).map(|prefix| prefix.len()) {
+            text.truncate(stripped_len);
+            text = text.trim_end().to_string();
+        } else {
+            break;
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.starts_with("no synopsis information has been added") {
+        return String::new();
+    }
+    text.trim().to_string()
+}
+
+/// Parses Jikan duration strings such as `"24 min per ep"`, `"1 hr 52 min"`, or `"45 min"` into minutes.
+pub fn parse_jikan_duration_minutes(duration: &str) -> i32 {
+    let tokens: Vec<&str> = duration.split_whitespace().collect();
+    let mut total_mins: i32 = 0;
+    let mut i = 0usize;
+    while i + 1 < tokens.len() {
+        if let Ok(n) = tokens[i].parse::<i32>() {
+            let unit = tokens[i + 1].to_ascii_lowercase();
+            if unit.starts_with("hr") || unit.starts_with("hour") {
+                total_mins = total_mins.saturating_add(n.saturating_mul(60));
+                i += 2;
+                continue;
+            } else if unit.starts_with("min") {
+                total_mins = total_mins.saturating_add(n);
+                i += 2;
+                continue;
+            } else if unit.starts_with("sec") {
+                if total_mins == 0 && n > 0 {
+                    total_mins = (n + 30) / 60;
+                }
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    total_mins
+}
+
+pub fn parse_wikidata_qid(val: &Value) -> Option<String> {
+    val.get("query")?
+        .get("search")?
+        .as_array()?
+        .first()?
+        .get("title")?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| s.starts_with('Q') && s.len() > 1)
+        .map(str::to_string)
+}
+
+pub fn parse_wikidata_entity_sitelink_and_desc(
+    val: &Value,
+    qid: &str,
+) -> (Option<String>, Option<String>) {
+    let Some(entity) = val.get("entities").and_then(|e| e.get(qid)) else {
+        return (None, None);
+    };
+    let sitelink_title = entity
+        .get("sitelinks")
+        .and_then(|s| s.get("enwiki"))
+        .and_then(|w| w.get("title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let en_desc = entity
+        .get("descriptions")
+        .and_then(|d| d.get("en"))
+        .and_then(|en| en.get("value"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    (sitelink_title, en_desc)
+}
+
+pub fn parse_wikipedia_search_title(val: &Value, target_title: &str) -> Option<String> {
+    let results = val.get("query")?.get("search")?.as_array()?;
+    let target_norm = normalize_title_for_match(target_title);
+    let mut best: Option<(i32, String)> = None;
+
+    for (idx, entry) in results.iter().enumerate() {
+        let Some(title) = entry
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let lower = title.to_ascii_lowercase();
+        if lower.contains("(disambiguation)") {
+            continue;
+        }
+        let norm = normalize_title_for_match(title);
+        let mut score = -(idx as i32);
+        if norm == target_norm {
+            score += 100;
+        } else if !target_norm.is_empty() && norm.contains(&target_norm) {
+            score += 40;
+        }
+        if best.as_ref().is_none_or(|(best_s, _)| score > *best_s) {
+            best = Some((score, title.to_string()));
+        }
+    }
+
+    best.map(|(_, t)| t)
+}
+
+pub fn parse_wikipedia_extract_response(val: &Value) -> Option<String> {
+    let pages = val.get("query")?.get("pages")?.as_object()?;
+    for page in pages.values() {
+        if page.get("missing").is_some() {
+            continue;
+        }
+        if let Some(extract) = page
+            .get("extract")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !extract.ends_with("may refer to:") {
+                return Some(extract.to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn send_keyless_json_get(client: &reqwest::Client, url: &str) -> Option<Value> {
+    let resp = send_with_retry(|| {
+        client
+            .get(url)
+            .header(USER_AGENT, KEYLESS_API_USER_AGENT)
+            .header(ACCEPT, "application/json")
+    })
+    .await
+    .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<Value>().await.ok()
+}
+
+/// Universal keyless Wikidata (`P345` IMDb ID) + Wikipedia Summary API resolver for Movies, Web Series, and Anime.
+pub async fn fetch_wikipedia_synopsis(
+    client: &reqwest::Client,
+    imdb_id: &str,
+    title: &str,
+    year: &str,
+    is_series: bool,
+    is_anime: bool,
+) -> Option<String> {
+    let clean_imdb = imdb_id.trim();
+    let mut enwiki_title: Option<String> = None;
+    let mut wikidata_desc: Option<String> = None;
+
+    // Step A: Exact IMDb ID (P345) -> Wikidata entity -> enwiki sitelink
+    if clean_imdb.starts_with("tt") {
+        let stmt_query = encode_uri_component(&format!("haswbstatement:P345={clean_imdb}"));
+        let search_url = format!(
+            "https://www.wikidata.org/w/api.php?action=query&list=search&srsearch={stmt_query}&format=json"
+        );
+        if let Some(search_val) = send_keyless_json_get(client, &search_url).await {
+            if let Some(qid) = parse_wikidata_qid(&search_val) {
+                let entity_url = format!(
+                    "https://www.wikidata.org/w/api.php?action=wbgetentities&ids={qid}&props=sitelinks|descriptions&sitefilter=enwiki&format=json"
+                );
+                if let Some(entity_val) = send_keyless_json_get(client, &entity_url).await {
+                    let (site, desc) = parse_wikidata_entity_sitelink_and_desc(&entity_val, &qid);
+                    enwiki_title = site;
+                    wikidata_desc = desc;
+                }
+            }
+        }
+    }
+
+    // Step B: Title + Year Wikipedia Search fallback if P345 has no enwiki sitelink
+    if enwiki_title.is_none() && !title.trim().is_empty() {
+        let type_hint = if is_anime {
+            "anime"
+        } else if is_series {
+            "TV series"
+        } else {
+            "film"
+        };
+        let mut terms = vec![title.trim()];
+        if !year.trim().is_empty() {
+            terms.push(year.trim());
+        }
+        terms.push(type_hint);
+        let encoded_query = encode_uri_component(&terms.join(" "));
+        let wiki_search_url = format!(
+            "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={encoded_query}&srlimit=3&format=json"
+        );
+        if let Some(search_val) = send_keyless_json_get(client, &wiki_search_url).await {
+            enwiki_title = parse_wikipedia_search_title(&search_val, title);
+        }
+    }
+
+    // Step C: Extract clean plain-text synopsis
+    if let Some(wiki_title) = enwiki_title {
+        let encoded_title = encode_uri_component(&wiki_title);
+        let extract_url = format!(
+            "https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&exsentences=4&redirects=1&titles={encoded_title}&format=json"
+        );
+        if let Some(extract_val) = send_keyless_json_get(client, &extract_url).await {
+            if let Some(extract) = parse_wikipedia_extract_response(&extract_val) {
+                return Some(extract);
+            }
+        }
+    }
+
+    wikidata_desc
+}
+
+/// Parses a single TVMaze show JSON object (with optional `_embedded.cast`) into a partial `MediaItem`.
+pub fn parse_tvmaze_show_json(val: &Value) -> Option<MediaItem> {
+    let mut item = empty_keyless_media_item("tv", false, "TVMaze");
+    item.title = val
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    item.overview = val
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(strip_html_tags)
+        .unwrap_or_default();
+    item.genres = val
+        .get("genres")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|g| !g.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    item.runtime = val
+        .get("averageRuntime")
+        .and_then(Value::as_i64)
+        .or_else(|| val.get("runtime").and_then(Value::as_i64))
+        .unwrap_or(0) as i32;
+    item.release_year = val
+        .get("premiered")
+        .and_then(Value::as_str)
+        .and_then(|s| s.get(..4))
+        .filter(|y| y.chars().all(|c| c.is_ascii_digit()))
+        .unwrap_or("")
+        .to_string();
+    item.imdb_id = val
+        .get("externals")
+        .and_then(|ex| ex.get("imdb"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    item.poster_path = val
+        .get("image")
+        .and_then(|img| img.get("original").or_else(|| img.get("medium")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+
+    if let Some(cast_arr) = val
+        .get("_embedded")
+        .and_then(|e| e.get("cast"))
+        .and_then(Value::as_array)
+    {
+        for entry in cast_arr.iter().take(16) {
+            let Some(person) = entry.get("person") else {
+                continue;
+            };
+            let name = person
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if name.is_empty() {
+                continue;
+            }
+            let character = entry
+                .get("character")
+                .and_then(|c| c.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let profile_path = person
+                .get("image")
+                .and_then(|img| img.get("medium").or_else(|| img.get("original")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let id = person.get("id").and_then(Value::as_i64).unwrap_or(0);
+            item.cast.push(CastMember {
+                id,
+                name: name.to_string(),
+                character,
+                profile_path,
+            });
+        }
+    }
+
+    if item.overview.is_empty()
+        && item.genres.is_empty()
+        && item.runtime <= 0
+        && item.cast.is_empty()
+    {
+        None
+    } else {
+        Some(item)
+    }
+}
+
+/// Keyless TVMaze lookup for Web Series (`media_type == "tv"`).
+pub async fn fetch_tvmaze_details(
+    client: &reqwest::Client,
+    imdb_id: &str,
+    title: &str,
+) -> Option<MediaItem> {
+    let clean_imdb = imdb_id.trim();
+    if clean_imdb.starts_with("tt") {
+        let lookup_url = format!(
+            "https://api.tvmaze.com/lookup/shows?imdb={}",
+            encode_uri_component(clean_imdb)
+        );
+        if let Some(lookup_val) = send_keyless_json_get(client, &lookup_url).await {
+            let show_id = lookup_val.get("id").and_then(Value::as_i64).unwrap_or(0);
+            if show_id > 0 && lookup_val.get("_embedded").is_none() {
+                let embed_url = format!("https://api.tvmaze.com/shows/{show_id}?embed=cast");
+                if let Some(full_val) = send_keyless_json_get(client, &embed_url).await {
+                    if let Some(parsed) = parse_tvmaze_show_json(&full_val) {
+                        return Some(parsed);
+                    }
+                }
+            }
+            if let Some(parsed) = parse_tvmaze_show_json(&lookup_val) {
+                return Some(parsed);
+            }
+        }
+    }
+
+    let clean_title = title.trim();
+    if !clean_title.is_empty() {
+        let search_url = format!(
+            "https://api.tvmaze.com/singlesearch/shows?q={}&embed=cast",
+            encode_uri_component(clean_title)
+        );
+        if let Some(val) = send_keyless_json_get(client, &search_url).await {
+            return parse_tvmaze_show_json(&val);
+        }
+    }
+
+    None
+}
+
+/// Parses Jikan v4 `/anime` search JSON and picks the best matching anime entry.
+pub fn parse_jikan_anime_search_response(
+    val: &Value,
+    target_title: &str,
+    target_year: &str,
+) -> Option<MediaItem> {
+    let data = val.get("data")?.as_array()?;
+    if data.is_empty() {
+        return None;
+    }
+
+    let target_norm = normalize_title_for_match(target_title);
+    let target_year_clean = target_year.trim();
+    let mut best_idx: Option<(i32, usize)> = None;
+
+    for (idx, entry) in data.iter().enumerate() {
+        let main_title = entry.get("title").and_then(Value::as_str).unwrap_or("");
+        let en_title = entry
+            .get("title_english")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let main_norm = normalize_title_for_match(main_title);
+        let en_norm = normalize_title_for_match(en_title);
+
+        let entry_year = entry
+            .get("year")
+            .and_then(Value::as_i64)
+            .or_else(|| {
+                entry
+                    .get("aired")
+                    .and_then(|a| a.get("prop"))
+                    .and_then(|p| p.get("from"))
+                    .and_then(|f| f.get("year"))
+                    .and_then(Value::as_i64)
+            })
+            .map(|y| y.to_string())
+            .unwrap_or_default();
+
+        let mut score = -(idx as i32);
+        if !target_norm.is_empty() && (main_norm == target_norm || en_norm == target_norm) {
+            score += 100;
+        } else if !target_norm.is_empty()
+            && (main_norm.contains(&target_norm)
+                || en_norm.contains(&target_norm)
+                || target_norm.contains(&main_norm)
+                || (!en_norm.is_empty() && target_norm.contains(&en_norm)))
+        {
+            score += 45;
+        }
+        if !target_year_clean.is_empty() && entry_year == target_year_clean {
+            score += 30;
+        }
+        if entry
+            .get("synopsis")
+            .and_then(Value::as_str)
+            .map(|s| !clean_jikan_synopsis(s).is_empty())
+            .unwrap_or(false)
+        {
+            score += 10;
+        }
+
+        if best_idx.as_ref().is_none_or(|(best_s, _)| score > *best_s) {
+            best_idx = Some((score, idx));
+        }
+    }
+
+    let (_, idx) = best_idx?;
+    let entry = &data[idx];
+
+    let mut item = empty_keyless_media_item("tv", true, "Jikan");
+    item.title = entry
+        .get("title_english")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| entry.get("title").and_then(Value::as_str))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    item.overview = entry
+        .get("synopsis")
+        .and_then(Value::as_str)
+        .map(clean_jikan_synopsis)
+        .unwrap_or_default();
+    item.genres = entry
+        .get("genres")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|g| g.get("name").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|g| !g.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    item.total_episodes = entry
+        .get("episodes")
+        .and_then(Value::as_i64)
+        .unwrap_or(0) as i32;
+    item.runtime = entry
+        .get("duration")
+        .and_then(Value::as_str)
+        .map(parse_jikan_duration_minutes)
+        .unwrap_or(0);
+    item.release_year = entry
+        .get("year")
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            entry
+                .get("aired")
+                .and_then(|a| a.get("prop"))
+                .and_then(|p| p.get("from"))
+                .and_then(|f| f.get("year"))
+                .and_then(Value::as_i64)
+        })
+        .map(|y| y.to_string())
+        .unwrap_or_default();
+    item.poster_path = entry
+        .get("images")
+        .and_then(|img| img.get("jpg"))
+        .and_then(|jpg| {
+            jpg.get("large_image_url")
+                .or_else(|| jpg.get("image_url"))
+        })
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    if item.overview.is_empty()
+        && item.genres.is_empty()
+        && item.total_episodes <= 0
+        && item.runtime <= 0
+    {
+        None
+    } else {
+        Some(item)
+    }
+}
+
+/// Keyless Jikan (MyAnimeList) lookup for Anime (`is_anime == true`).
+pub async fn fetch_jikan_anime_details(
+    client: &reqwest::Client,
+    title: &str,
+    year: &str,
+) -> Option<MediaItem> {
+    let clean_title = title.trim();
+    if clean_title.is_empty() {
+        return None;
+    }
+    let url = format!(
+        "https://api.jikan.moe/v4/anime?q={}&limit=5",
+        encode_uri_component(clean_title)
+    );
+    let val = send_keyless_json_get(client, &url).await?;
+    parse_jikan_anime_search_response(&val, clean_title, year)
 }
 
 pub fn pick_best_suggestion_imdb_id(
@@ -1471,5 +2062,134 @@ mod tests {
         assert_eq!(parsed.cast.len(), 2);
         assert_eq!(parsed.cast[0].name, "Matt Damon");
         assert_eq!(parsed.cast[1].name, "Tom Holland");
+    }
+
+    #[test]
+    fn tvmaze_summary_strips_html_tags_and_maps_cast() {
+        let payload = serde_json::json!({
+            "id": 169,
+            "name": "Breaking Bad",
+            "premiered": "2008-01-20",
+            "averageRuntime": 49,
+            "genres": ["Drama", "Crime", "Thriller"],
+            "summary": "<p><b>Breaking Bad</b> follows Walter White&#39;s descent &amp; metamorphosis.<br/>New dangers await.</p>",
+            "externals": { "imdb": "tt0903747" },
+            "image": { "original": "https://static.tvmaze.com/uploads/images/original_untouched/0/2400.jpg" },
+            "_embedded": {
+                "cast": [
+                    {
+                        "person": {
+                            "id": 14567,
+                            "name": "Bryan Cranston",
+                            "image": { "medium": "https://static.tvmaze.com/cast/bryan.jpg" }
+                        },
+                        "character": { "name": "Walter White" }
+                    }
+                ]
+            }
+        });
+
+        let parsed = parse_tvmaze_show_json(&payload).expect("should parse TVMaze show JSON");
+        assert_eq!(
+            parsed.overview,
+            "Breaking Bad follows Walter White's descent & metamorphosis. New dangers await."
+        );
+        assert_eq!(parsed.genres, vec!["Drama", "Crime", "Thriller"]);
+        assert_eq!(parsed.runtime, 49);
+        assert_eq!(parsed.release_year, "2008");
+        assert_eq!(parsed.cast.len(), 1);
+        assert_eq!(parsed.cast[0].name, "Bryan Cranston");
+        assert_eq!(parsed.cast[0].character, "Walter White");
+        assert_eq!(
+            parsed.cast[0].profile_path,
+            "https://static.tvmaze.com/cast/bryan.jpg"
+        );
+    }
+
+    #[test]
+    fn jikan_anime_cleans_mal_rewrite_and_extracts_episodes_and_duration() {
+        assert_eq!(parse_jikan_duration_minutes("24 min per ep"), 24);
+        assert_eq!(parse_jikan_duration_minutes("1 hr 52 min"), 112);
+
+        let payload = serde_json::json!({
+            "data": [
+                {
+                    "mal_id": 52991,
+                    "title": "Sousou no Frieren",
+                    "title_english": "Frieren: Beyond Journey's End",
+                    "synopsis": "After a ten-year quest to defeat the Demon King, elven mage Frieren begins a new journey.\n\n[Written by MAL Rewrite]",
+                    "episodes": 28,
+                    "duration": "24 min per ep",
+                    "year": 2023,
+                    "genres": [{ "name": "Adventure" }, { "name": "Drama" }, { "name": "Fantasy" }]
+                }
+            ]
+        });
+
+        let parsed = parse_jikan_anime_search_response(&payload, "Frieren", "2023")
+            .expect("should parse Jikan anime JSON");
+        assert!(parsed.is_anime);
+        assert_eq!(
+            parsed.overview,
+            "After a ten-year quest to defeat the Demon King, elven mage Frieren begins a new journey."
+        );
+        assert_eq!(parsed.genres, vec!["Adventure", "Drama", "Fantasy"]);
+        assert_eq!(parsed.total_episodes, 28);
+        assert_eq!(parsed.runtime, 24);
+    }
+
+    #[test]
+    fn wikidata_and_wikipedia_extract_parsers_work_cleanly() {
+        let wd_search = serde_json::json!({
+            "query": {
+                "search": [{ "title": "Q163872" }]
+            }
+        });
+        let qid = parse_wikidata_qid(&wd_search).expect("should extract QID");
+        assert_eq!(qid, "Q163872");
+
+        let wd_entity = serde_json::json!({
+            "entities": {
+                "Q163872": {
+                    "sitelinks": { "enwiki": { "title": "Interstellar (film)" } },
+                    "descriptions": { "en": { "value": "2014 science fiction film by Christopher Nolan" } }
+                }
+            }
+        });
+        let (sitelink, desc) = parse_wikidata_entity_sitelink_and_desc(&wd_entity, "Q163872");
+        assert_eq!(sitelink.as_deref(), Some("Interstellar (film)"));
+        assert_eq!(
+            desc.as_deref(),
+            Some("2014 science fiction film by Christopher Nolan")
+        );
+
+        let wiki_search = serde_json::json!({
+            "query": {
+                "search": [
+                    { "title": "Interstellar (disambiguation)" },
+                    { "title": "Interstellar (film)" }
+                ]
+            }
+        });
+        assert_eq!(
+            parse_wikipedia_search_title(&wiki_search, "Interstellar").as_deref(),
+            Some("Interstellar (film)")
+        );
+
+        let wiki_extract = serde_json::json!({
+            "query": {
+                "pages": {
+                    "42080168": {
+                        "pageid": 42080168,
+                        "title": "Interstellar (film)",
+                        "extract": "  Interstellar is a 2014 epic science fiction film co-written, directed, and produced by Christopher Nolan.  "
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            parse_wikipedia_extract_response(&wiki_extract).as_deref(),
+            Some("Interstellar is a 2014 epic science fiction film co-written, directed, and produced by Christopher Nolan.")
+        );
     }
 }
