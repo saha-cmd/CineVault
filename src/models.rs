@@ -70,6 +70,7 @@ pub enum MediaCategory {
 }
 
 impl MediaCategory {
+    #[allow(dead_code)]
     pub const ALL: [MediaCategory; 4] = [
         MediaCategory::All,
         MediaCategory::Movies,
@@ -770,6 +771,9 @@ pub enum AppEvent {
         req_id: u64,
         is_final: bool,
         result: Result<MediaItem, String>,
+    },
+    SpotlightEnriched {
+        item: MediaItem,
     },
     ImageReady {
         cache_key: String,

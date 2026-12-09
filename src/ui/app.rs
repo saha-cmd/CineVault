@@ -17,9 +17,10 @@ use crate::ui::settings_modal::{
 use crate::ui::theme;
 use crate::updater::{self, ReleaseInfo, UpdateStatus};
 use egui::{
-    Align, Color32, CornerRadius, Key, Layout, Margin, Order, Pos2, Rect, RichText, Stroke,
+    vec2, Align, Color32, CornerRadius, CursorIcon, Key, Layout, Margin, Modifiers, Order, Pos2,
+    Rect, RichText, Sense, Stroke,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -69,12 +70,19 @@ pub struct CineVaultApp {
 
     // Library state
     library_entries: Vec<LibraryEntry>,
+    continue_watching_entries: Vec<LibraryEntry>,
     library_status_index: LibraryStatusIndex,
     library_total_count: usize,
     library_status_counts: HashMap<WatchStatus, usize>,
     library_status_filter: Option<WatchStatus>,
     library_search_query: String,
     library_sort: LibrarySort,
+
+    // Home UI state
+    hero_index: usize,
+    hovered_card_id: Option<String>,
+    genres_popover_open: bool,
+    spotlight_enriched_keys: HashSet<String>,
 
     // Inline details page & modals
     active_details: Option<DetailsViewState>,
@@ -157,12 +165,17 @@ impl CineVaultApp {
             autocomplete_visible: false,
             autocomplete_selected: None,
             library_entries: Vec::new(),
+            continue_watching_entries: Vec::new(),
             library_status_index: LibraryStatusIndex::default(),
             library_total_count: 0,
             library_status_counts: HashMap::new(),
             library_status_filter: None,
             library_search_query: String::new(),
             library_sort: LibrarySort::DateAdded,
+            hero_index: 0,
+            hovered_card_id: None,
+            genres_popover_open: false,
+            spotlight_enriched_keys: HashSet::new(),
             active_details: None,
             details_exit_started: None,
             trailer_fullscreen_owned: false,
@@ -187,7 +200,7 @@ impl CineVaultApp {
         self.toast = Some(StatusToast {
             message: msg.into(),
             is_error,
-            expires_at: Instant::now() + Duration::from_secs(5),
+            expires_at: Instant::now() + Duration::from_secs(3),
         });
     }
 
@@ -201,6 +214,13 @@ impl CineVaultApp {
             ) {
                 Ok(entries) => self.library_entries = entries,
                 Err(e) => err_msg = Some(e),
+            }
+
+            if let Ok(mut watching) =
+                db.list_entries(Some(WatchStatus::Watching), "", LibrarySort::DateAdded)
+            {
+                watching.sort_by(|a, b| b.date_updated.cmp(&a.date_updated));
+                self.continue_watching_entries = watching;
             }
 
             if let Ok(index) = db.status_index() {
@@ -539,6 +559,29 @@ impl CineVaultApp {
                         self.maybe_auto_top_up_discover(ctx);
                     }
                 }
+                AppEvent::SpotlightEnriched { item } => {
+                    let target_key = item.unique_key();
+                    for existing in &mut self.discover_items {
+                        if existing.unique_key() == target_key {
+                            if existing.overview.trim().is_empty() && !item.overview.trim().is_empty()
+                            {
+                                existing.overview = item.overview.clone();
+                            }
+                            if existing.tagline.trim().is_empty() && !item.tagline.trim().is_empty()
+                            {
+                                existing.tagline = item.tagline.clone();
+                            }
+                            if existing.backdrop_path.trim().is_empty()
+                                && !item.backdrop_path.trim().is_empty()
+                            {
+                                existing.backdrop_path = item.backdrop_path.clone();
+                            }
+                            if existing.genres.is_empty() && !item.genres.is_empty() {
+                                existing.genres = item.genres.clone();
+                            }
+                        }
+                    }
+                }
                 AppEvent::ImageReady { cache_key, result } => {
                     self.image_cache.on_image_ready(ctx, cache_key, result);
                 }
@@ -708,261 +751,654 @@ impl CineVaultApp {
         self.settings_modal = Some(SettingsModalState::new(&self.config, count, bytes));
     }
 
-    fn render_top_bar(&mut self, ui: &mut egui::Ui) -> (Option<Rect>, bool) {
-        let ctx = ui.ctx().clone();
-        let search_id = egui::Id::unique("global_search_input");
-        let mut search_box_rect: Option<Rect> = None;
-        let mut search_active = false;
+    fn handle_increment_episode(&mut self, imdb_id: &str, tmdb_id: i64, media_type: &str) {
+        if let Some(ref db) = self.db {
+            match db.increment_episode_by_identity(imdb_id, tmdb_id, media_type) {
+                Ok(Some(updated)) => {
+                    self.refresh_library();
+                    self.set_toast(
+                        format!("{} · Episode {}", updated.title, updated.current_episode),
+                        false,
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => self.set_toast(e, true),
+            }
+        }
+    }
 
-        // Ctrl+K shortcut focuses global search (when settings modal is not blocking)
-        if self.settings_modal.is_none()
-            && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::K))
+    fn handle_set_discover_status(
+        &mut self,
+        ctx: &egui::Context,
+        item: &MediaItem,
+        status: WatchStatus,
+    ) {
+        if let Some(ref db) = self.db {
+            match db.upsert_from_media_item(item, status) {
+                Ok(_) => {
+                    self.refresh_library();
+                    self.maybe_auto_top_up_discover(ctx);
+                    self.set_toast(
+                        format!("Added '{}' as {}", item.title, status.as_str()),
+                        false,
+                    );
+                }
+                Err(e) => self.set_toast(e, true),
+            }
+        }
+    }
+
+    fn select_discover_category(&mut self, ctx: &egui::Context, category: MediaCategory) {
+        self.active_tab = ActiveTab::Discover;
+        self.genres_popover_open = false;
+        self.autocomplete_visible = false;
+        self.close_active_details();
+
+        if category == MediaCategory::All
+            && self.category == MediaCategory::All
+            && !self.discover_items.is_empty()
+            && self.active_search_query.is_empty()
         {
-            self.active_tab = ActiveTab::Discover;
-            self.close_active_details();
-            ctx.memory_mut(|m| m.request_focus(search_id));
+            self.maybe_auto_top_up_discover(ctx);
+            return;
         }
 
-        egui::Panel::top("cinevault_top_bar")
-            .frame(
+        self.category = category;
+        self.hero_index = 0;
+        self.discover_page = 1;
+        self.discover_items.clear();
+        self.start_discover_or_search(ctx, 1, false);
+    }
+
+    fn maybe_enrich_spotlight_hero(&mut self, ctx: &egui::Context) {
+        if self.active_tab != ActiveTab::Discover || !self.active_search_query.trim().is_empty() {
+            return;
+        }
+        let Some(service) = self.media_service.clone() else {
+            return;
+        };
+        let visible: Vec<&MediaItem> = self
+            .discover_items
+            .iter()
+            .filter(|it| !self.library_status_index.is_completed(it))
+            .collect();
+        if visible.is_empty() {
+            return;
+        }
+        let idx = self.hero_index.min(visible.len().saturating_sub(1));
+        let hero = visible[idx].clone();
+        let key = hero.unique_key();
+        if (!hero.overview.trim().is_empty() && !hero.backdrop_path.trim().is_empty())
+            || self.spotlight_enriched_keys.contains(&key)
+        {
+            return;
+        }
+
+        self.spotlight_enriched_keys.insert(key);
+        let tmdb_key = self.config.tmdb_api_key.clone();
+        let omdb_key = self.config.omdb_api_key.clone();
+        let db_path = self.config.db_path.clone();
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+
+        self.runtime.spawn(async move {
+            let enriched = service
+                .enrich_spotlight_item(hero, &tmdb_key, &omdb_key, &db_path)
+                .await;
+            let _ = tx.send(AppEvent::SpotlightEnriched { item: enriched });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn render_floating_top_bar(
+        &mut self,
+        ctx: &egui::Context,
+        search_id: egui::Id,
+    ) -> (Option<Rect>, Option<Rect>, bool) {
+        let mut search_box_rect: Option<Rect> = None;
+        let mut genres_btn_rect: Option<Rect> = None;
+        let mut search_active = false;
+
+        let screen = ctx.viewport_rect();
+        let pad_x = 28.0_f32;
+        let inner_w = (screen.width() - pad_x * 2.0).max(300.0);
+        let interactive = self.settings_modal.is_none();
+
+        let has_update_badge = matches!(
+            self.update_status,
+            UpdateStatus::Available(_) | UpdateStatus::ReadyToInstall { .. }
+        );
+
+        egui::Area::new(egui::Id::unique("floating_top_bar"))
+            .order(Order::Middle)
+            .fixed_pos(Pos2::ZERO)
+            .interactable(interactive)
+            .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(theme::BG_BAR)
-                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-                    .inner_margin(Margin::symmetric(16, 10)),
-            )
-            .show(ui, |ui| {
-                // Row 1: Brand, Tabs, Global Search, Actions
-                ui.horizontal(|ui| {
-                    // Brand
-                    ui.label(
-                        RichText::new("CineVault")
-                            .size(20.0)
-                            .strong()
-                            .color(theme::TEXT_PRIMARY),
-                    );
-                    theme::draw_badge(ui, "NATIVE", theme::PRIMARY, Color32::WHITE);
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(Margin::symmetric(pad_x as i8, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(inner_w);
+                        ui.set_height(44.0);
 
-                    ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            ui.set_width(inner_w);
+                            ui.set_height(44.0);
+                            ui.spacing_mut().item_spacing = vec2(18.0, 0.0);
 
-                    // Primary navigation tabs
-                    if theme::pill_button(ui, "Discover", self.active_tab == ActiveTab::Discover)
-                        .clicked()
-                    {
-                        self.active_tab = ActiveTab::Discover;
-                        self.close_active_details();
-                        self.maybe_auto_top_up_discover(&ctx);
-                    }
-                    let lib_tab_label = format!("My Library ({})", self.library_total_count);
-                    if theme::pill_button(
-                        ui,
-                        &lib_tab_label,
-                        self.active_tab == ActiveTab::Library,
-                    )
-                    .clicked()
-                    {
-                        self.active_tab = ActiveTab::Library;
-                        self.close_active_details();
-                        self.autocomplete_visible = false;
-                    }
-
-                    ui.add_space(12.0);
-
-                    // Reserve right-side action buttons width cleanly
-                    let update_pill_label: Option<String> = match &self.update_status {
-                        UpdateStatus::Available(info) => Some(format!("⬆ Update v{}", info.version)),
-                        UpdateStatus::Downloading {
-                            downloaded_bytes,
-                            total_bytes,
-                            ..
-                        } => {
-                            if *total_bytes > 0 {
-                                let pct = ((*downloaded_bytes as f64 / *total_bytes as f64) * 100.0)
-                                    .clamp(0.0, 100.0);
-                                Some(format!("⬇ Updating {pct:.0}%"))
-                            } else {
-                                Some("⬇ Downloading...".to_string())
+                            // 1. Left Brand: Bold white CineVault wordmark (22.0px)
+                            let brand_resp = ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new("CineVault")
+                                            .size(22.0)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .selectable(false)
+                                    .sense(Sense::click()),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand);
+                            if brand_resp.clicked() {
+                                self.select_discover_category(ctx, MediaCategory::All);
                             }
-                        }
-                        UpdateStatus::ReadyToInstall { .. } => {
-                            Some("⬆ Restart to Update".to_string())
-                        }
-                        _ => None,
-                    };
-                    let right_controls_est = if update_pill_label.is_some() {
-                        480.0
-                    } else {
-                        330.0
-                    };
-                    let search_w = (ui.available_width() - right_controls_est).clamp(160.0, 400.0);
 
-                    let search_resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.search_input)
-                            .id(search_id)
-                            .desired_width(search_w)
-                            .hint_text("Search movies, series, anime... (Ctrl+K)"),
-                    );
-                    search_box_rect = Some(search_resp.rect);
-                    search_active = search_resp.has_focus() || search_resp.lost_focus();
+                            // 2. Center-Left Frosted Glass Navigation Pill (height: 44.0px, radius: 22)
+                            let nav_capsule = egui::Frame::new()
+                                .fill(theme::FROST_GLASS_FILL)
+                                .stroke(Stroke::new(1.0, theme::FROST_GLASS_STROKE))
+                                .corner_radius(CornerRadius::same(22))
+                                .inner_margin(Margin::symmetric(22, 0));
 
-                    if !self.search_input.is_empty() {
-                        if ui
-                            .small_button("×")
-                            .on_hover_text("Clear search")
-                            .clicked()
-                        {
-                            self.search_input.clear();
-                            self.debounce_deadline = None;
-                            self.autocomplete_items.clear();
-                            self.autocomplete_visible = false;
-                            self.autocomplete_selected = None;
-                            self.active_tab = ActiveTab::Discover;
-                            self.close_active_details();
-                            if !self.active_search_query.is_empty() {
-                                self.active_search_query.clear();
-                                self.start_discover_or_search(&ctx, 1, false);
-                            }
-                        }
-                    }
+                            nav_capsule.show(ui, |ui| {
+                                ui.set_height(44.0);
+                                ui.spacing_mut().item_spacing = vec2(24.0, 0.0);
 
-                    if search_resp.changed() {
-                        self.active_tab = ActiveTab::Discover;
-                        self.close_active_details();
-                        if self.search_input.trim().len() < 2 {
-                            self.autocomplete_items.clear();
-                            self.autocomplete_visible = false;
-                            self.autocomplete_selected = None;
-                        }
-                        self.debounce_deadline = Some(Instant::now() + Duration::from_millis(300));
-                        ctx.request_repaint_after(Duration::from_millis(310));
-                    }
+                                let lib_label = format!("My Library ({})", self.library_total_count);
+                                let nav_items: [(&str, bool, Option<MediaCategory>); 5] = [
+                                    (
+                                        "Discover",
+                                        self.active_tab == ActiveTab::Discover
+                                            && self.category == MediaCategory::All,
+                                        Some(MediaCategory::All),
+                                    ),
+                                    (&lib_label, self.active_tab == ActiveTab::Library, None),
+                                    (
+                                        "Movies",
+                                        self.active_tab == ActiveTab::Discover
+                                            && self.category == MediaCategory::Movies,
+                                        Some(MediaCategory::Movies),
+                                    ),
+                                    (
+                                        "Web Series",
+                                        self.active_tab == ActiveTab::Discover
+                                            && self.category == MediaCategory::WebSeries,
+                                        Some(MediaCategory::WebSeries),
+                                    ),
+                                    (
+                                        "Anime",
+                                        self.active_tab == ActiveTab::Discover
+                                            && self.category == MediaCategory::Anime,
+                                        Some(MediaCategory::Anime),
+                                    ),
+                                ];
 
-                    // Keyboard handling while search or autocomplete is active
-                    if search_resp.has_focus() || self.autocomplete_visible {
-                        if self.autocomplete_visible && !self.autocomplete_items.is_empty() {
-                            if ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
-                                let len = self.autocomplete_items.len();
-                                self.autocomplete_selected = Some(match self.autocomplete_selected {
-                                    Some(idx) => (idx + 1) % len,
-                                    None => 0,
+                                ui.horizontal_centered(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(24.0, 0.0);
+                                    for (label, is_selected, maybe_cat) in nav_items {
+                                        let mut rt = RichText::new(label).size(13.5).color(
+                                            if is_selected {
+                                                Color32::WHITE
+                                            } else {
+                                                theme::TEXT_NAV_INACTIVE
+                                            },
+                                        );
+                                        if is_selected {
+                                            rt = rt.strong();
+                                        }
+                                        let resp = ui
+                                            .add(
+                                                egui::Label::new(rt)
+                                                    .selectable(false)
+                                                    .sense(Sense::click()),
+                                            )
+                                            .on_hover_cursor(CursorIcon::PointingHand);
+                                        if resp.hovered() && !is_selected {
+                                            ui.painter().text(
+                                                resp.rect.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                label,
+                                                egui::FontId::new(13.5, egui::FontFamily::Proportional),
+                                                Color32::WHITE,
+                                            );
+                                        }
+                                        if resp.clicked() {
+                                            match maybe_cat {
+                                                Some(cat) => self.select_discover_category(ctx, cat),
+                                                None => {
+                                                    self.active_tab = ActiveTab::Library;
+                                                    self.genres_popover_open = false;
+                                                    self.autocomplete_visible = false;
+                                                    self.close_active_details();
+                                                }
+                                            }
+                                        }
+                                    }
                                 });
-                            }
-                            if ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
-                                let len = self.autocomplete_items.len();
-                                self.autocomplete_selected = Some(match self.autocomplete_selected {
-                                    Some(0) | None => len - 1,
-                                    Some(idx) => idx - 1,
-                                });
-                            }
-                            if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                                self.autocomplete_visible = false;
-                                self.autocomplete_selected = None;
-                            }
-                        }
+                            });
 
-                        if search_resp.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter)) {
-                            if self.autocomplete_visible {
-                                if let Some(idx) = self.autocomplete_selected {
-                                    if let Some(item) = self.autocomplete_items.get(idx).cloned() {
+                            // 3. Right-Aligned Frosted Glass Controls (8.0px gap)
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+
+                                // Settings Gear Icon Button (38x38, radius 10)
+                                let settings_btn = egui::Button::new(
+                                    RichText::new("⚙").size(15.5).color(Color32::WHITE),
+                                )
+                                .fill(theme::FROST_GLASS_FILL)
+                                .stroke(Stroke::new(1.0, theme::FROST_CTRL_STROKE))
+                                .corner_radius(CornerRadius::same(10))
+                                .min_size(vec2(38.0, 38.0));
+                                let settings_resp = ui
+                                    .add(settings_btn)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text(format!("Settings ({})", self.config.region));
+                                if has_update_badge {
+                                    ui.painter().circle_filled(
+                                        Pos2::new(
+                                            settings_resp.rect.right() - 7.0,
+                                            settings_resp.rect.top() + 7.0,
+                                        ),
+                                        3.5,
+                                        theme::TEXT_SUCCESS,
+                                    );
+                                }
+                                if settings_resp.clicked() {
+                                    self.autocomplete_visible = false;
+                                    self.genres_popover_open = false;
+                                    self.open_settings_modal();
+                                }
+
+                                // Backup / Data Transfer Icon Button (38x38, radius 10)
+                                let data_popup_id = egui::Id::unique("header_data_backup_menu");
+                                let data_popup_open = egui::Popup::is_id_open(ctx, data_popup_id);
+                                let (data_rect, data_resp) =
+                                    ui.allocate_exact_size(vec2(38.0, 38.0), Sense::click());
+                                let data_stroke = if data_resp.hovered() || data_popup_open {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 110)
+                                } else {
+                                    theme::FROST_CTRL_STROKE
+                                };
+                                ui.painter().rect(
+                                    data_rect,
+                                    CornerRadius::same(10),
+                                    theme::FROST_GLASS_FILL,
+                                    Stroke::new(1.0, data_stroke),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let dc = data_rect.center();
+                                let icon_stroke = Stroke::new(1.5, Color32::WHITE);
+                                ui.painter().line_segment(
+                                    [Pos2::new(dc.x - 7.0, dc.y - 4.0), Pos2::new(dc.x + 7.0, dc.y - 4.0)],
+                                    icon_stroke,
+                                );
+                                ui.painter().circle_filled(
+                                    Pos2::new(dc.x - 2.5, dc.y - 4.0),
+                                    2.2,
+                                    Color32::WHITE,
+                                );
+                                ui.painter().line_segment(
+                                    [Pos2::new(dc.x - 7.0, dc.y + 4.0), Pos2::new(dc.x + 7.0, dc.y + 4.0)],
+                                    icon_stroke,
+                                );
+                                ui.painter().circle_filled(
+                                    Pos2::new(dc.x + 2.5, dc.y + 4.0),
+                                    2.2,
+                                    Color32::WHITE,
+                                );
+                                let data_resp = data_resp
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text("Backup (Export / Import JSON)");
+                                if data_resp.clicked() {
+                                    self.genres_popover_open = false;
+                                    self.autocomplete_visible = false;
+                                    egui::Popup::toggle_id(ctx, data_popup_id);
+                                }
+                                let mut trigger_export = false;
+                                let mut trigger_import = false;
+                                egui::Popup::menu(&data_resp)
+                                    .id(data_popup_id)
+                                    .show(|ui| {
+                                        ui.set_min_width(145.0);
+                                        if ui.button("Export JSON").clicked() {
+                                            trigger_export = true;
+                                        }
+                                        if ui.button("Import JSON").clicked() {
+                                            trigger_import = true;
+                                        }
+                                    });
+                                if trigger_export {
+                                    if let Some(ref mut details) = self.active_details {
+                                        details.close_trailer();
+                                    }
+                                    self.trigger_export_json();
+                                }
+                                if trigger_import {
+                                    if let Some(ref mut details) = self.active_details {
+                                        details.close_trailer();
+                                    }
+                                    self.trigger_import_json(ctx);
+                                }
+
+                                // Filter Funnel Icon Button (38x38, radius 10)
+                                let genre_active = self.selected_genre != MediaGenre::All;
+                                let (genre_rect, genre_resp) =
+                                    ui.allocate_exact_size(vec2(38.0, 38.0), Sense::click());
+                                let genre_stroke = if self.genres_popover_open || genre_resp.hovered() {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 110)
+                                } else {
+                                    theme::FROST_CTRL_STROKE
+                                };
+                                ui.painter().rect(
+                                    genre_rect,
+                                    CornerRadius::same(10),
+                                    theme::FROST_GLASS_FILL,
+                                    Stroke::new(1.0, genre_stroke),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let gc = genre_rect.center();
+                                let funnel_pts = vec![
+                                    Pos2::new(gc.x - 6.5, gc.y - 5.0),
+                                    Pos2::new(gc.x + 6.5, gc.y - 5.0),
+                                    Pos2::new(gc.x + 1.8, gc.y + 0.5),
+                                    Pos2::new(gc.x + 1.8, gc.y + 5.5),
+                                    Pos2::new(gc.x - 1.8, gc.y + 4.0),
+                                    Pos2::new(gc.x - 1.8, gc.y + 0.5),
+                                ];
+                                ui.painter().add(egui::Shape::closed_line(
+                                    funnel_pts,
+                                    Stroke::new(1.4, Color32::WHITE),
+                                ));
+                                if genre_active {
+                                    ui.painter().circle_filled(
+                                        Pos2::new(genre_rect.right() - 7.0, genre_rect.top() + 7.0),
+                                        3.5,
+                                        theme::PRIMARY,
+                                    );
+                                }
+                                let g_resp = genre_resp
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text(if genre_active {
+                                        format!("Genre: {}", self.selected_genre.label())
+                                    } else {
+                                        "Filter by genre".to_string()
+                                    });
+                                genres_btn_rect = Some(g_resp.rect);
+                                if g_resp.clicked() {
+                                    self.genres_popover_open = !self.genres_popover_open;
+                                    self.autocomplete_visible = false;
+                                }
+
+                                // Search Pill (width 195.0, height 38.0, radius 19)
+                                let search_w = 195.0_f32;
+                                let (pill_rect, _) =
+                                    ui.allocate_exact_size(vec2(search_w, 38.0), Sense::hover());
+                                search_box_rect = Some(pill_rect);
+                                ui.painter().rect(
+                                    pill_rect,
+                                    CornerRadius::same(19),
+                                    theme::FROST_GLASS_FILL,
+                                    Stroke::new(1.0, theme::FROST_CTRL_STROKE),
+                                    egui::StrokeKind::Inside,
+                                );
+
+                                let pill_inner = Rect::from_min_max(
+                                    Pos2::new(pill_rect.left() + 12.0, pill_rect.top() + 4.0),
+                                    Pos2::new(pill_rect.right() - 9.0, pill_rect.bottom() - 4.0),
+                                );
+                                let mut pill_ui = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(pill_inner)
+                                        .layout(Layout::left_to_right(Align::Center)),
+                                );
+                                pill_ui.spacing_mut().item_spacing = vec2(7.0, 0.0);
+
+                                // Search icon
+                                let (icon_r, _) =
+                                    pill_ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
+                                let ic = icon_r.center() - vec2(1.0, 1.0);
+                                pill_ui.painter().circle_stroke(
+                                    ic,
+                                    4.2,
+                                    Stroke::new(1.3, theme::TEXT_NAV_INACTIVE),
+                                );
+                                pill_ui.painter().line_segment(
+                                    [ic + vec2(3.0, 3.0), ic + vec2(6.0, 6.0)],
+                                    Stroke::new(1.3, theme::TEXT_NAV_INACTIVE),
+                                );
+
+                                let edit_w = (pill_inner.width() - 72.0).max(56.0);
+                                let search_resp = pill_ui.add(
+                                    egui::TextEdit::singleline(&mut self.search_input)
+                                        .id(search_id)
+                                        .frame(egui::Frame::NONE)
+                                        .desired_width(edit_w)
+                                        .hint_text(
+                                            RichText::new("Search")
+                                                .size(13.0)
+                                                .color(theme::TEXT_NAV_INACTIVE),
+                                        ),
+                                );
+                                search_active =
+                                    search_resp.has_focus() || search_resp.lost_focus();
+
+                                if self.search_input.is_empty() {
+                                    egui::Frame::new()
+                                        .fill(theme::KEYCAP_FILL)
+                                        .stroke(Stroke::new(1.0, theme::FROST_CTRL_STROKE))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(5, 2))
+                                        .show(&mut pill_ui, |ui| {
+                                            ui.label(
+                                                RichText::new("Ctrl+K")
+                                                    .size(11.0)
+                                                    .color(theme::TEXT_HERO_EYEBROW),
+                                            );
+                                        });
+                                } else if pill_ui
+                                    .small_button("×")
+                                    .on_hover_text("Clear search")
+                                    .clicked()
+                                {
+                                    self.search_input.clear();
+                                    self.debounce_deadline = None;
+                                    self.autocomplete_items.clear();
+                                    self.autocomplete_visible = false;
+                                    self.autocomplete_selected = None;
+                                    self.active_tab = ActiveTab::Discover;
+                                    self.close_active_details();
+                                    if !self.active_search_query.is_empty() {
+                                        self.active_search_query.clear();
+                                        self.hero_index = 0;
+                                        self.start_discover_or_search(ctx, 1, false);
+                                    }
+                                }
+
+                                if search_resp.changed() {
+                                    self.active_tab = ActiveTab::Discover;
+                                    self.genres_popover_open = false;
+                                    self.close_active_details();
+                                    if self.search_input.trim().len() < 2 {
+                                        self.autocomplete_items.clear();
                                         self.autocomplete_visible = false;
                                         self.autocomplete_selected = None;
-                                        self.open_details(&ctx, item);
                                     }
-                                } else {
-                                    self.submit_search_immediately(&ctx);
+                                    self.debounce_deadline =
+                                        Some(Instant::now() + Duration::from_millis(300));
+                                    ctx.request_repaint_after(Duration::from_millis(310));
                                 }
-                            } else {
-                                self.submit_search_immediately(&ctx);
-                            }
-                        }
-                    }
 
-                    // Right controls: Export JSON, Import JSON, [Update Pill], Settings (<REGION>)
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let settings_label = format!("⚙ Settings ({})", self.config.region);
-                        if ui.button(settings_label).clicked() {
-                            self.autocomplete_visible = false;
-                            self.open_settings_modal();
-                        }
-                        if let Some(pill_label) = update_pill_label {
-                            let pill_btn = egui::Button::new(
-                                RichText::new(pill_label)
-                                    .size(12.5)
-                                    .strong()
-                                    .color(theme::TEXT_SUCCESS),
-                            )
-                            .fill(Color32::from_rgb(0x0D, 0x3B, 0x2E))
-                            .stroke(Stroke::new(1.0, theme::TEXT_SUCCESS))
-                            .corner_radius(CornerRadius::same(14));
-                            if ui.add(pill_btn).clicked() {
-                                self.autocomplete_visible = false;
-                                self.open_settings_modal();
-                            }
-                        }
-                        if ui.button("Import JSON").clicked() {
-                            self.autocomplete_visible = false;
-                            if let Some(ref mut details) = self.active_details {
-                                details.close_trailer();
-                            }
-                            self.trigger_import_json(&ctx);
-                        }
-                        if ui.button("Export JSON").clicked() {
-                            self.autocomplete_visible = false;
-                            if let Some(ref mut details) = self.active_details {
-                                details.close_trailer();
-                            }
-                            self.trigger_export_json();
-                        }
+                                if search_resp.has_focus() || self.autocomplete_visible {
+                                    if self.autocomplete_visible
+                                        && !self.autocomplete_items.is_empty()
+                                    {
+                                        if ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
+                                            let len = self.autocomplete_items.len();
+                                            self.autocomplete_selected =
+                                                Some(match self.autocomplete_selected {
+                                                    Some(idx) => (idx + 1) % len,
+                                                    None => 0,
+                                                });
+                                        }
+                                        if ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
+                                            let len = self.autocomplete_items.len();
+                                            self.autocomplete_selected =
+                                                Some(match self.autocomplete_selected {
+                                                    Some(0) | None => len - 1,
+                                                    Some(idx) => idx - 1,
+                                                });
+                                        }
+                                        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                                            self.autocomplete_visible = false;
+                                            self.autocomplete_selected = None;
+                                        }
+                                    }
+
+                                    if search_resp.lost_focus()
+                                        && ctx.input(|i| i.key_pressed(Key::Enter))
+                                    {
+                                        if self.autocomplete_visible {
+                                            if let Some(idx) = self.autocomplete_selected {
+                                                if let Some(item) =
+                                                    self.autocomplete_items.get(idx).cloned()
+                                                {
+                                                    self.autocomplete_visible = false;
+                                                    self.autocomplete_selected = None;
+                                                    self.open_details(ctx, item);
+                                                }
+                                            } else {
+                                                self.submit_search_immediately(ctx);
+                                            }
+                                        } else {
+                                            self.submit_search_immediately(ctx);
+                                        }
+                                    }
+                                }
+                            });
+                        });
                     });
-                });
-
-                ui.add_space(8.0);
-
-                // Row 2: Category pills
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Category:")
-                            .size(12.5)
-                            .color(theme::TEXT_MUTED),
-                    );
-                    for cat in MediaCategory::ALL {
-                        let selected = self.category == cat;
-                        if theme::pill_button(ui, cat.label(), selected).clicked() {
-                            self.category = cat;
-                            self.active_tab = ActiveTab::Discover;
-                            self.discover_page = 1;
-                            self.discover_items.clear();
-                            self.close_active_details();
-                            self.autocomplete_visible = false;
-                            self.start_discover_or_search(&ctx, 1, false);
-                        }
-                    }
-                });
-
-                // Row 3: Genre filter pills (Discover grid)
-                if self.active_tab == ActiveTab::Discover && self.active_details.is_none() {
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new("Genre:")
-                                .size(12.5)
-                                .color(theme::TEXT_MUTED),
-                        );
-                        for genre in MediaGenre::ALL {
-                            let selected = self.selected_genre == genre;
-                            if theme::pill_button(ui, genre.label(), selected).clicked() {
-                                self.selected_genre = genre;
-                                self.active_tab = ActiveTab::Discover;
-                                self.discover_page = 1;
-                                self.discover_items.clear();
-                                self.autocomplete_visible = false;
-                                self.start_discover_or_search(&ctx, 1, false);
-                            }
-                        }
-                    });
-                }
             });
 
-        (search_box_rect, search_active)
+        (search_box_rect, genres_btn_rect, search_active)
+    }
+
+    fn render_genres_popover(&mut self, ctx: &egui::Context, anchor_rect: Option<Rect>) {
+        if !self.genres_popover_open
+            || self.active_details.is_some()
+            || self.settings_modal.is_some()
+        {
+            return;
+        }
+        let Some(anchor) = anchor_rect else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.genres_popover_open = false;
+            return;
+        }
+
+        let pop_w = 344.0;
+        let screen_w = ctx.viewport_rect().width();
+        let pos_x = (anchor.right() - pop_w).clamp(16.0, (screen_w - pop_w - 16.0).max(16.0));
+        let pos_y = anchor.bottom() + 8.0;
+
+        let mut picked_genre: Option<MediaGenre> = None;
+
+        let area_resp = egui::Area::new(egui::Id::unique("genres_filter_popover"))
+            .order(Order::Foreground)
+            .fixed_pos(Pos2::new(pos_x, pos_y))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(0x16, 0x1B, 0x24, 245))
+                    .stroke(Stroke::new(1.0, theme::FROST_GLASS_STROKE))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_width(pop_w - 28.0);
+                        ui.label(
+                            RichText::new("Filter by Genre")
+                                .size(13.5)
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        ui.add_space(8.0);
+
+                        for row in MediaGenre::ALL.chunks(3) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                let pill_w = ((pop_w - 28.0 - 12.0) / 3.0).max(80.0);
+                                for &genre in row {
+                                    let selected = self.selected_genre == genre;
+                                    let btn = egui::Button::new(
+                                        RichText::new(genre.label()).size(12.0).strong().color(
+                                            if selected {
+                                                Color32::WHITE
+                                            } else {
+                                                theme::TEXT_NAV_INACTIVE
+                                            },
+                                        ),
+                                    )
+                                    .fill(if selected {
+                                        theme::PRIMARY
+                                    } else {
+                                        theme::KEYCAP_FILL
+                                    })
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if selected {
+                                            theme::BORDER_HOVER
+                                        } else {
+                                            theme::BORDER_CARD
+                                        },
+                                    ))
+                                    .corner_radius(CornerRadius::same(14))
+                                    .min_size(vec2(pill_w, 28.0));
+
+                                    if ui
+                                        .add(btn)
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        picked_genre = Some(genre);
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+                    });
+            });
+
+        if let Some(genre) = picked_genre {
+            self.selected_genre = genre;
+            self.active_tab = ActiveTab::Discover;
+            self.hero_index = 0;
+            self.discover_page = 1;
+            self.discover_items.clear();
+            self.genres_popover_open = false;
+            self.autocomplete_visible = false;
+            self.start_discover_or_search(ctx, 1, false);
+            return;
+        }
+
+        if ctx.input(|i| i.pointer.any_pressed())
+            && let Some(pointer_pos) = ctx.input(|i| i.pointer.interact_pos())
+        {
+            let in_pop = area_resp.response.rect.contains(pointer_pos);
+            let in_btn = anchor.contains(pointer_pos);
+            if !in_pop && !in_btn {
+                self.genres_popover_open = false;
+            }
+        }
     }
 
     fn submit_search_immediately(&mut self, ctx: &egui::Context) {
@@ -1093,42 +1529,42 @@ impl CineVaultApp {
         }
     }
 
-    fn render_status_bar(&mut self, ui: &mut egui::Ui) {
-        if let Some(ref toast) = self.toast {
-            if Instant::now() >= toast.expires_at {
-                self.toast = None;
-            }
+    fn render_floating_toast(&mut self, ctx: &egui::Context) {
+        let Some(ref toast) = self.toast else {
+            return;
+        };
+        let now = Instant::now();
+        if now >= toast.expires_at {
+            self.toast = None;
+            return;
         }
+        ctx.request_repaint_after(toast.expires_at.saturating_duration_since(now));
 
-        egui::Panel::bottom("cinevault_status_bar")
-            .frame(
+        let color = if toast.is_error {
+            theme::TEXT_DANGER
+        } else {
+            theme::TEXT_SUCCESS
+        };
+        let border = if toast.is_error {
+            Color32::from_rgb(0x7F, 0x1D, 0x1D)
+        } else {
+            theme::BORDER_CARD
+        };
+        let msg = toast.message.clone();
+
+        egui::Area::new(egui::Id::unique("floating_toast_pill"))
+            .order(Order::Foreground)
+            .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-20.0, -18.0))
+            .interactable(false)
+            .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(theme::BG_BAR)
-                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-                    .inner_margin(Margin::symmetric(16, 6)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "DB: {} • Source: IMDb (Primary) • Region: {}",
-                            self.config.db_filename(),
-                            self.config.region
-                        ))
-                        .size(12.0)
-                        .color(theme::TEXT_MUTED),
-                    );
-
-                    if let Some(ref toast) = self.toast {
-                        ui.label(RichText::new("·").size(12.0).color(theme::TEXT_MUTED));
-                        let color = if toast.is_error {
-                            theme::TEXT_DANGER
-                        } else {
-                            theme::TEXT_SUCCESS
-                        };
-                        ui.label(RichText::new(&toast.message).size(12.0).color(color));
-                    }
-                });
+                    .fill(Color32::from_rgba_unmultiplied(0x16, 0x1B, 0x24, 238))
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(CornerRadius::same(18))
+                    .inner_margin(Margin::symmetric(14, 8))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(msg).size(12.5).strong().color(color));
+                    });
             });
     }
 }
@@ -1151,13 +1587,20 @@ impl eframe::App for CineVaultApp {
             .active_details
             .as_ref()
             .is_some_and(|d| d.trailer_fullscreen);
-        let (search_rect, search_active) = if is_trailer_fullscreen {
-            (None, false)
-        } else {
-            let top = self.render_top_bar(ui);
-            self.render_status_bar(ui);
-            top
-        };
+
+        let search_id = egui::Id::unique("global_search_input");
+        if self.settings_modal.is_none()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::K))
+        {
+            self.active_tab = ActiveTab::Discover;
+            self.genres_popover_open = false;
+            self.close_active_details();
+            ctx.memory_mut(|m| m.request_focus(search_id));
+        }
+
+        if !is_trailer_fullscreen {
+            self.render_floating_toast(&ctx);
+        }
 
         egui::CentralPanel::default()
             .frame(
@@ -1167,11 +1610,7 @@ impl eframe::App for CineVaultApp {
                     } else {
                         theme::BG_WINDOW
                     })
-                    .inner_margin(if self.active_details.is_some() {
-                        Margin::ZERO
-                    } else {
-                        Margin::same(18)
-                    }),
+                    .inner_margin(Margin::ZERO),
             )
             .show(ui, |ui| {
                 if let Some(mut details_state) = self.active_details.take() {
@@ -1181,7 +1620,7 @@ impl eframe::App for CineVaultApp {
                     };
                     let allow_escape = self.settings_modal.is_none()
                         && !self.autocomplete_visible
-                        && !search_active;
+                        && !self.genres_popover_open;
                     let allow_webview =
                         self.settings_modal.is_none() && !details_state.is_trailer_suppressed();
                     let webview_frame = if !allow_webview {
@@ -1325,6 +1764,7 @@ impl eframe::App for CineVaultApp {
 
                 match self.active_tab {
                     ActiveTab::Discover => {
+                        self.maybe_enrich_spotlight_hero(&ctx);
                         let act = render_discover_view(
                             ui,
                             DiscoverViewState {
@@ -1332,6 +1772,9 @@ impl eframe::App for CineVaultApp {
                                 selected_genre: self.selected_genre,
                                 active_query: &self.active_search_query,
                                 items: &self.discover_items,
+                                watching_entries: &self.continue_watching_entries,
+                                hero_index: &mut self.hero_index,
+                                hovered_card_id: &mut self.hovered_card_id,
                                 page: self.discover_page,
                                 total_pages: self.discover_total_pages,
                                 is_loading: self.discover_loading,
@@ -1347,10 +1790,12 @@ impl eframe::App for CineVaultApp {
                         if let Some(act) = act {
                             match act {
                                 DiscoverUiAction::Refresh => {
+                                    self.hero_index = 0;
                                     self.start_discover_or_search(&ctx, 1, false);
                                 }
                                 DiscoverUiAction::ClearGenre => {
                                     self.selected_genre = MediaGenre::All;
+                                    self.hero_index = 0;
                                     self.discover_page = 1;
                                     self.discover_items.clear();
                                     self.start_discover_or_search(&ctx, 1, false);
@@ -1373,42 +1818,44 @@ impl eframe::App for CineVaultApp {
                                     self.open_details(&ctx, item);
                                 }
                                 DiscoverUiAction::SetStatus(item, status) => {
-                                    if let Some(ref db) = self.db {
-                                        match db.upsert_from_media_item(&item, status) {
-                                            Ok(_) => {
-                                                self.refresh_library();
-                                                self.maybe_auto_top_up_discover(&ctx);
-                                                self.set_toast(
-                                                    format!(
-                                                        "Saved '{}' as {}.",
-                                                        item.title,
-                                                        status.as_str()
-                                                    ),
-                                                    false,
-                                                );
-                                            }
-                                            Err(e) => self.set_toast(e, true),
-                                        }
-                                    }
+                                    self.handle_set_discover_status(&ctx, &item, status);
+                                }
+                                DiscoverUiAction::IncrementEpisode {
+                                    imdb_id,
+                                    tmdb_id,
+                                    media_type,
+                                } => {
+                                    self.handle_increment_episode(&imdb_id, tmdb_id, &media_type);
                                 }
                             }
                         }
                     }
                     ActiveTab::Library => {
-                        let act = render_library_view(
-                            ui,
-                            LibraryViewState {
-                                entries: &self.library_entries,
-                                status_filter: self.library_status_filter,
-                                total_count: self.library_total_count,
-                                status_counts: &self.library_status_counts,
-                                search_query: &self.library_search_query,
-                                sort: self.library_sort,
-                            },
-                            &mut self.image_cache,
-                            &self.runtime,
-                            &self.tx,
-                        );
+                        let act = egui::Frame::new()
+                            .fill(Color32::TRANSPARENT)
+                            .inner_margin(Margin {
+                                left: 24,
+                                right: 24,
+                                top: 76,
+                                bottom: 16,
+                            })
+                            .show(ui, |ui| {
+                                render_library_view(
+                                    ui,
+                                    LibraryViewState {
+                                        entries: &self.library_entries,
+                                        status_filter: self.library_status_filter,
+                                        total_count: self.library_total_count,
+                                        status_counts: &self.library_status_counts,
+                                        search_query: &self.library_search_query,
+                                        sort: self.library_sort,
+                                    },
+                                    &mut self.image_cache,
+                                    &self.runtime,
+                                    &self.tx,
+                                )
+                            })
+                            .inner;
 
                         if let Some(act) = act {
                             match act {
@@ -1456,26 +1903,7 @@ impl eframe::App for CineVaultApp {
                                     tmdb_id,
                                     media_type,
                                 } => {
-                                    if let Some(ref db) = self.db {
-                                        match db.increment_episode_by_identity(
-                                            &imdb_id,
-                                            tmdb_id,
-                                            &media_type,
-                                        ) {
-                                            Ok(Some(updated)) => {
-                                                self.refresh_library();
-                                                self.set_toast(
-                                                    format!(
-                                                        "{} · Episode {}",
-                                                        updated.title, updated.current_episode
-                                                    ),
-                                                    false,
-                                                );
-                                            }
-                                            Ok(None) => {}
-                                            Err(e) => self.set_toast(e, true),
-                                        }
-                                    }
+                                    self.handle_increment_episode(&imdb_id, tmdb_id, &media_type);
                                 }
                                 LibraryUiAction::RemoveEntry {
                                     imdb_id,
@@ -1534,7 +1962,15 @@ impl eframe::App for CineVaultApp {
                 }
             });
 
-        // Floating autocomplete popup over content
+        // Floating Translucent Top Bar (layered over hero/content)
+        let (search_rect, genres_rect, _search_active) = if !is_trailer_fullscreen && self.active_details.is_none() {
+            self.render_floating_top_bar(&ctx, search_id)
+        } else {
+            (None, None, false)
+        };
+
+        // Floating Genres popover & autocomplete popup over content
+        self.render_genres_popover(&ctx, genres_rect);
         self.render_autocomplete_popup(&ctx, search_rect);
 
         // Settings Modal
@@ -1613,6 +2049,12 @@ impl eframe::App for CineVaultApp {
                             }
                         }
                     }
+                    SettingsModalAction::ExportJson => {
+                        self.trigger_export_json();
+                    }
+                    SettingsModalAction::ImportJson => {
+                        self.trigger_import_json(&ctx);
+                    }
                     SettingsModalAction::ClearImageCache => {
                         match self.image_cache.clear_disk_cache() {
                             Ok((count, bytes)) => {
@@ -1637,5 +2079,288 @@ impl eframe::App for CineVaultApp {
                 self.settings_modal = Some(settings_state);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Modifiers, Pos2, RawInput, Rect, Shape};
+
+    fn test_app(dir_name: &str) -> (CineVaultApp, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("{dir_name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = AppConfig::load_from_dir(dir.clone());
+        let db = Database::open(&config.db_path).unwrap();
+        let image_cache = ImageCache::new(config.image_cache_dir.clone()).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+
+        let app = CineVaultApp {
+            config,
+            db: Some(db),
+            media_service: None,
+            image_cache,
+            runtime,
+            tx,
+            rx,
+            active_tab: ActiveTab::Discover,
+            category: MediaCategory::All,
+            selected_genre: MediaGenre::All,
+            search_input: String::new(),
+            active_search_query: String::new(),
+            debounce_deadline: None,
+            discover_items: Vec::new(),
+            discover_page: 1,
+            discover_total_pages: 1,
+            discover_loading: false,
+            discover_loading_more: false,
+            discover_error: None,
+            discover_req_id: 0,
+            discover_auto_fill_hops: 0,
+            autocomplete_req_id: 0,
+            autocomplete_items: Vec::new(),
+            autocomplete_visible: false,
+            autocomplete_selected: None,
+            library_entries: Vec::new(),
+            continue_watching_entries: Vec::new(),
+            library_status_index: LibraryStatusIndex::default(),
+            library_total_count: 0,
+            library_status_counts: HashMap::new(),
+            library_status_filter: None,
+            library_search_query: String::new(),
+            library_sort: LibrarySort::DateAdded,
+            active_details: None,
+            details_exit_started: None,
+            trailer_fullscreen_owned: false,
+            details_req_id: 0,
+            settings_modal: None,
+            toast: None,
+            initial_load_started: true,
+            update_status: UpdateStatus::Idle,
+            last_update_check: None,
+            is_portable: true,
+            hero_index: 0,
+            hovered_card_id: None,
+            genres_popover_open: false,
+            spotlight_enriched_keys: HashSet::new(),
+        };
+        (app, dir)
+    }
+
+    fn collect_text_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Rect)> {
+        fn walk(shape: &Shape, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                Shape::Vec(children) => {
+                    for ch in children {
+                        walk(ch, out);
+                    }
+                }
+                Shape::Text(ts) if !ts.galley.text().is_empty() => {
+                    let rect = ts.visual_bounding_rect();
+                    if rect.is_finite() {
+                        out.push((ts.galley.text().to_string(), rect));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, &mut out);
+        }
+        out
+    }
+
+    fn sample_series(imdb_id: &str, title: &str) -> MediaItem {
+        MediaItem {
+            imdb_id: imdb_id.to_string(),
+            tmdb_id: 0,
+            media_type: "tv".to_string(),
+            is_anime: false,
+            title: title.to_string(),
+            original_title: title.to_string(),
+            tagline: String::new(),
+            overview: "Synopsis".to_string(),
+            release_year: "2024".to_string(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            imdb_rating: 8.6,
+            tmdb_rating: 0.0,
+            data_source: "IMDb".to_string(),
+            genres: vec!["Drama".to_string(), "Sci-Fi".to_string()],
+            runtime: 45,
+            total_seasons: 2,
+            total_episodes: 10,
+            cast: Vec::new(),
+            trailer_url: None,
+            watch_providers: None,
+            rotten_tomatoes: None,
+            metacritic_score: None,
+        }
+    }
+
+    #[test]
+    fn floating_top_bar_ctrl_k_and_genres_popover_work_without_overflow() {
+        let (mut app, dir) = test_app("cinevault_app_topbar_test");
+        app.discover_items = vec![sample_series("tt9000001", "Severance")];
+
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let search_id = egui::Id::unique("global_search_input");
+
+        // 1. Render floating top bar at min width 1024x680 and verify items + no standalone Export/Import
+        let mut text_rects = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 680.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = app.render_floating_top_bar(ui.ctx(), search_id);
+                },
+            );
+            text_rects = collect_text_rects(&out.shapes);
+            out.textures_delta.clear();
+        }
+
+        let texts: Vec<&str> = text_rects.iter().map(|(t, _)| t.as_str()).collect();
+        assert!(texts.contains(&"CineVault"));
+        assert!(texts.contains(&"Discover"));
+        assert!(texts.contains(&"My Library (0)"));
+        assert!(texts.contains(&"Movies"));
+        assert!(texts.contains(&"Web Series"));
+        assert!(texts.contains(&"Anime"));
+        assert!(texts.contains(&"Ctrl+K"));
+        assert!(texts.contains(&"⚙"));
+        assert!(!texts.contains(&"NATIVE"));
+        assert!(!texts.contains(&"Export JSON"));
+        assert!(!texts.contains(&"Import JSON"));
+        for (label, rect) in &text_rects {
+            assert!(
+                rect.right() <= 1024.0 - 8.0,
+                "top bar text '{label}' overflowed at 1024px: {rect:?}"
+            );
+        }
+
+        // 2. Verify Ctrl+K focuses search and switches back to Discover from Library
+        app.active_tab = ActiveTab::Library;
+        let mut ctrl_k_out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 860.0))),
+                events: vec![egui::Event::Key {
+                    key: Key::K,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::CTRL,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let ctx_inner = ui.ctx().clone();
+                if app.settings_modal.is_none()
+                    && ctx_inner.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::K))
+                {
+                    app.active_tab = ActiveTab::Discover;
+                    app.genres_popover_open = false;
+                    app.close_active_details();
+                    ctx_inner.memory_mut(|m| m.request_focus(search_id));
+                }
+                let _ = app.render_floating_top_bar(&ctx_inner, search_id);
+            },
+        );
+        ctrl_k_out.textures_delta.clear();
+        // Run one settle frame so egui commits focus to search_id
+        let mut focus_out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 860.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = app.render_floating_top_bar(ui.ctx(), search_id);
+            },
+        );
+        focus_out.textures_delta.clear();
+        assert_eq!(app.active_tab, ActiveTab::Discover);
+        assert!(ctx.memory(|m| m.has_focus(search_id)));
+
+        // 3. Verify Genres popover renders all genres when opened
+        app.genres_popover_open = true;
+        let mut genre_texts = Vec::new();
+        for _ in 0..2 {
+            let mut genres_out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 860.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let (_, g_rect, _) = app.render_floating_top_bar(ui.ctx(), search_id);
+                    app.render_genres_popover(ui.ctx(), g_rect);
+                },
+            );
+            genre_texts = collect_text_rects(&genres_out.shapes)
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect();
+            genres_out.textures_delta.clear();
+        }
+        assert!(genre_texts.iter().any(|t| t == "Filter by Genre"));
+        assert!(genre_texts.iter().any(|t| t == "Sci-Fi"));
+        assert!(genre_texts.iter().any(|t| t == "Action"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn end_to_end_status_increment_episode_and_json_roundtrip() {
+        let (mut app, dir) = test_app("cinevault_app_e2e_test");
+        let ctx = egui::Context::default();
+        let item = sample_series("tt9000002", "Andor");
+
+        // 1. Add to library as Watching
+        app.handle_set_discover_status(&ctx, &item, WatchStatus::Watching);
+        assert_eq!(app.library_total_count, 1);
+        assert_eq!(app.continue_watching_entries.len(), 1);
+        assert_eq!(app.continue_watching_entries[0].current_episode, 0);
+
+        // 2. Increment episode (+1 Ep)
+        app.handle_increment_episode(&item.imdb_id, item.tmdb_id, &item.media_type);
+        assert_eq!(app.continue_watching_entries[0].current_episode, 1);
+
+        // 3. Update status to PlanToWatch removes from Continue Watching
+        app.db
+            .as_ref()
+            .unwrap()
+            .update_status_by_identity(&item.imdb_id, item.tmdb_id, &item.media_type, WatchStatus::PlanToWatch)
+            .unwrap();
+        app.refresh_library();
+        assert_eq!(app.library_total_count, 1);
+        assert!(app.continue_watching_entries.is_empty());
+
+        // 4. Export JSON -> wipe -> Import JSON
+        let export_path = dir.join("backup.json");
+        let exported = app.db.as_ref().unwrap().export_json(&export_path).unwrap();
+        assert_eq!(exported, 1);
+        app.db
+            .as_ref()
+            .unwrap()
+            .remove_entry_by_identity(&item.imdb_id, item.tmdb_id, &item.media_type)
+            .unwrap();
+        app.refresh_library();
+        assert_eq!(app.library_total_count, 0);
+
+        let (imported, skipped) = app.db.as_mut().unwrap().import_json(&export_path).unwrap();
+        assert_eq!((imported, skipped), (1, 0));
+        app.refresh_library();
+        assert_eq!(app.library_total_count, 1);
+        assert_eq!(app.library_entries[0].current_episode, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

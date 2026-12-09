@@ -141,7 +141,7 @@ pub fn render_library_view(
                     let body = if is_filtered {
                         "Try choosing a different status tab or clearing the search box to see your saved titles."
                     } else {
-                        "Browse Discover to find movies, web series, and anime, or import an existing CineVault JSON backup from the top bar."
+                        "Browse Discover to find movies, web series, and anime, or import an existing CineVault JSON backup from Settings."
                     };
 
                     ui.label(

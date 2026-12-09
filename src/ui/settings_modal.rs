@@ -42,6 +42,8 @@ pub enum SettingsModalAction {
         region: String,
         developer_mode: bool,
     },
+    ExportJson,
+    ImportJson,
     ClearImageCache,
     CheckForUpdates,
     DownloadUpdate(ReleaseInfo),
@@ -130,6 +132,75 @@ pub fn render_settings_modal(
                         is_portable,
                         &mut action,
                     );
+
+                    ui.add_space(12.0);
+
+                    // Section 0a: Library Backup & Streaming Region
+                    egui::Frame::new()
+                        .fill(theme::BG_CARD)
+                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new("Library Backup & Region")
+                                    .size(14.0)
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "Export or restore your library JSON backup and configure your regional streaming catalog.",
+                                    )
+                                    .size(11.5)
+                                    .color(theme::TEXT_MUTED),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(8.0);
+
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Export JSON").clicked() {
+                                    action = Some(SettingsModalAction::ExportJson);
+                                }
+                                if ui.button("Import JSON").clicked() {
+                                    action = Some(SettingsModalAction::ImportJson);
+                                }
+                            });
+
+                            ui.add_space(10.0);
+
+                            ui.label(
+                                RichText::new("Streaming Region (Where to Watch)")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                            ui.add_space(4.0);
+
+                            let selected_label = REGIONS
+                                .iter()
+                                .find(|(code, _)| *code == state.selected_region)
+                                .map(|(code, name)| format!("{code} — {name}"))
+                                .unwrap_or_else(|| state.selected_region.clone());
+
+                            egui::ComboBox::from_id_salt("settings_region_combo")
+                                .width(260.0)
+                                .selected_text(selected_label)
+                                .show_ui(ui, |ui| {
+                                    for (code, name) in REGIONS {
+                                        let label = format!("{code} — {name}");
+                                        ui.selectable_value(
+                                            &mut state.selected_region,
+                                            (*code).to_string(),
+                                            label,
+                                        );
+                                    }
+                                });
+                        });
 
                     ui.add_space(12.0);
 
@@ -348,37 +419,6 @@ pub fn render_settings_modal(
                                         state.show_api_key = !state.show_api_key;
                                     }
                                 });
-
-                                ui.add_space(10.0);
-
-                                // Streaming Region
-                                ui.label(
-                                    RichText::new("Streaming Region (Where to Watch)")
-                                        .size(12.5)
-                                        .strong()
-                                        .color(theme::TEXT_PRIMARY),
-                                );
-                                ui.add_space(4.0);
-
-                                let selected_label = REGIONS
-                                    .iter()
-                                    .find(|(code, _)| *code == state.selected_region)
-                                    .map(|(code, name)| format!("{code} — {name}"))
-                                    .unwrap_or_else(|| state.selected_region.clone());
-
-                                egui::ComboBox::from_id_salt("settings_region_combo")
-                                    .width(260.0)
-                                    .selected_text(selected_label)
-                                    .show_ui(ui, |ui| {
-                                        for (code, name) in REGIONS {
-                                            let label = format!("{code} — {name}");
-                                            ui.selectable_value(
-                                                &mut state.selected_region,
-                                                (*code).to_string(),
-                                                label,
-                                            );
-                                        }
-                                    });
                             });
                     }
 
@@ -793,17 +833,19 @@ mod tests {
             off_texts.iter().any(|t| t == "Developer Options"),
             "expected 'Developer Options' in {off_texts:?}"
         );
+        assert!(off_texts.iter().any(|t| t == "Export JSON"));
+        assert!(off_texts.iter().any(|t| t == "Import JSON"));
+        assert!(off_texts
+            .iter()
+            .any(|t| t == "Streaming Region (Where to Watch)"));
         assert!(!off_texts.iter().any(|t| t == "IMDb (Primary Database)"));
         assert!(!off_texts.iter().any(|t| t == "Optional OMDb API Key"));
         assert!(!off_texts
             .iter()
             .any(|t| t == "TMDB (Fallback & Media Assets Only)"));
         assert!(!off_texts.iter().any(|t| t == "TMDB API Key (Optional)"));
-        assert!(!off_texts
-            .iter()
-            .any(|t| t == "Streaming Region (Where to Watch)"));
 
-        // 2. Toggle ON: both cards and all three inputs/dropdowns render cleanly
+        // 2. Toggle ON: both API cards render cleanly
         state.developer_mode = true;
         let mut on_texts = Vec::new();
         for _ in 0..2 {

@@ -608,6 +608,96 @@ impl MediaService {
         });
         ctx.request_repaint();
     }
+
+    /// Lightweight background enrichment for Spotlight hero items missing synopsis or widescreen backdrop.
+    pub async fn enrich_spotlight_item(
+        &self,
+        base_item: MediaItem,
+        tmdb_api_key: &str,
+        omdb_api_key: &str,
+        db_path: &Path,
+    ) -> MediaItem {
+        let mut current = base_item;
+        let tmdb_key = tmdb_api_key.trim();
+
+        if let Some(saved) =
+            load_library_item_at_path(db_path, &current.imdb_id, current.tmdb_id, &current.media_type)
+        {
+            fill_missing_imdb_details(&mut current, &saved);
+        }
+
+        if current.overview.trim().is_empty() && !current.imdb_id.trim().is_empty() {
+            if let Ok(imdb_full) = self
+                .imdb
+                .fetch_imdb_details(&current.imdb_id, omdb_api_key, db_path)
+                .await
+            {
+                merge_imdb_details(&mut current, &imdb_full);
+            }
+        }
+
+        if current.overview.trim().is_empty() {
+            if current.is_anime {
+                if let Some(jikan_item) = fetch_jikan_anime_details(
+                    self.imdb.http_client(),
+                    &current.title,
+                    &current.release_year,
+                )
+                .await
+                {
+                    fill_missing_imdb_details(&mut current, &jikan_item);
+                }
+            } else if current.media_type == "tv" {
+                if let Some(tvmaze_item) =
+                    fetch_tvmaze_details(self.imdb.http_client(), &current.imdb_id, &current.title)
+                        .await
+                {
+                    fill_missing_imdb_details(&mut current, &tvmaze_item);
+                }
+            }
+        }
+
+        if current.overview.trim().is_empty() {
+            if let Some(wiki_synopsis) = fetch_wikipedia_synopsis(
+                self.imdb.http_client(),
+                &current.imdb_id,
+                &current.title,
+                &current.release_year,
+                current.media_type == "tv",
+                current.is_anime,
+            )
+            .await
+            {
+                let trimmed = wiki_synopsis.trim();
+                if !trimmed.is_empty() {
+                    current.overview = trimmed.to_string();
+                }
+            }
+        }
+
+        if !tmdb_key.is_empty() && (current.backdrop_path.trim().is_empty() || current.overview.trim().is_empty()) {
+            let prefer_tv = current.media_type == "tv";
+            let tmdb_target = if current.tmdb_id > 0 {
+                Some((current.media_type.clone(), current.tmdb_id))
+            } else if !current.imdb_id.trim().is_empty() {
+                self.tmdb
+                    .find_by_imdb_id_for_type(tmdb_key, &current.imdb_id, prefer_tv)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|(mtype, tid, _)| (mtype, tid))
+            } else {
+                None
+            };
+            if let Some((tmdb_type, tmdb_id)) = tmdb_target {
+                if let Ok(tmdb_full) = self.tmdb.details(tmdb_key, &tmdb_type, tmdb_id, "US").await {
+                    merge_tmdb_secondary_assets(&mut current, &tmdb_full);
+                }
+            }
+        }
+
+        current
+    }
 }
 
 async fn load_discover_cache_async(

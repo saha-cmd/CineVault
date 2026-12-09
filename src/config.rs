@@ -94,6 +94,7 @@ impl AppConfig {
         !self.omdb_api_key.trim().is_empty()
     }
 
+    #[allow(dead_code)]
     pub fn db_filename(&self) -> String {
         self.db_path
             .file_name()

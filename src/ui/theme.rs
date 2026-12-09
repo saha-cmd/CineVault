@@ -1,24 +1,46 @@
 use crate::models::{MediaCategory, WatchStatus};
 use egui::{Color32, CornerRadius, Margin, Stroke, Visuals};
 
-pub const BG_WINDOW: Color32 = Color32::from_rgb(0x0D, 0x11, 0x17);
-pub const BG_BAR: Color32 = Color32::from_rgb(0x11, 0x16, 0x1E);
-pub const BG_PANEL: Color32 = Color32::from_rgb(0x14, 0x19, 0x21);
-pub const BG_CARD: Color32 = Color32::from_rgb(0x15, 0x1B, 0x23);
-pub const BG_CARD_HOVER: Color32 = Color32::from_rgb(0x1B, 0x23, 0x2E);
-pub const BG_INPUT: Color32 = Color32::from_rgb(0x0F, 0x14, 0x1B);
+// Dark Obsidian / Glassmorphic Showcase Palette
+pub const BG_WINDOW: Color32 = Color32::from_rgb(0x0B, 0x0E, 0x14);
+pub const BG_ELEVATED: Color32 = Color32::from_rgb(0x16, 0x1B, 0x24);
+pub const BG_PANEL: Color32 = BG_ELEVATED;
+pub const BG_CARD: Color32 = Color32::from_rgb(0x16, 0x1B, 0x24);
+pub const BG_CARD_HOVER: Color32 = Color32::from_rgb(0x1C, 0x22, 0x2F);
+pub const BG_CW_CARD: Color32 = Color32::from_rgb(0x1A, 0x1F, 0x29);
+pub const BG_CW_CARD_HOVER: Color32 = Color32::from_rgb(0x21, 0x28, 0x36);
+pub const BG_INPUT: Color32 = Color32::from_rgb(0x0F, 0x14, 0x1D);
 
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x23, 0x2B, 0x38);
-pub const BORDER_HOVER: Color32 = Color32::from_rgb(0x63, 0x66, 0xF1);
+// Frosted / Hairline Surfaces & Borders (exact alpha values)
+pub const FROST_GLASS_FILL: Color32 = Color32::from_rgba_premultiplied(34, 34, 34, 34);
+pub const FROST_GLASS_STROKE: Color32 = Color32::from_rgba_premultiplied(52, 52, 52, 52);
+pub const FROST_CTRL_STROKE: Color32 = Color32::from_rgba_premultiplied(50, 50, 50, 50);
+pub const KEYCAP_FILL: Color32 = Color32::from_rgba_premultiplied(24, 24, 24, 24);
+pub const HERO_SECONDARY_FILL: Color32 = Color32::from_rgba_premultiplied(22, 27, 37, 200);
+pub const HERO_SECONDARY_STROKE: Color32 = Color32::from_rgba_premultiplied(45, 45, 45, 45);
+pub const RATING_PILL_FILL: Color32 = Color32::from_rgba_premultiplied(13, 17, 24, 215);
+pub const RATING_PILL_STROKE: Color32 = Color32::from_rgba_premultiplied(28, 28, 28, 28);
 
-pub const PRIMARY: Color32 = Color32::from_rgb(0x63, 0x66, 0xF1);
-pub const PRIMARY_HOVER: Color32 = Color32::from_rgb(0x75, 0x78, 0xF5);
+pub const BORDER_CARD: Color32 = Color32::from_rgb(0x23, 0x2A, 0x38);
+pub const BORDER_CW_CARD: Color32 = Color32::from_rgb(0x2A, 0x32, 0x41);
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x23, 0x2A, 0x38);
+pub const BORDER_HOVER: Color32 = Color32::from_rgb(0x58, 0x65, 0xF2);
+
+// Brand & Semantic Accents
+pub const PRIMARY: Color32 = Color32::from_rgb(0x58, 0x65, 0xF2);
+pub const PRIMARY_HOVER: Color32 = Color32::from_rgb(0x4F, 0x46, 0xE5);
+pub const INDIGO_PROGRESS: Color32 = Color32::from_rgb(0x63, 0x66, 0xF1);
 pub const GOLD_RATING: Color32 = Color32::from_rgb(0xFB, 0xBF, 0x24);
 
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF3, 0xF4, 0xF6);
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF8, 0xFA, 0xFC);
+pub const TEXT_NAV_INACTIVE: Color32 = Color32::from_rgb(0xE2, 0xE8, 0xF0);
+pub const TEXT_HERO_EYEBROW: Color32 = Color32::from_rgb(0xCB, 0xD5, 0xE1);
+pub const TEXT_HERO_SYNOPSIS: Color32 = Color32::from_rgb(0xE2, 0xE8, 0xF0);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x9C, 0xA3, 0xAF);
 pub const TEXT_DANGER: Color32 = Color32::from_rgb(0xF8, 0x71, 0x71);
 pub const TEXT_SUCCESS: Color32 = Color32::from_rgb(0x34, 0xD3, 0x99);
+pub const PAUSED_BLUE: Color32 = Color32::from_rgb(0x93, 0xC5, 0xFD);
+pub const PAUSED_BG: Color32 = Color32::from_rgb(0x24, 0x38, 0x58);
 
 pub const BADGE_MOVIE_BG: Color32 = Color32::from_rgb(0x1E, 0x3A, 0x8A);
 pub const BADGE_MOVIE_FG: Color32 = Color32::from_rgb(0x93, 0xC5, 0xFD);
@@ -39,7 +61,7 @@ pub fn apply_theme(ctx: &egui::Context) {
 
     visuals.window_corner_radius = CornerRadius::same(12);
     visuals.window_stroke = Stroke::new(1.0, BORDER_SUBTLE);
-    visuals.menu_corner_radius = CornerRadius::same(8);
+    visuals.menu_corner_radius = CornerRadius::same(10);
 
     visuals.widgets.noninteractive.bg_fill = BG_CARD;
     visuals.widgets.noninteractive.weak_bg_fill = BG_CARD;
@@ -47,15 +69,15 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
 
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x1B, 0x22, 0x2C);
-    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x1B, 0x22, 0x2C);
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x19, 0x1F, 0x2E);
+    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x19, 0x1F, 0x2E);
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
 
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x23, 0x2C, 0x3A);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x23, 0x2C, 0x3A);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, PRIMARY);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x22, 0x2A, 0x3D);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x22, 0x2A, 0x3D);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, BORDER_HOVER);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
 
@@ -89,12 +111,48 @@ pub fn category_badge_colors(cat: MediaCategory) -> (Color32, Color32, &'static 
 
 pub fn status_accent(status: WatchStatus) -> Color32 {
     match status {
-        WatchStatus::Watching => Color32::from_rgb(0x3B, 0x82, 0xF6),
-        WatchStatus::Completed => Color32::from_rgb(0x10, 0xB9, 0x81),
-        WatchStatus::PlanToWatch => Color32::from_rgb(0x8B, 0x5C, 0xF6),
-        WatchStatus::WatchLater => Color32::from_rgb(0xF5, 0x9E, 0x0B),
-        WatchStatus::OnHold => Color32::from_rgb(0xF9, 0x73, 0x16),
-        WatchStatus::Dropped => Color32::from_rgb(0xEF, 0x44, 0x44),
+        WatchStatus::Watching => Color32::from_rgb(0x86, 0xEF, 0xAC),
+        WatchStatus::Completed => Color32::from_rgb(0x5E, 0xEA, 0xD4),
+        WatchStatus::PlanToWatch => Color32::from_rgb(0x93, 0xC5, 0xFD),
+        WatchStatus::WatchLater => Color32::from_rgb(0xFC, 0xD3, 0x4D),
+        WatchStatus::OnHold => Color32::from_rgb(0xFD, 0xBA, 0x74),
+        WatchStatus::Dropped => Color32::from_rgb(0xFC, 0xA5, 0xA5),
+    }
+}
+
+/// Returns `(fill_bg, border_stroke, text_color)` for bottom status pills on grid cards.
+pub fn status_pill_colors(status: WatchStatus) -> (Color32, Color32, Color32) {
+    match status {
+        WatchStatus::Watching => (
+            Color32::from_rgb(0x23, 0x4E, 0x42),
+            Color32::from_rgb(0x2F, 0x67, 0x57),
+            Color32::from_rgb(0x86, 0xEF, 0xAC),
+        ),
+        WatchStatus::PlanToWatch => (
+            Color32::from_rgb(0x2A, 0x42, 0x60),
+            Color32::from_rgb(0x37, 0x56, 0x7D),
+            Color32::from_rgb(0x93, 0xC5, 0xFD),
+        ),
+        WatchStatus::Completed => (
+            Color32::from_rgb(0x19, 0x3E, 0x37),
+            Color32::from_rgb(0x27, 0x5B, 0x51),
+            Color32::from_rgb(0x5E, 0xEA, 0xD4),
+        ),
+        WatchStatus::WatchLater => (
+            Color32::from_rgb(0x3B, 0x2D, 0x16),
+            Color32::from_rgb(0x5A, 0x44, 0x21),
+            Color32::from_rgb(0xFC, 0xD3, 0x4D),
+        ),
+        WatchStatus::OnHold => (
+            Color32::from_rgb(0x3E, 0x26, 0x17),
+            Color32::from_rgb(0x5E, 0x3B, 0x23),
+            Color32::from_rgb(0xFD, 0xBA, 0x74),
+        ),
+        WatchStatus::Dropped => (
+            Color32::from_rgb(0x3D, 0x1C, 0x22),
+            Color32::from_rgb(0x5E, 0x2B, 0x34),
+            Color32::from_rgb(0xFC, 0xA5, 0xA5),
+        ),
     }
 }
 
@@ -118,12 +176,8 @@ pub fn pill_button(
     label: &str,
     selected: bool,
 ) -> egui::Response {
-    let fill = if selected {
-        PRIMARY
-    } else {
-        Color32::from_rgb(0x19, 0x20, 0x2B)
-    };
-    let stroke_col = if selected { PRIMARY } else { BORDER_SUBTLE };
+    let fill = if selected { PRIMARY } else { BG_ELEVATED };
+    let stroke_col = if selected { BORDER_HOVER } else { BORDER_SUBTLE };
     let text_col = if selected { Color32::WHITE } else { TEXT_MUTED };
 
     let btn = egui::Button::new(

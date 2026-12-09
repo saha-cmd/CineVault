@@ -13,7 +13,10 @@ pub const INNER_WIDTH: f32 = 192.0;
 pub const POSTER_WIDTH: f32 = 192.0;
 pub const POSTER_HEIGHT: f32 = 272.0;
 pub const SPACING: f32 = 16.0;
+pub const TRENDING_SPACING: f32 = 14.0;
 pub const TITLE_HEIGHT: f32 = 36.0;
+pub const DISCOVER_CARD_RADIUS: u8 = 12;
+pub const DISCOVER_NARROW_BREAKPOINT: f32 = 900.0;
 
 pub fn grid_columns(available_width: f32) -> usize {
     let available = (available_width - 32.0).max(CARD_WIDTH);
@@ -22,7 +25,21 @@ pub fn grid_columns(available_width: f32) -> usize {
         .max(1.0) as usize
 }
 
+/// Computes `(columns, card_width, use_horizontal_strip)` for the Trending / Discover grid.
+/// Uses a responsive 6-column layout with `14.0` px spacing on standard viewports and switches
+/// to a horizontal strip on narrow windows so poster cards never become cramped.
+pub fn discover_grid_layout(available_width: f32) -> (usize, f32, bool) {
+    if available_width < DISCOVER_NARROW_BREAKPOINT {
+        return (1, 174.0, true);
+    }
+    let cols = 6usize;
+    let total_gaps = (cols - 1) as f32 * TRENDING_SPACING;
+    let card_w = ((available_width - total_gaps) / cols as f32).clamp(142.0, 260.0);
+    (cols, card_w, false)
+}
+
 pub enum PosterCardMode<'a> {
+    #[allow(dead_code)]
     Discover {
         item: &'a MediaItem,
         saved_status: Option<WatchStatus>,
@@ -39,6 +56,525 @@ pub enum PosterCardAction {
     RemoveFromLibrary,
 }
 
+fn paint_poster_artwork(
+    ui: &mut egui::Ui,
+    poster_rect: Rect,
+    poster_path: &str,
+    corner_radius: CornerRadius,
+    image_cache: &mut ImageCache,
+    runtime: &tokio::runtime::Runtime,
+    tx: &mpsc::Sender<AppEvent>,
+) {
+    let tex_id = image_cache.get_or_request(ui.ctx(), "w342", poster_path, runtime, tx);
+
+    if let Some(tid) = tex_id {
+        let img = egui::Image::new((tid, poster_rect.size())).corner_radius(corner_radius);
+        img.paint_at(ui, poster_rect);
+    } else {
+        ui.painter().rect_filled(
+            poster_rect,
+            corner_radius,
+            Color32::from_rgb(0x16, 0x1C, 0x29),
+        );
+        let placeholder_text = if poster_path.is_empty() {
+            "No Poster"
+        } else {
+            "Loading..."
+        };
+        ui.painter().text(
+            poster_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            placeholder_text,
+            egui::FontId::proportional(12.5),
+            theme::TEXT_MUTED,
+        );
+    }
+}
+
+fn paint_floating_rating_badge(
+    ui: &mut egui::Ui,
+    poster_rect: Rect,
+    rating_info: Option<(&'static str, f64)>,
+    secondary_tmdb: Option<f64>,
+    hover_resp: &egui::Response,
+) {
+    let Some((source, rating)) = rating_info else {
+        return;
+    };
+    if rating <= 0.0 {
+        return;
+    }
+    let text = format!("★ {:.1}", rating);
+    let galley = ui.painter().layout_no_wrap(
+        text,
+        egui::FontId::new(11.5, egui::FontFamily::Proportional),
+        theme::GOLD_RATING,
+    );
+    let badge_w = galley.size().x + 14.0;
+    let badge_h = galley.size().y + 6.0;
+    let badge_rect = Rect::from_min_size(
+        Pos2::new(poster_rect.right() - 8.0 - badge_w, poster_rect.top() + 8.0),
+        vec2(badge_w, badge_h),
+    );
+    ui.painter().rect_filled(
+        badge_rect,
+        CornerRadius::same(6),
+        theme::RATING_PILL_FILL,
+    );
+    ui.painter().rect_stroke(
+        badge_rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0, theme::RATING_PILL_STROKE),
+        StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        Pos2::new(badge_rect.left() + 7.0, badge_rect.top() + 3.0),
+        galley,
+        theme::GOLD_RATING,
+    );
+
+    if let Some(pointer_pos) = ui.ctx().pointer_hover_pos()
+        && badge_rect.contains(pointer_pos)
+        && hover_resp.hovered()
+    {
+        let tip = match secondary_tmdb {
+            Some(tmdb_val) => format!("IMDb ★ {:.1} • TMDB ★ {:.1}", rating, tmdb_val),
+            None => format!("{source} ★ {:.1}", rating),
+        };
+        hover_resp.clone().on_hover_text(tip);
+    }
+}
+
+fn draw_clamped_title(
+    ui: &mut egui::Ui,
+    width: f32,
+    title: &str,
+) -> (egui::Response, egui::Response) {
+    let (title_rect, title_box_resp) =
+        ui.allocate_exact_size(vec2(width, TITLE_HEIGHT), Sense::click());
+    let mut title_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(title_rect)
+            .layout(Layout::top_down(Align::LEFT)),
+    );
+    title_ui.set_clip_rect(title_rect.intersect(ui.clip_rect()));
+
+    let mut title_job = std::sync::Arc::unwrap_or_clone(
+        egui::WidgetText::from(
+            RichText::new(title)
+                .size(13.5)
+                .strong()
+                .color(theme::TEXT_PRIMARY),
+        )
+        .into_layout_job(
+            title_ui.style(),
+            egui::FontSelection::Default,
+            Align::TOP,
+        ),
+    );
+    title_job.wrap.max_rows = 2;
+
+    let title_label_resp = title_ui.add(
+        egui::Label::new(title_job)
+            .wrap()
+            .selectable(false)
+            .sense(Sense::click()),
+    );
+    if title_box_resp.hovered() || title_label_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    (title_box_resp, title_label_resp)
+}
+
+const ADD_STATUS_MENU_OPTIONS: [(WatchStatus, Color32); 6] = [
+    (WatchStatus::Watching, Color32::from_rgb(0x86, 0xEF, 0xAC)),
+    (WatchStatus::PlanToWatch, Color32::from_rgb(0x93, 0xC5, 0xFD)),
+    (WatchStatus::Completed, Color32::from_rgb(0xA5, 0xB4, 0xFC)),
+    (WatchStatus::WatchLater, Color32::from_rgb(0x67, 0xE8, 0xF9)),
+    (WatchStatus::OnHold, Color32::from_rgb(0xFC, 0xD3, 0x4D)),
+    (WatchStatus::Dropped, Color32::from_rgb(0xFD, 0xA4, 0xAF)),
+];
+
+/// Renders the 6-option dark frosted-glass status picker menu anchored to an `+ Add to Library` button.
+pub fn render_add_status_menu_popup(
+    ctx: &egui::Context,
+    area_salt: &str,
+    anchor_rect: Rect,
+    open_key: &mut Option<String>,
+    expected_key: &str,
+) -> Option<WatchStatus> {
+    if open_key.as_deref() != Some(expected_key) {
+        return None;
+    }
+
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        *open_key = None;
+        return None;
+    }
+
+    let menu_w = 158.0_f32;
+    let menu_est_h = 6.0 * 28.0 + 5.0 * 2.0 + 12.0;
+    let screen = ctx.viewport_rect();
+    let pos_x = anchor_rect
+        .left()
+        .clamp(8.0, (screen.right() - menu_w - 8.0).max(8.0));
+    let pos_y = if anchor_rect.bottom() + 6.0 + menu_est_h > screen.bottom() - 8.0
+        && anchor_rect.top() - menu_est_h - 6.0 >= 8.0
+    {
+        anchor_rect.top() - menu_est_h - 6.0
+    } else {
+        anchor_rect.bottom() + 6.0
+    };
+
+    let mut chosen: Option<WatchStatus> = None;
+
+    let area_resp = egui::Area::new(egui::Id::unique(area_salt))
+        .order(egui::Order::Foreground)
+        .fixed_pos(Pos2::new(pos_x, pos_y))
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(20, 25, 35, 248))
+                .stroke(Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+                ))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(6))
+                .show(ui, |ui| {
+                    ui.set_width(146.0);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+
+                    for (status, dot_col) in ADD_STATUS_MENU_OPTIONS {
+                        let (row_rect, row_resp) =
+                            ui.allocate_exact_size(vec2(146.0, 28.0), Sense::click());
+                        let row_resp = row_resp.on_hover_cursor(CursorIcon::PointingHand);
+                        if row_resp.hovered() {
+                            ui.painter().rect_filled(
+                                row_rect,
+                                CornerRadius::same(7),
+                                Color32::from_rgb(0x26, 0x30, 0x44),
+                            );
+                        }
+                        ui.painter().circle_filled(
+                            Pos2::new(row_rect.left() + 12.0, row_rect.center().y),
+                            3.5,
+                            dot_col,
+                        );
+                        ui.painter().text(
+                            Pos2::new(row_rect.left() + 24.0, row_rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            status.as_str(),
+                            egui::FontId::new(12.5, egui::FontFamily::Proportional),
+                            Color32::from_rgb(0xF1, 0xF5, 0xF9),
+                        );
+                        if row_resp.clicked() {
+                            chosen = Some(status);
+                        }
+                    }
+                });
+        });
+
+    if chosen.is_some() {
+        *open_key = None;
+        return chosen;
+    }
+
+    if ctx.input(|i| i.pointer.any_pressed())
+        && let Some(pointer_pos) = ctx.input(|i| i.pointer.interact_pos())
+    {
+        let inside_popup = area_resp.response.rect.contains(pointer_pos);
+        let inside_anchor = anchor_rect.contains(pointer_pos);
+        if !inside_popup && !inside_anchor {
+            *open_key = None;
+        }
+    }
+
+    None
+}
+
+/// Renders a Discover / Trending poster card with 2:3 artwork (top corners rounded 12px),
+/// floating top-right rating pill, single-line title + release year, and full-width bottom status pill.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_discover_poster_card(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    card_width: f32,
+    item: &MediaItem,
+    saved_status: Option<WatchStatus>,
+    hovered_card_id: &mut Option<String>,
+    image_cache: &mut ImageCache,
+    runtime: &tokio::runtime::Runtime,
+    tx: &mpsc::Sender<AppEvent>,
+) -> Option<PosterCardAction> {
+    let mut action: Option<PosterCardAction> = None;
+    let item_key = item.unique_key();
+    let poster_h = (card_width * 1.5).round();
+    let footer_pad_x = 10.0_f32;
+    let footer_pad_y = 10.0_f32;
+    let inner_w = (card_width - footer_pad_x * 2.0).max(100.0);
+    let secondary_tmdb =
+        (item.imdb_rating > 0.0 && item.tmdb_rating > 0.0).then_some(item.tmdb_rating);
+
+    let add_menu_state_id = egui::Id::unique("poster_add_status_menu_open");
+    let mut open_add_menu = ui
+        .ctx()
+        .data(|d| d.get_temp::<Option<String>>(add_menu_state_id).unwrap_or(None));
+    let add_menu_open = open_add_menu.as_deref() == Some(id_salt);
+    let mut add_btn_rect: Option<Rect> = None;
+
+    let status_popup_id = ui.make_persistent_id(format!("disc_status_menu_{id_salt}"));
+    let popup_open = egui::Popup::is_id_open(ui.ctx(), status_popup_id);
+    let is_active =
+        hovered_card_id.as_deref() == Some(item_key.as_str()) || popup_open || add_menu_open;
+
+    let mut focus_hit = false;
+
+    let frame = egui::Frame::new()
+        .fill(if is_active {
+            theme::BG_CARD_HOVER
+        } else {
+            theme::BG_CARD
+        })
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(DISCOVER_CARD_RADIUS))
+        .inner_margin(Margin::ZERO);
+
+    let frame_resp = frame.show(ui, |ui| {
+        ui.set_width(card_width);
+        ui.set_max_width(card_width);
+
+        ui.vertical(|ui| {
+            ui.set_width(card_width);
+            ui.set_max_width(card_width);
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+
+            // 1. Poster artwork (2:3 aspect ratio, top corners rounded 12px) + floating top-right rating pill
+            let (poster_rect, poster_resp) =
+                ui.allocate_exact_size(vec2(card_width, poster_h), Sense::click());
+            paint_poster_artwork(
+                ui,
+                poster_rect,
+                &item.poster_path,
+                CornerRadius {
+                    nw: DISCOVER_CARD_RADIUS,
+                    ne: DISCOVER_CARD_RADIUS,
+                    sw: 0,
+                    se: 0,
+                },
+                image_cache,
+                runtime,
+                tx,
+            );
+            paint_floating_rating_badge(
+                ui,
+                poster_rect,
+                item.primary_rating(),
+                secondary_tmdb,
+                &poster_resp,
+            );
+            if poster_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if poster_resp.clicked() {
+                action = Some(PosterCardAction::OpenDetails);
+            }
+            if poster_resp.has_focus() {
+                focus_hit = true;
+            }
+
+            // 2. Left-Aligned Footer (10px horizontal & vertical padding)
+            egui::Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .inner_margin(Margin::symmetric(footer_pad_x as i8, footer_pad_y as i8))
+                .show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+
+                    // Title (Left-aligned 13.5px bold #F8FAFC, single-line ellipsis)
+                    ui.allocate_ui_with_layout(
+                        vec2(inner_w, 18.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_max_width(inner_w);
+                            let title_resp = ui.add(
+                                egui::Label::new(
+                                    RichText::new(&item.title)
+                                        .size(13.5)
+                                        .strong()
+                                        .color(theme::TEXT_PRIMARY),
+                                )
+                                .truncate()
+                                .selectable(false)
+                                .sense(Sense::click()),
+                            );
+                            if title_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if title_resp.clicked() {
+                                action = Some(PosterCardAction::OpenDetails);
+                            }
+                            if title_resp.has_focus() {
+                                focus_hit = true;
+                            }
+                        },
+                    );
+
+                    // Release Year (Left-aligned 12.0px #9CA3AF, 2.0px gap)
+                    let year_text = if !item.release_year.trim().is_empty() {
+                        item.release_year.trim()
+                    } else {
+                        "—"
+                    };
+                    ui.allocate_ui_with_layout(
+                        vec2(inner_w, 16.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_max_width(inner_w);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(year_text)
+                                        .size(12.0)
+                                        .color(theme::TEXT_MUTED),
+                                )
+                                .truncate()
+                                .selectable(false),
+                            );
+                        },
+                    );
+
+                    // 8.0px top gap (2.0 from item_spacing + 6.0) above 28.0px bottom status slot
+                    ui.add_space(6.0);
+
+                    let pill_h = 28.0;
+                    if let Some(status) = saved_status {
+                        let (fill, border, text_col) = theme::status_pill_colors(status);
+                        let pill_btn = egui::Button::new(
+                            RichText::new(status.as_str())
+                                .size(11.5)
+                                .strong()
+                                .color(text_col),
+                        )
+                        .fill(fill)
+                        .stroke(Stroke::new(1.0, border))
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(vec2(inner_w, pill_h));
+
+                        let pill_resp = ui
+                            .add(pill_btn)
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        if pill_resp.has_focus() {
+                            focus_hit = true;
+                        }
+                        if pill_resp.clicked() {
+                            egui::Popup::toggle_id(ui.ctx(), status_popup_id);
+                        }
+
+                        egui::Popup::menu(&pill_resp)
+                            .id(status_popup_id)
+                            .show(|ui| {
+                                ui.set_min_width(150.0);
+                                for st in WatchStatus::ALL {
+                                    let selected = status == st;
+                                    if ui.selectable_label(selected, st.as_str()).clicked() {
+                                        action = Some(PosterCardAction::SetStatus(st));
+                                    }
+                                }
+                            });
+                    } else if is_active {
+                        let add_btn = egui::Button::new(
+                            RichText::new("+ Add to Library")
+                                .size(11.5)
+                                .color(if add_menu_open {
+                                    Color32::WHITE
+                                } else {
+                                    Color32::from_rgb(0xCB, 0xD5, 0xE1)
+                                }),
+                        )
+                        .fill(if add_menu_open {
+                            Color32::from_rgb(0x28, 0x31, 0x42)
+                        } else {
+                            Color32::from_rgb(0x20, 0x26, 0x32)
+                        })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if add_menu_open {
+                                theme::BORDER_HOVER
+                            } else {
+                                Color32::from_rgb(0x32, 0x3B, 0x4C)
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(vec2(inner_w, pill_h));
+
+                        let add_resp = ui
+                            .add(add_btn)
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        add_btn_rect = Some(add_resp.rect);
+                        if add_resp.has_focus() {
+                            focus_hit = true;
+                        }
+                        if add_resp.clicked() {
+                            if add_menu_open {
+                                open_add_menu = None;
+                            } else {
+                                open_add_menu = Some(id_salt.to_string());
+                            }
+                        }
+                    } else {
+                        // Clean empty dark footer space at rest while reserving uniform 28.0px slot height
+                        ui.allocate_space(vec2(inner_w, pill_h));
+                    }
+                });
+        });
+    });
+
+    if let Some(anchor_rect) = add_btn_rect
+        && let Some(chosen_status) = render_add_status_menu_popup(
+            ui.ctx(),
+            &format!("poster_add_status_popup_{id_salt}"),
+            anchor_rect,
+            &mut open_add_menu,
+            id_salt,
+        )
+    {
+        action = Some(PosterCardAction::SetStatus(chosen_status));
+    }
+    let add_menu_still_open = open_add_menu.as_deref() == Some(id_salt);
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(add_menu_state_id, open_add_menu));
+
+    let card_rect = Rect::from_min_size(
+        frame_resp.response.rect.min,
+        vec2(card_width, frame_resp.response.rect.height()),
+    );
+    let pointer_in_card = ui.rect_contains_pointer(card_rect);
+    let this_active = pointer_in_card || focus_hit || popup_open || add_menu_still_open;
+
+    if this_active {
+        *hovered_card_id = Some(item_key);
+    } else if hovered_card_id.as_deref() == Some(item_key.as_str()) {
+        *hovered_card_id = None;
+    }
+
+    let border_stroke = Stroke::new(
+        1.0,
+        if this_active {
+            theme::BORDER_HOVER
+        } else {
+            theme::BORDER_CARD
+        },
+    );
+    ui.painter().rect_stroke(
+        card_rect,
+        CornerRadius::same(DISCOVER_CARD_RADIUS),
+        border_stroke,
+        StrokeKind::Inside,
+    );
+
+    action
+}
+
 pub fn draw_poster_card(
     ui: &mut egui::Ui,
     id_salt: &str,
@@ -47,29 +583,37 @@ pub fn draw_poster_card(
     runtime: &tokio::runtime::Runtime,
     tx: &mpsc::Sender<AppEvent>,
 ) -> Option<PosterCardAction> {
+    if let PosterCardMode::Discover { item, saved_status } = mode {
+        let state_id = ui.make_persistent_id("discover_card_hover_fallback");
+        let mut hovered = ui.data(|d| d.get_temp::<Option<String>>(state_id).unwrap_or(None));
+        let act = draw_discover_poster_card(
+            ui,
+            id_salt,
+            CARD_WIDTH,
+            item,
+            saved_status,
+            &mut hovered,
+            image_cache,
+            runtime,
+            tx,
+        );
+        ui.data_mut(|d| d.insert_temp(state_id, hovered));
+        return act;
+    }
+
     let mut action: Option<PosterCardAction> = None;
 
-    let (title, poster_path, release_year, primary_rating, secondary_tmdb, category, is_episodic) =
-        match &mode {
-            PosterCardMode::Discover { item, .. } => (
-                item.title.as_str(),
-                item.poster_path.as_str(),
-                item.release_year.as_str(),
-                item.primary_rating(),
-                (item.imdb_rating > 0.0 && item.tmdb_rating > 0.0).then_some(item.tmdb_rating),
-                item.badge_category(),
-                item.is_episodic(),
-            ),
-            PosterCardMode::Library { entry } => (
-                entry.title.as_str(),
-                entry.poster_path.as_str(),
-                entry.release_year.as_str(),
-                entry.primary_rating(),
-                (entry.imdb_rating > 0.0 && entry.tmdb_rating > 0.0).then_some(entry.tmdb_rating),
-                entry.badge_category(),
-                entry.is_episodic(),
-            ),
-        };
+    let PosterCardMode::Library { entry } = mode else {
+        unreachable!();
+    };
+    let title = entry.title.as_str();
+    let poster_path = entry.poster_path.as_str();
+    let release_year = entry.release_year.as_str();
+    let primary_rating = entry.primary_rating();
+    let secondary_tmdb =
+        (entry.imdb_rating > 0.0 && entry.tmdb_rating > 0.0).then_some(entry.tmdb_rating);
+    let category = entry.badge_category();
+    let is_episodic = entry.is_episodic();
 
     let card_id = ui.make_persistent_id(format!("poster_card_{id_salt}"));
     let was_hovered = ui.data(|d| d.get_temp::<bool>(card_id).unwrap_or(false));
@@ -82,7 +626,7 @@ pub fn draw_poster_card(
             theme::BG_CARD
         })
         .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(DISCOVER_CARD_RADIUS))
         .inner_margin(Margin::same(CARD_PADDING as i8));
 
     let frame_resp = frame.show(ui, |ui| {
@@ -99,90 +643,78 @@ pub fn draw_poster_card(
                 let (poster_rect, poster_resp) =
                     ui.allocate_exact_size(vec2(POSTER_WIDTH, POSTER_HEIGHT), Sense::click());
 
-                let tex_id =
-                    image_cache.get_or_request(ui.ctx(), "w342", poster_path, runtime, tx);
+                paint_poster_artwork(
+                    ui,
+                    poster_rect,
+                    poster_path,
+                    CornerRadius::same(10),
+                    image_cache,
+                    runtime,
+                    tx,
+                );
+                paint_floating_rating_badge(
+                    ui,
+                    poster_rect,
+                    primary_rating,
+                    secondary_tmdb,
+                    &poster_resp,
+                );
 
-                if let Some(tid) = tex_id {
-                    let img = egui::Image::new((tid, vec2(POSTER_WIDTH, POSTER_HEIGHT)))
-                        .corner_radius(CornerRadius::same(8));
-                    img.paint_at(ui, poster_rect);
-                } else {
-                    ui.painter().rect_filled(
-                        poster_rect,
-                        CornerRadius::same(8),
-                        Color32::from_rgb(0x1B, 0x22, 0x2F),
-                    );
-                    let placeholder_text = if poster_path.is_empty() {
-                        "No Poster"
-                    } else {
-                        "Loading..."
-                    };
-                    ui.painter().text(
-                        poster_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        placeholder_text,
-                        egui::FontId::proportional(13.0),
-                        theme::TEXT_MUTED,
-                    );
-                }
-
-                if let PosterCardMode::Library { entry } = &mode {
-                    if entry.status == WatchStatus::Watching && entry.paused_at_seconds > 0 {
-                        let bottom_offset = if entry.runtime > 0 { 3.0 } else { 0.0 };
-                        if entry.runtime > 0 {
-                            let total_secs = (entry.runtime * 60).max(1) as f32;
-                            let frac = (entry.paused_at_seconds as f32 / total_secs).clamp(0.0, 1.0);
-                            let bar_track = Rect::from_min_max(
-                                Pos2::new(poster_rect.left(), poster_rect.bottom() - 3.0),
-                                poster_rect.max,
-                            );
-                            ui.painter().rect_filled(
-                                bar_track,
-                                CornerRadius::ZERO,
-                                Color32::from_rgba_unmultiplied(11, 15, 23, 190),
-                            );
-                            let fill_w = (bar_track.width() * frac).max(3.0);
-                            let bar_fill = Rect::from_min_size(bar_track.min, vec2(fill_w, 3.0));
-                            ui.painter().rect_filled(
-                                bar_fill,
-                                CornerRadius::ZERO,
-                                Color32::from_rgb(0x3B, 0x82, 0xF6),
-                            );
-                        }
-
-                        let badge_label =
-                            format!("⏱ Paused {}", format_timestamp(entry.paused_at_seconds));
-                        let galley = ui.painter().layout_no_wrap(
-                            badge_label,
-                            egui::FontId::proportional(11.0),
-                            Color32::from_rgb(0xE2, 0xE8, 0xF0),
-                        );
-                        let badge_w = (galley.size().x + 12.0).min(poster_rect.width() - 12.0);
-                        let badge_h = galley.size().y + 6.0;
-                        let badge_rect = Rect::from_min_size(
-                            Pos2::new(
-                                poster_rect.left() + 6.0,
-                                poster_rect.bottom() - bottom_offset - 6.0 - badge_h,
-                            ),
-                            vec2(badge_w, badge_h),
+                if entry.status == WatchStatus::Watching && entry.paused_at_seconds > 0 {
+                    let bottom_offset = if entry.runtime > 0 { 3.0 } else { 0.0 };
+                    if entry.runtime > 0 {
+                        let total_secs = (entry.runtime * 60).max(1) as f32;
+                        let frac = (entry.paused_at_seconds as f32 / total_secs).clamp(0.0, 1.0);
+                        let bar_track = Rect::from_min_max(
+                            Pos2::new(poster_rect.left(), poster_rect.bottom() - 3.0),
+                            poster_rect.max,
                         );
                         ui.painter().rect_filled(
-                            badge_rect,
-                            CornerRadius::same(6),
-                            Color32::from_rgba_unmultiplied(11, 15, 23, 215),
+                            bar_track,
+                            CornerRadius::ZERO,
+                            Color32::from_rgba_unmultiplied(9, 11, 16, 190),
                         );
-                        ui.painter().rect_stroke(
-                            badge_rect,
-                            CornerRadius::same(6),
-                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(59, 130, 246, 140)),
-                            StrokeKind::Inside,
-                        );
-                        ui.painter().galley(
-                            Pos2::new(badge_rect.left() + 6.0, badge_rect.top() + 3.0),
-                            galley,
-                            Color32::from_rgb(0xE2, 0xE8, 0xF0),
+                        let fill_w = (bar_track.width() * frac).max(3.0);
+                        let bar_fill = Rect::from_min_size(bar_track.min, vec2(fill_w, 3.0));
+                        ui.painter().rect_filled(
+                            bar_fill,
+                            CornerRadius::ZERO,
+                            theme::PRIMARY,
                         );
                     }
+
+                    let badge_label =
+                        format!("⏱ Paused {}", format_timestamp(entry.paused_at_seconds));
+                    let galley = ui.painter().layout_no_wrap(
+                        badge_label,
+                        egui::FontId::proportional(11.0),
+                        Color32::from_rgb(0xE2, 0xE8, 0xF0),
+                    );
+                    let badge_w = (galley.size().x + 12.0).min(poster_rect.width() - 12.0);
+                    let badge_h = galley.size().y + 6.0;
+                    let badge_rect = Rect::from_min_size(
+                        Pos2::new(
+                            poster_rect.left() + 6.0,
+                            poster_rect.bottom() - bottom_offset - 6.0 - badge_h,
+                        ),
+                        vec2(badge_w, badge_h),
+                    );
+                    ui.painter().rect_filled(
+                        badge_rect,
+                        CornerRadius::same(6),
+                        Color32::from_rgba_unmultiplied(9, 11, 16, 215),
+                    );
+                    ui.painter().rect_stroke(
+                        badge_rect,
+                        CornerRadius::same(6),
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(91, 91, 246, 140)),
+                        StrokeKind::Inside,
+                    );
+                    ui.painter().galley(
+                        Pos2::new(badge_rect.left() + 6.0, badge_rect.top() + 3.0),
+                        galley,
+                        Color32::from_rgb(0xE2, 0xE8, 0xF0),
+                    );
                 }
 
                 if poster_resp.hovered() {
@@ -193,7 +725,7 @@ pub fn draw_poster_card(
                 }
             });
 
-            // 2. Metadata Row (below poster): constrained to full INNER_WIDTH
+            // 2. Metadata Row (below poster): Category badge + year
             ui.allocate_ui_with_layout(
                 vec2(INNER_WIDTH, 22.0),
                 Layout::left_to_right(Align::Center),
@@ -218,212 +750,125 @@ pub fn draw_poster_card(
                             .selectable(false),
                         );
                     }
-
-                    if let Some((source, rating)) = primary_rating {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let badge_text = format!("★ {:.1} {}", rating, source);
-                            let font_size = if source == "IMDb" { 11.5 } else { 10.5 };
-                            let resp = ui.add(
-                                egui::Label::new(
-                                    RichText::new(badge_text)
-                                        .size(font_size)
-                                        .strong()
-                                        .color(theme::GOLD_RATING),
-                                )
-                                .truncate()
-                                .selectable(false),
-                            );
-                            if let Some(tmdb_val) = secondary_tmdb {
-                                resp.on_hover_text(format!(
-                                    "IMDb ★ {:.1} • TMDB ★ {:.1}",
-                                    rating, tmdb_val
-                                ));
-                            }
-                        });
-                    }
                 },
             );
 
             // 3. Title (below metadata): wrapped 2-line container of fixed height
-            let (title_rect, title_box_resp) =
-                ui.allocate_exact_size(vec2(INNER_WIDTH, TITLE_HEIGHT), Sense::click());
-            let mut title_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(title_rect)
-                    .layout(Layout::top_down(Align::LEFT)),
-            );
-            title_ui.set_clip_rect(title_rect.intersect(ui.clip_rect()));
-
-            let mut title_job = std::sync::Arc::unwrap_or_clone(
-                egui::WidgetText::from(
-                    RichText::new(title)
-                        .size(13.5)
-                        .strong()
-                        .color(theme::TEXT_PRIMARY),
-                )
-                .into_layout_job(
-                    title_ui.style(),
-                    egui::FontSelection::Default,
-                    Align::TOP,
-                ),
-            );
-            title_job.wrap.max_rows = 2;
-
-            let title_label_resp = title_ui.add(
-                egui::Label::new(title_job)
-                    .wrap()
-                    .selectable(false)
-                    .sense(Sense::click()),
-            );
-            if title_box_resp.hovered() || title_label_resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
+            let (title_box_resp, title_label_resp) = draw_clamped_title(ui, INNER_WIDTH, title);
             if title_box_resp.clicked() || title_label_resp.clicked() {
                 action = Some(PosterCardAction::OpenDetails);
             }
 
-            // 4. Library Controls (only in My Library) + 5. Status Dropdown (bottom)
-            match &mode {
-                PosterCardMode::Discover { saved_status, .. } => {
-                    let combo_label = match saved_status {
-                        Some(st) => st.as_str().to_string(),
-                        None => "+ Add to Library".to_string(),
-                    };
+            // 4. Library Controls + Status Dropdown (bottom)
+            ui.allocate_ui_with_layout(
+                vec2(INNER_WIDTH, 24.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    ui.set_width(INNER_WIDTH);
+                    ui.set_max_width(INNER_WIDTH);
+                    ui.set_height(24.0);
+                    ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
 
-                    egui::ComboBox::from_id_salt(format!("disc_status_{id_salt}"))
-                        .width(INNER_WIDTH)
-                        .truncate()
-                        .selected_text(RichText::new(combo_label).size(12.0).color(
-                            if let Some(st) = saved_status {
-                                theme::status_accent(*st)
+                    if is_episodic {
+                        let at_cap = entry.total_episodes > 0
+                            && entry.current_episode >= entry.total_episodes;
+                        ui.scope(|ui| {
+                            ui.spacing_mut().button_padding = vec2(7.0, 2.0);
+                            let ep_btn = egui::Button::new(
+                                RichText::new("+1 Ep")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(if at_cap {
+                                Color32::from_rgb(0x2D, 0x35, 0x45)
                             } else {
-                                theme::TEXT_PRIMARY
-                            },
-                        ))
-                        .show_ui(ui, |ui| {
-                            for status in WatchStatus::ALL {
-                                let is_selected = *saved_status == Some(status);
-                                if ui
-                                    .selectable_label(is_selected, status.as_str())
-                                    .clicked()
-                                {
-                                    action = Some(PosterCardAction::SetStatus(status));
-                                }
+                                theme::PRIMARY
+                            })
+                            .corner_radius(CornerRadius::same(6));
+                            if ui.add_enabled(!at_cap, ep_btn).clicked() {
+                                action = Some(PosterCardAction::IncrementEpisode);
                             }
                         });
-                }
-                PosterCardMode::Library { entry } => {
+                    }
+
+                    let left_width = ui.available_width().max(0.0);
                     ui.allocate_ui_with_layout(
-                        vec2(INNER_WIDTH, 24.0),
-                        Layout::right_to_left(Align::Center),
+                        vec2(left_width, 24.0),
+                        Layout::left_to_right(Align::Center),
                         |ui| {
-                            ui.set_width(INNER_WIDTH);
-                            ui.set_max_width(INNER_WIDTH);
+                            ui.set_max_width(left_width);
                             ui.set_height(24.0);
-                            ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+                            ui.spacing_mut().item_spacing = vec2(5.0, 0.0);
+
+                            if entry.personal_rating > 0 {
+                                theme::draw_badge(
+                                    ui,
+                                    &format!("★ {}/10", entry.personal_rating),
+                                    Color32::from_rgb(0x2E, 0x24, 0x10),
+                                    theme::GOLD_RATING,
+                                );
+                            }
 
                             if is_episodic {
-                                let at_cap = entry.total_episodes > 0
-                                    && entry.current_episode >= entry.total_episodes;
-                                ui.scope(|ui| {
-                                    ui.spacing_mut().button_padding = vec2(7.0, 2.0);
-                                    let ep_btn = egui::Button::new(
-                                        RichText::new("+1 Ep")
-                                            .size(11.0)
-                                            .strong()
-                                            .color(Color32::WHITE),
+                                let ep_text = if entry.total_episodes > 0 {
+                                    format!(
+                                        "S{} • Ep {}/{}",
+                                        entry.current_season.max(1),
+                                        entry.current_episode,
+                                        entry.total_episodes
                                     )
-                                    .fill(if at_cap {
-                                        Color32::from_rgb(0x2D, 0x35, 0x45)
-                                    } else {
-                                        theme::PRIMARY
-                                    })
-                                    .corner_radius(CornerRadius::same(6));
-                                    if ui.add_enabled(!at_cap, ep_btn).clicked() {
-                                        action = Some(PosterCardAction::IncrementEpisode);
-                                    }
-                                });
+                                } else {
+                                    format!(
+                                        "S{} • Ep {}",
+                                        entry.current_season.max(1),
+                                        entry.current_episode
+                                    )
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(ep_text)
+                                            .size(11.5)
+                                            .color(theme::TEXT_MUTED),
+                                    )
+                                    .truncate()
+                                    .selectable(false),
+                                );
                             }
-
-                            let left_width = ui.available_width().max(0.0);
-                            ui.allocate_ui_with_layout(
-                                vec2(left_width, 24.0),
-                                Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    ui.set_max_width(left_width);
-                                    ui.set_height(24.0);
-                                    ui.spacing_mut().item_spacing = vec2(5.0, 0.0);
-
-                                    if entry.personal_rating > 0 {
-                                        theme::draw_badge(
-                                            ui,
-                                            &format!("★ {}/10", entry.personal_rating),
-                                            Color32::from_rgb(0x2E, 0x24, 0x10),
-                                            theme::GOLD_RATING,
-                                        );
-                                    }
-
-                                    if is_episodic {
-                                        let ep_text = if entry.total_episodes > 0 {
-                                            format!(
-                                                "S{} • Ep {}/{}",
-                                                entry.current_season.max(1),
-                                                entry.current_episode,
-                                                entry.total_episodes
-                                            )
-                                        } else {
-                                            format!(
-                                                "S{} • Ep {}",
-                                                entry.current_season.max(1),
-                                                entry.current_episode
-                                            )
-                                        };
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(ep_text)
-                                                    .size(11.5)
-                                                    .color(theme::TEXT_MUTED),
-                                            )
-                                            .truncate()
-                                            .selectable(false),
-                                        );
-                                    }
-                                },
-                            );
                         },
                     );
+                },
+            );
 
-                    egui::ComboBox::from_id_salt(format!("lib_status_{id_salt}"))
-                        .width(INNER_WIDTH)
-                        .truncate()
-                        .selected_text(
-                            RichText::new(entry.status.as_str())
-                                .size(12.0)
-                                .color(theme::status_accent(entry.status)),
-                        )
-                        .show_ui(ui, |ui| {
-                            for status in WatchStatus::ALL {
-                                if ui
-                                    .selectable_label(entry.status == status, status.as_str())
-                                    .clicked()
-                                {
-                                    action = Some(PosterCardAction::SetStatus(status));
-                                }
-                            }
-                        });
-
-                    let rm_btn = egui::Button::new(
-                        RichText::new("Remove")
-                            .size(11.5)
-                            .color(theme::TEXT_DANGER),
-                    )
-                    .fill(Color32::from_rgb(0x29, 0x16, 0x1B))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(0x7F, 0x1D, 0x1D)))
-                    .min_size(vec2(INNER_WIDTH, 24.0));
-                    if ui.add(rm_btn).clicked() {
-                        action = Some(PosterCardAction::RemoveFromLibrary);
+            egui::ComboBox::from_id_salt(format!("lib_status_{id_salt}"))
+                .width(INNER_WIDTH)
+                .truncate()
+                .selected_text(
+                    RichText::new(entry.status.as_str())
+                        .size(12.0)
+                        .color(theme::status_accent(entry.status)),
+                )
+                .show_ui(ui, |ui| {
+                    for status in WatchStatus::ALL {
+                        if ui
+                            .selectable_label(entry.status == status, status.as_str())
+                            .clicked()
+                        {
+                            action = Some(PosterCardAction::SetStatus(status));
+                        }
                     }
-                }
+                });
+
+            let rm_btn = egui::Button::new(
+                RichText::new("Remove")
+                    .size(11.5)
+                    .color(theme::TEXT_DANGER),
+            )
+            .fill(Color32::from_rgb(0x29, 0x16, 0x1B))
+            .stroke(Stroke::new(1.0, Color32::from_rgb(0x7F, 0x1D, 0x1D)))
+            .min_size(vec2(INNER_WIDTH, 24.0));
+            if ui.add(rm_btn).clicked() {
+                action = Some(PosterCardAction::RemoveFromLibrary);
             }
         });
     });
@@ -445,7 +890,7 @@ pub fn draw_poster_card(
             frame_resp.response.rect.min,
             vec2(CARD_WIDTH, frame_resp.response.rect.height()),
         ),
-        CornerRadius::same(12),
+        CornerRadius::same(DISCOVER_CARD_RADIUS),
         border_stroke,
         StrokeKind::Inside,
     );
@@ -553,7 +998,26 @@ mod tests {
     }
 
     #[test]
-    fn discover_cards_vertical_portrait_and_non_overlapping() {
+    fn discover_grid_layout_is_6_columns_and_horizontal_on_narrow() {
+        let (cols_narrow, card_narrow, strip_narrow) = discover_grid_layout(760.0);
+        assert!(strip_narrow);
+        assert_eq!(cols_narrow, 1);
+        assert!(card_narrow >= 140.0);
+
+        for width in [960.0_f32, 1024.0, 1324.0, 1480.0] {
+            let (cols, card_w, strip) = discover_grid_layout(width);
+            assert!(!strip);
+            assert_eq!(cols, 6);
+            let total_used = cols as f32 * card_w + (cols - 1) as f32 * TRENDING_SPACING;
+            assert!(
+                total_used <= width + 0.5,
+                "width={width} exceeded by total_used={total_used}"
+            );
+        }
+    }
+
+    #[test]
+    fn discover_cards_vertical_portrait_and_status_pills() {
         let ctx = egui::Context::default();
         theme::apply_theme(&ctx);
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -565,24 +1029,25 @@ mod tests {
             2,
             "tv",
             false,
-            "A Remarkably Long Web Series Title That Wraps Across More Than Two Lines Easily",
+            "A Remarkably Long Web Series Title That Truncates Single Line Cleanly",
         );
 
         let mut short_rect = Rect::NOTHING;
         let mut long_rect = Rect::NOTHING;
+        let mut hovered_id: Option<String> = None;
         let mut shapes = Vec::new();
 
         for _ in 0..2 {
             shapes = run_headless_frame(&ctx, vec2(1024.0, 680.0), |ui| {
                 ui.horizontal_top(|ui| {
                     let r1 = ui.scope(|ui| {
-                        draw_poster_card(
+                        draw_discover_poster_card(
                             ui,
                             "d1",
-                            PosterCardMode::Discover {
-                                item: &short_item,
-                                saved_status: None,
-                            },
+                            180.0,
+                            &short_item,
+                            None,
+                            &mut hovered_id,
                             &mut cache,
                             &rt,
                             &tx,
@@ -591,13 +1056,13 @@ mod tests {
                     short_rect = r1.response.rect;
 
                     let r2 = ui.scope(|ui| {
-                        draw_poster_card(
+                        draw_discover_poster_card(
                             ui,
                             "d2",
-                            PosterCardMode::Discover {
-                                item: &long_item,
-                                saved_status: Some(WatchStatus::Watching),
-                            },
+                            180.0,
+                            &long_item,
+                            Some(WatchStatus::Watching),
+                            &mut hovered_id,
                             &mut cache,
                             &rt,
                             &tx,
@@ -608,9 +1073,9 @@ mod tests {
             });
         }
 
-        // Exact width and portrait orientation
-        assert!((short_rect.width() - CARD_WIDTH).abs() < 0.5, "short={short_rect:?}");
-        assert!((long_rect.width() - CARD_WIDTH).abs() < 0.5, "long={long_rect:?}");
+        // Exact width, 2:3 portrait orientation, equal heights regardless of title length
+        assert!((short_rect.width() - 180.0).abs() < 0.5, "short={short_rect:?}");
+        assert!((long_rect.width() - 180.0).abs() < 0.5, "long={long_rect:?}");
         assert!(short_rect.height() > short_rect.width());
         assert!(
             (short_rect.height() - long_rect.height()).abs() < 0.5,
@@ -619,8 +1084,33 @@ mod tests {
             long_rect.height()
         );
 
-        // Verify metadata row year & rating do not overlap and stack vertically below poster
         let texts = collect_text_rects(&shapes);
+        // Untracked card footer is clean/empty at rest; tracked card shows "Watching"
+        assert!(!texts
+            .iter()
+            .any(|(t, r)| t == "+ Add to Library" && short_rect.contains(r.center())));
+        assert!(texts
+            .iter()
+            .any(|(t, r)| t == "Watching" && long_rect.contains(r.center())));
+        // Redundant category badges are removed from grid cards
+        assert!(!texts
+            .iter()
+            .any(|(t, r)| t == "Web Series" && long_rect.contains(r.center())));
+
+        // Verify floating rating badge, left-aligned year, title, and poster stack cleanly
+        let title_rect = texts
+            .iter()
+            .find(|(t, r)| t == "Dune" && short_rect.contains(r.center()))
+            .expect("missing Dune title")
+            .1;
+        let short_year_rect = texts
+            .iter()
+            .find(|(t, r)| t == "2026" && short_rect.contains(r.center()))
+            .expect("missing 2026 in short card")
+            .1;
+        assert!((title_rect.left() - short_year_rect.left()).abs() < 2.0);
+        assert!(title_rect.left() < short_rect.left() + 18.0);
+
         let year_rect = texts
             .iter()
             .find(|(t, r)| t == "2026" && long_rect.contains(r.center()))
@@ -628,13 +1118,8 @@ mod tests {
             .1;
         let rating_rect = texts
             .iter()
-            .find(|(t, r)| t == "★ 8.4 IMDb" && long_rect.contains(r.center()))
+            .find(|(t, r)| t == "★ 8.4" && long_rect.contains(r.center()))
             .unwrap_or_else(|| panic!("missing rating in long card {long_rect:?}; texts={texts:?}"))
-            .1;
-        let badge_rect = texts
-            .iter()
-            .find(|(t, r)| t == "Web Series" && long_rect.contains(r.center()))
-            .expect("missing badge in long card")
             .1;
         let poster_label = texts
             .iter()
@@ -642,10 +1127,192 @@ mod tests {
             .expect("missing poster placeholder in long card")
             .1;
 
-        assert!(poster_label.bottom() < badge_rect.top());
-        assert!(badge_rect.right() < year_rect.left());
-        assert!(year_rect.right() + 4.0 < rating_rect.left());
+        assert!(rating_rect.top() < poster_label.top());
         assert!(rating_rect.right() <= long_rect.right());
+        assert!(poster_label.bottom() < year_rect.top());
+
+        // Hovering untracked card reveals "+ Add to Library" without changing card height
+        hovered_id = Some(short_item.unique_key());
+        let hovered_shapes = run_headless_frame(&ctx, vec2(1024.0, 680.0), |ui| {
+            hovered_id = Some(short_item.unique_key());
+            draw_discover_poster_card(
+                ui,
+                "d1",
+                180.0,
+                &short_item,
+                None,
+                &mut hovered_id,
+                &mut cache,
+                &rt,
+                &tx,
+            );
+        });
+        let hovered_texts = collect_text_rects(&hovered_shapes);
+        assert!(hovered_texts
+            .iter()
+            .any(|(t, r)| t == "+ Add to Library" && short_rect.contains(r.center())));
+    }
+
+    #[test]
+    fn hover_card_add_button_opens_6_status_picker_and_selects_status() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut cache = test_image_cache();
+        let item = sample_media_item(99, "tv", false, "Andor");
+        let mut hovered_id: Option<String> = Some(item.unique_key());
+
+        // Frame 1: reveal "+ Add to Library" and locate its center
+        let mut shapes = run_headless_frame(&ctx, vec2(1024.0, 680.0), |ui| {
+            hovered_id = Some(item.unique_key());
+            draw_discover_poster_card(
+                ui,
+                "p_add_test",
+                180.0,
+                &item,
+                None,
+                &mut hovered_id,
+                &mut cache,
+                &rt,
+                &tx,
+            );
+        });
+        let add_pos = collect_text_rects(&shapes)
+            .into_iter()
+            .find(|(t, _)| t == "+ Add to Library")
+            .expect("missing + Add to Library")
+            .1
+            .center();
+
+        // Hover over the card at add_pos for 2 frames so "+ Add to Library" is rendered and registered for hit-testing
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 680.0))),
+                    events: vec![egui::Event::PointerMoved(add_pos)],
+                    ..Default::default()
+                },
+                |ui| {
+                    draw_discover_poster_card(
+                        ui,
+                        "p_add_test",
+                        180.0,
+                        &item,
+                        None,
+                        &mut hovered_id,
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+        }
+
+        // Click "+ Add to Library"
+        for pressed in [true, false] {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 680.0))),
+                    events: vec![
+                        egui::Event::PointerMoved(add_pos),
+                        egui::Event::PointerButton {
+                            pos: add_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    draw_discover_poster_card(
+                        ui,
+                        "p_add_test",
+                        180.0,
+                        &item,
+                        None,
+                        &mut hovered_id,
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+        }
+        // Settle two frames for Area sizing
+        for _ in 0..2 {
+            shapes = run_headless_frame(&ctx, vec2(1024.0, 680.0), |ui| {
+                draw_discover_poster_card(
+                    ui,
+                    "p_add_test",
+                    180.0,
+                    &item,
+                    None,
+                    &mut hovered_id,
+                    &mut cache,
+                    &rt,
+                    &tx,
+                );
+            });
+        }
+
+        let menu_texts = collect_text_rects(&shapes);
+        for status in WatchStatus::ALL {
+            assert!(
+                menu_texts.iter().any(|(t, _)| t == status.as_str()),
+                "missing status '{}' in popup menu: {menu_texts:?}",
+                status.as_str()
+            );
+        }
+
+        // Click "Watching" option inside popup
+        let watching_pos = menu_texts
+            .iter()
+            .find(|(t, _)| t == "Watching")
+            .unwrap()
+            .1
+            .center();
+        let mut picked_action: Option<PosterCardAction> = None;
+        for pressed in [true, false] {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 680.0))),
+                    events: vec![
+                        egui::Event::PointerMoved(watching_pos),
+                        egui::Event::PointerButton {
+                            pos: watching_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    if let Some(act) = draw_discover_poster_card(
+                        ui,
+                        "p_add_test",
+                        180.0,
+                        &item,
+                        None,
+                        &mut hovered_id,
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    ) {
+                        picked_action = Some(act);
+                    }
+                },
+            );
+            out.textures_delta.clear();
+        }
+        assert!(matches!(
+            picked_action,
+            Some(PosterCardAction::SetStatus(WatchStatus::Watching))
+        ));
     }
 
     #[test]
@@ -759,13 +1426,11 @@ mod tests {
         let statuses = crate::db::LibraryStatusIndex::default();
 
         for (win_w, win_h) in [(1024.0_f32, 680.0_f32), (1360.0, 860.0), (1920.0, 1080.0)] {
+            let mut hero_index = 0usize;
+            let mut hovered_card_id: Option<String> = None;
             let shapes = run_headless_frame(&ctx, vec2(win_w, win_h), |ui| {
                 egui::CentralPanel::default()
-                    .frame(
-                        egui::Frame::new()
-                            .fill(theme::BG_WINDOW)
-                            .inner_margin(Margin::same(18)),
-                    )
+                    .frame(egui::Frame::new().fill(theme::BG_WINDOW))
                     .show(ui, |ui| {
                         crate::ui::discover::render_discover_view(
                             ui,
@@ -774,6 +1439,9 @@ mod tests {
                                 selected_genre: crate::models::MediaGenre::All,
                                 active_query: "",
                                 items: &items,
+                                watching_entries: &[],
+                                hero_index: &mut hero_index,
+                                hovered_card_id: &mut hovered_card_id,
                                 page: 1,
                                 total_pages: 1,
                                 is_loading: false,
@@ -791,7 +1459,7 @@ mod tests {
             let texts = collect_text_rects(&shapes);
             for (label, rect) in &texts {
                 assert!(
-                    rect.right() <= win_w - 18.0,
+                    rect.right() <= win_w - 8.0,
                     "text '{label}' clipped right at {win_w}x{win_h}: rect={rect:?}"
                 );
             }
