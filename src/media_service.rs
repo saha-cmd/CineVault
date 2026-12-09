@@ -4,6 +4,9 @@ use crate::db::{
 use crate::imdb::{round_one_decimal, ImdbClient};
 use crate::models::{AppEvent, MediaCategory, MediaItem, PaginatedResults};
 use crate::tmdb::{install_rustls_provider, TmdbClient};
+use crate::trailer_player::{
+    fetch_keyless_youtube_trailer, playable_trailer_video_id, supports_inline_trailer,
+};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::mpsc;
@@ -202,8 +205,9 @@ impl MediaService {
         }
     }
 
-    /// Always resolve `imdb_id` first, apply `imdb_ratings` dataset + OMDb details (plot, genres, runtime,
-    /// cast, Rotten Tomatoes, Metacritic), and then use TMDB solely for missing visual/streaming assets.
+    /// Always resolve `imdb_id` first, apply `imdb_ratings` dataset + OMDb + keyless IMDb JSON-LD
+    /// metadata (plot, genres, runtime, cast), optionally enrich via TMDB when configured, and
+    /// fetch keyless YouTube trailers for Movies regardless of whether any API keys are set.
     pub async fn load_details_progressive(
         &self,
         base_item: MediaItem,
@@ -245,7 +249,9 @@ impl MediaService {
             }
         }
 
-        // 2. Fetch IMDb dataset rating + OMDb full metadata (plot, runtime, genres, cast, Rotten Tomatoes)
+        hydrate_items_from_ratings_db(std::slice::from_mut(&mut current), db_path);
+
+        // 2. Primary IMDb dataset rating + OMDb (if configured) + keyless IMDb JSON-LD fallback
         let mut imdb_loaded = false;
         if !current.imdb_id.trim().is_empty() {
             if let Ok(imdb_full) = self
@@ -256,93 +262,71 @@ impl MediaService {
                 merge_imdb_details(&mut current, &imdb_full);
                 imdb_loaded = true;
             }
+
+            if current.overview.trim().is_empty()
+                || current.genres.is_empty()
+                || current.runtime <= 0
+                || current.cast.is_empty()
+            {
+                if let Some(json_ld_item) =
+                    self.imdb.fetch_imdb_json_ld_details(&current.imdb_id).await
+                {
+                    fill_missing_imdb_details(&mut current, &json_ld_item);
+                    imdb_loaded = true;
+                }
+            }
         }
 
         if imdb_loaded {
             let _ = tx.send(AppEvent::DetailsLoaded {
                 req_id,
-                is_final: !has_tmdb,
+                is_final: false,
                 result: Ok(current.clone()),
             });
             ctx.request_repaint();
-
-            if !has_tmdb {
-                return;
-            }
-        } else if !has_tmdb {
-            let _ = tx.send(AppEvent::DetailsLoaded {
-                req_id,
-                is_final: true,
-                result: Ok(current),
-            });
-            ctx.request_repaint();
-            return;
         }
 
-        // 3. Secondary TMDB enrichment (backdrops, trailers, watch providers, missing cast portraits, and metadata if OMDb not set)
-        let prefer_tv = current.media_type == "tv";
-        let tmdb_target = if current.tmdb_id > 0 {
-            Ok(Some((current.media_type.clone(), current.tmdb_id)))
-        } else if !current.imdb_id.trim().is_empty() {
-            self.tmdb
-                .find_by_imdb_id_for_type(tmdb_key, &current.imdb_id, prefer_tv)
-                .await
-                .map(|opt| opt.map(|(mtype, tid, _)| (mtype, tid)))
-        } else {
-            Ok(None)
-        };
+        // 3. Optional secondary TMDB enrichment (extra backdrops, providers, cast portraits)
+        if has_tmdb {
+            let prefer_tv = current.media_type == "tv";
+            let tmdb_target = if current.tmdb_id > 0 {
+                Ok(Some((current.media_type.clone(), current.tmdb_id)))
+            } else if !current.imdb_id.trim().is_empty() {
+                self.tmdb
+                    .find_by_imdb_id_for_type(tmdb_key, &current.imdb_id, prefer_tv)
+                    .await
+                    .map(|opt| opt.map(|(mtype, tid, _)| (mtype, tid)))
+            } else {
+                Ok(None)
+            };
 
-        match tmdb_target {
-            Ok(Some((tmdb_type, tmdb_id))) => {
-                match self.tmdb.details(tmdb_key, &tmdb_type, tmdb_id, region).await {
-                    Ok(tmdb_full) => {
-                        merge_tmdb_secondary_assets(&mut current, &tmdb_full);
-                        let _ = tx.send(AppEvent::DetailsLoaded {
-                            req_id,
-                            is_final: true,
-                            result: Ok(current),
-                        });
-                    }
-                    Err(err) => {
-                        if imdb_loaded || !current.title.is_empty() {
-                            let _ = tx.send(AppEvent::DetailsLoaded {
-                                req_id,
-                                is_final: true,
-                                result: Ok(current),
-                            });
-                        } else {
-                            let _ = tx.send(AppEvent::DetailsLoaded {
-                                req_id,
-                                is_final: true,
-                                result: Err(err),
-                            });
-                        }
-                    }
-                }
-            }
-            Ok(None) => {
-                let _ = tx.send(AppEvent::DetailsLoaded {
-                    req_id,
-                    is_final: true,
-                    result: Ok(current),
-                });
-            }
-            Err(err) => {
-                if imdb_loaded || !current.title.is_empty() {
-                    let _ = tx.send(AppEvent::DetailsLoaded {
-                        req_id,
-                        is_final: true,
-                        result: Ok(current),
-                    });
-                } else {
-                    let _ = tx.send(AppEvent::DetailsLoaded {
-                        req_id,
-                        is_final: true,
-                        result: Err(err),
-                    });
+            if let Ok(Some((tmdb_type, tmdb_id))) = tmdb_target {
+                if let Ok(tmdb_full) = self.tmdb.details(tmdb_key, &tmdb_type, tmdb_id, region).await
+                {
+                    merge_tmdb_secondary_assets(&mut current, &tmdb_full);
                 }
             }
         }
+
+        // 4. Keyless YouTube trailer lookup for Movies (runs even with zero API keys configured)
+        if supports_inline_trailer(&current) && playable_trailer_video_id(&current).is_none() {
+            if let Some(yt_url) = fetch_keyless_youtube_trailer(
+                self.imdb.http_client(),
+                &current.title,
+                &current.release_year,
+            )
+            .await
+            {
+                current.trailer_url = Some(yt_url);
+            }
+        }
+
+        // 5. Emit final enriched item (with synopsis, genres, runtime, and Movie trailer if available)
+        let _ = tx.send(AppEvent::DetailsLoaded {
+            req_id,
+            is_final: true,
+            result: Ok(current),
+        });
         ctx.request_repaint();
     }
 }
@@ -477,6 +461,38 @@ pub fn merge_imdb_details(target: &mut MediaItem, imdb: &MediaItem) {
     }
     target.is_anime = target.is_anime || imdb.is_anime;
     target.data_source = "IMDb".to_string();
+}
+
+/// Fill only missing core fields from keyless IMDb JSON-LD scraping without overwriting
+/// official dataset ratings or OMDb critic scores.
+pub fn fill_missing_imdb_details(target: &mut MediaItem, fallback: &MediaItem) {
+    if target.title.is_empty() && !fallback.title.is_empty() {
+        target.title = fallback.title.clone();
+    }
+    if target.overview.trim().is_empty() && !fallback.overview.trim().is_empty() {
+        target.overview = fallback.overview.clone();
+    }
+    if target.release_year.is_empty() && !fallback.release_year.is_empty() {
+        target.release_year = fallback.release_year.clone();
+    }
+    if target.poster_path.is_empty() && !fallback.poster_path.is_empty() {
+        target.poster_path = fallback.poster_path.clone();
+    }
+    if target.imdb_rating <= 0.0 && fallback.imdb_rating > 0.0 {
+        target.imdb_rating = fallback.imdb_rating;
+    }
+    if target.genres.is_empty() && !fallback.genres.is_empty() {
+        target.genres = fallback.genres.clone();
+    }
+    if target.runtime <= 0 && fallback.runtime > 0 {
+        target.runtime = fallback.runtime;
+    }
+    if target.cast.is_empty() && !fallback.cast.is_empty() {
+        target.cast = fallback.cast.clone();
+    }
+    if target.data_source.is_empty() {
+        target.data_source = "IMDb".to_string();
+    }
 }
 
 /// Enrich ONLY missing secondary assets from TMDB (`backdrop_path`, `trailer_url`, `watch_providers`,
@@ -832,5 +848,55 @@ mod tests {
 
         let _ = std::fs::remove_file(&tmp_db);
         });
+    }
+
+    #[test]
+    fn fill_missing_imdb_details_preserves_dataset_rating_and_fills_plot_genres_runtime() {
+        let mut base = MediaItem {
+            imdb_id: "tt33764258".to_string(),
+            tmdb_id: 0,
+            media_type: "movie".to_string(),
+            is_anime: false,
+            title: "The Odyssey".to_string(),
+            original_title: String::new(),
+            tagline: String::new(),
+            overview: String::new(),
+            release_year: "2026".to_string(),
+            poster_path: "https://m.media-amazon.com/poster.jpg".to_string(),
+            backdrop_path: String::new(),
+            imdb_rating: 8.9,
+            tmdb_rating: 0.0,
+            data_source: "IMDb".to_string(),
+            genres: Vec::new(),
+            runtime: 0,
+            total_seasons: 0,
+            total_episodes: 0,
+            cast: Vec::new(),
+            trailer_url: None,
+            watch_providers: None,
+            rotten_tomatoes: None,
+            metacritic_score: None,
+        };
+
+        let json_ld = MediaItem {
+            overview: "Epic Greek voyage.".to_string(),
+            imdb_rating: 8.4,
+            genres: vec!["Action".to_string(), "Adventure".to_string()],
+            runtime: 155,
+            cast: vec![CastMember {
+                id: 0,
+                name: "Matt Damon".to_string(),
+                character: String::new(),
+                profile_path: String::new(),
+            }],
+            ..base.clone()
+        };
+
+        fill_missing_imdb_details(&mut base, &json_ld);
+        assert_eq!(base.overview, "Epic Greek voyage.");
+        assert_eq!(base.genres, vec!["Action", "Adventure"]);
+        assert_eq!(base.runtime, 155);
+        assert_eq!(base.cast.len(), 1);
+        assert_eq!(base.imdb_rating, 8.9, "keeps official dataset rating");
     }
 }

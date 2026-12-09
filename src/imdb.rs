@@ -81,6 +81,10 @@ impl ImdbClient {
         Ok(Self { http })
     }
 
+    pub fn http_client(&self) -> &reqwest::Client {
+        &self.http
+    }
+
     /// Build IMDb suggestion endpoint URL:
     /// `https://v3.sg.media-imdb.com/suggestion/{first_char}/{encoded_query}.json`
     pub fn suggestion_url(query: &str) -> String {
@@ -484,6 +488,273 @@ impl ImdbClient {
         parse_omdb_detail_response(&val)
             .ok_or_else(|| "OMDb returned invalid or missing title details".to_string())
     }
+
+    /// Keyless fallback that scrapes `https://www.imdb.com/title/{imdb_id}/` `<script type="application/ld+json">`
+    /// for synopsis (`overview`), `genres`, `runtime` (minutes), `imdb_rating`, `poster_path`, and `cast`.
+    pub async fn fetch_imdb_json_ld_details(&self, imdb_id: &str) -> Option<MediaItem> {
+        let clean_id = imdb_id.trim();
+        if !clean_id.starts_with("tt") {
+            return None;
+        }
+        let url = format!("https://www.imdb.com/title/{clean_id}/");
+        let resp = send_with_retry(|| {
+            self.http
+                .get(&url)
+                .header(ACCEPT, "text/html,application/xhtml+xml")
+                .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        })
+        .await
+        .ok()?;
+
+        if !resp.status().is_success() {
+            return None;
+        }
+
+        let html = resp.text().await.ok()?;
+        parse_imdb_json_ld_html(&html, clean_id)
+    }
+}
+
+/// Decodes common HTML entities (`&amp;`, `&apos;`, `&#39;`, `&quot;`, `&lt;`, `&gt;`, `&nbsp;`,
+/// and numeric `&#NNN;` / `&#xHH;`) cleanly without external crates.
+pub fn unescape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let tail = &rest[amp..];
+        if let Some(semi) = tail[..tail.len().min(12)].find(';') {
+            let entity = &tail[1..semi];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" | "#39" | "#x27" | "#X27" => Some('\''),
+                "nbsp" => Some(' '),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &tail[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = &tail[1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Parses ISO-8601 duration strings such as `"PT2H35M"`, `"PT45M"`, or `"PT2H"` into minutes.
+pub fn parse_iso8601_duration_minutes(duration: &str) -> i32 {
+    let trimmed = duration.trim().to_ascii_uppercase();
+    let Some(t_idx) = trimmed.find("PT") else {
+        return 0;
+    };
+    let rest = &trimmed[t_idx + 2..];
+    let mut total_mins: i32 = 0;
+    let mut num_buf = String::new();
+    for ch in rest.chars() {
+        if ch.is_ascii_digit() {
+            num_buf.push(ch);
+        } else {
+            let n = num_buf.parse::<i32>().unwrap_or(0);
+            num_buf.clear();
+            match ch {
+                'H' => total_mins = total_mins.saturating_add(n.saturating_mul(60)),
+                'M' => total_mins = total_mins.saturating_add(n),
+                'S' => {
+                    if total_mins == 0 && n > 0 {
+                        total_mins = (n + 30) / 60;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    total_mins
+}
+
+/// Extracts a `MediaItem` from an IMDb title page's `<script type="application/ld+json">` block.
+pub fn parse_imdb_json_ld_html(html: &str, imdb_id: &str) -> Option<MediaItem> {
+    let lower = html.to_ascii_lowercase();
+    let mut search_from = 0usize;
+
+    while let Some(rel_start) = lower[search_from..].find("<script") {
+        let tag_start = search_from + rel_start;
+        let Some(rel_gt) = lower[tag_start..].find('>') else {
+            break;
+        };
+        let header = &lower[tag_start..tag_start + rel_gt + 1];
+        let body_start = tag_start + rel_gt + 1;
+        let Some(rel_close) = lower[body_start..].find("</script>") else {
+            break;
+        };
+        let body_end = body_start + rel_close;
+        search_from = body_end + "</script>".len();
+
+        if !header.contains("application/ld+json") {
+            continue;
+        }
+        let json_raw = html[body_start..body_end].trim();
+        let Ok(val) = serde_json::from_str::<Value>(json_raw) else {
+            continue;
+        };
+
+        let ld_type = val.get("@type").and_then(Value::as_str).unwrap_or("");
+        let has_media_fields = !ld_type.is_empty()
+            || val.get("description").is_some()
+            || val.get("genre").is_some()
+            || val.get("duration").is_some();
+        if !has_media_fields {
+            continue;
+        }
+
+        let media_type = if ld_type.eq_ignore_ascii_case("TVSeries")
+            || ld_type.eq_ignore_ascii_case("TVMiniSeries")
+        {
+            "tv"
+        } else {
+            "movie"
+        };
+
+        let title = val
+            .get("name")
+            .or_else(|| val.get("headline"))
+            .and_then(Value::as_str)
+            .map(unescape_html)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+
+        let overview = val
+            .get("description")
+            .and_then(Value::as_str)
+            .map(unescape_html)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+
+        let genres: Vec<String> = match val.get("genre") {
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(unescape_html)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            Some(Value::String(s)) => s
+                .split(',')
+                .map(unescape_html)
+                .map(|g| g.trim().to_string())
+                .filter(|g| !g.is_empty())
+                .collect(),
+            _ => Vec::new(),
+        };
+
+        let runtime = val
+            .get("duration")
+            .and_then(Value::as_str)
+            .map(parse_iso8601_duration_minutes)
+            .unwrap_or(0);
+
+        let imdb_rating = val
+            .get("aggregateRating")
+            .and_then(|ar| ar.get("ratingValue"))
+            .and_then(|rv| {
+                rv.as_f64()
+                    .or_else(|| rv.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+            })
+            .map(round_one_decimal)
+            .unwrap_or(0.0);
+
+        let poster_raw = match val.get("image") {
+            Some(Value::String(s)) => s.trim(),
+            Some(Value::Object(obj)) => obj.get("url").and_then(Value::as_str).unwrap_or("").trim(),
+            _ => "",
+        };
+        let poster_path = if poster_raw.is_empty() {
+            String::new()
+        } else {
+            resize_imdb_poster_url(poster_raw)
+        };
+
+        let release_year = val
+            .get("datePublished")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().chars().take(4).collect::<String>())
+            .filter(|y| y.len() == 4 && y.chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or_default();
+
+        let cast: Vec<CastMember> = match val.get("actor") {
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter_map(|a| a.get("name").and_then(Value::as_str))
+                .map(unescape_html)
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty())
+                .take(12)
+                .map(|name| CastMember {
+                    id: 0,
+                    name,
+                    character: String::new(),
+                    profile_path: String::new(),
+                })
+                .collect(),
+            Some(Value::Object(obj)) => obj
+                .get("name")
+                .and_then(Value::as_str)
+                .map(unescape_html)
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty())
+                .map(|name| {
+                    vec![CastMember {
+                        id: 0,
+                        name,
+                        character: String::new(),
+                        profile_path: String::new(),
+                    }]
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+
+        return Some(MediaItem {
+            imdb_id: imdb_id.trim().to_string(),
+            tmdb_id: 0,
+            media_type: media_type.to_string(),
+            is_anime: false,
+            title,
+            original_title: String::new(),
+            tagline: String::new(),
+            overview,
+            release_year,
+            poster_path,
+            backdrop_path: String::new(),
+            imdb_rating,
+            tmdb_rating: 0.0,
+            data_source: "IMDb".to_string(),
+            genres,
+            runtime,
+            total_seasons: 0,
+            total_episodes: 0,
+            cast,
+            trailer_url: None,
+            watch_providers: None,
+            rotten_tomatoes: None,
+            metacritic_score: None,
+        });
+    }
+
+    None
 }
 
 pub fn pick_best_suggestion_imdb_id(
@@ -1146,5 +1417,59 @@ mod tests {
         assert_eq!(item.genres, vec!["Action", "Adventure", "Sci-Fi"]);
         assert_eq!(item.cast.len(), 3);
         assert_eq!(item.cast[0].name, "Leonardo DiCaprio");
+    }
+
+    #[test]
+    fn parse_imdb_json_ld_html_extracts_overview_genres_iso_runtime_and_cast() {
+        assert_eq!(parse_iso8601_duration_minutes("PT2H35M"), 155);
+        assert_eq!(parse_iso8601_duration_minutes("PT45M"), 45);
+        assert_eq!(parse_iso8601_duration_minutes("PT2H"), 120);
+        assert_eq!(parse_iso8601_duration_minutes(""), 0);
+
+        let html = r#"
+            <!DOCTYPE html>
+            <html>
+            <head>
+                <script type="application/ld+json">{
+                    "@context": "https://schema.org",
+                    "@type": "Movie",
+                    "name": "The Odyssey",
+                    "image": "https://m.media-amazon.com/images/M/ODY._V1_.jpg",
+                    "description": "Odysseus&apos; perilous journey home &amp; triumph&#39;s price.",
+                    "genre": ["Action", "Adventure", "Drama"],
+                    "datePublished": "2026-07-17",
+                    "duration": "PT2H35M",
+                    "aggregateRating": {
+                        "@type": "AggregateRating",
+                        "ratingValue": 8.4
+                    },
+                    "actor": [
+                        {"@type": "Person", "name": "Matt Damon"},
+                        {"@type": "Person", "name": "Tom Holland"}
+                    ]
+                }</script>
+            </head>
+            <body></body>
+            </html>
+        "#;
+
+        let parsed = parse_imdb_json_ld_html(html, "tt33764258").expect("should parse JSON-LD");
+        assert_eq!(parsed.imdb_id, "tt33764258");
+        assert_eq!(parsed.media_type, "movie");
+        assert_eq!(
+            parsed.overview,
+            "Odysseus' perilous journey home & triumph's price."
+        );
+        assert_eq!(parsed.genres, vec!["Action", "Adventure", "Drama"]);
+        assert_eq!(parsed.runtime, 155);
+        assert_eq!(parsed.imdb_rating, 8.4);
+        assert_eq!(parsed.release_year, "2026");
+        assert_eq!(
+            parsed.poster_path,
+            "https://m.media-amazon.com/images/M/ODY._V1_SX500.jpg"
+        );
+        assert_eq!(parsed.cast.len(), 2);
+        assert_eq!(parsed.cast[0].name, "Matt Damon");
+        assert_eq!(parsed.cast[1].name, "Tom Holland");
     }
 }

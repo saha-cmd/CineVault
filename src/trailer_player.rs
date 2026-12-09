@@ -192,6 +192,81 @@ pub fn playable_trailer_video_id(item: &crate::models::MediaItem) -> Option<Stri
         .and_then(extract_youtube_video_id)
 }
 
+fn scan_json_video_id_after(haystack: &str, marker: &str) -> Option<String> {
+    let mut rest = haystack;
+    while let Some(idx) = rest.find(marker) {
+        let after = &rest[idx + marker.len()..];
+        if after.len() >= 11 {
+            let candidate = &after[..11];
+            let closed_quote = after.as_bytes().get(11) == Some(&b'"');
+            if closed_quote && is_valid_youtube_id(candidate) {
+                return Some(candidate.to_string());
+            }
+        }
+        rest = after;
+    }
+    None
+}
+
+/// Parses YouTube search results HTML (`ytInitialData`) to extract the first valid 11-char video ID,
+/// preferring `"videoRenderer":{"videoId":"..."` entries before generic `"videoId":"..."` matches.
+pub fn extract_first_video_id_from_youtube_search_html(html: &str) -> Option<String> {
+    if let Some(id) = scan_json_video_id_after(html, "\"videoRenderer\":{\"videoId\":\"") {
+        return Some(id);
+    }
+    if let Some(vr_idx) = html.find("\"videoRenderer\":{") {
+        let mut window_end = (vr_idx + 400).min(html.len());
+        while window_end < html.len() && !html.is_char_boundary(window_end) {
+            window_end += 1;
+        }
+        if let Some(id) = scan_json_video_id_after(&html[vr_idx..window_end], "\"videoId\":\"") {
+            return Some(id);
+        }
+    }
+    scan_json_video_id_after(html, "\"videoId\":\"")
+}
+
+/// Fetches a directly playable YouTube trailer URL cleanly without any API keys by querying
+/// YouTube search results for `"{title} {year} official trailer"`.
+pub async fn fetch_keyless_youtube_trailer(
+    client: &reqwest::Client,
+    title: &str,
+    year: &str,
+) -> Option<String> {
+    if title.trim().is_empty() {
+        return None;
+    }
+    let mut tokens: Vec<&str> = title.split_whitespace().collect();
+    let trimmed_year = year.trim();
+    if !trimmed_year.is_empty() {
+        tokens.push(trimmed_year);
+    }
+    tokens.push("official");
+    tokens.push("trailer");
+    let query = tokens.join(" ");
+    let encoded_query = crate::imdb::encode_uri_component(&query);
+    let url = format!("https://www.youtube.com/results?search_query={encoded_query}");
+
+    const YT_DESKTOP_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+    let resp = crate::media_service::send_with_retry(|| {
+        client
+            .get(&url)
+            .header(reqwest::header::USER_AGENT, YT_DESKTOP_UA)
+            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+    })
+    .await
+    .ok()?;
+
+    if !resp.status().is_success() {
+        return None;
+    }
+
+    let html = resp.text().await.ok()?;
+    let video_id = extract_first_video_id_from_youtube_search_html(&html)?;
+    Some(format!("https://www.youtube.com/watch?v={video_id}"))
+}
+
 fn escape_html(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -1738,5 +1813,35 @@ mod tests {
         };
         assert_eq!(hr, 0);
         assert_eq!(cmp, -1);
+    }
+
+    #[test]
+    fn extract_first_video_id_from_youtube_search_html_parses_video_renderer_and_fallback() {
+        let html_with_renderer = r#"
+            <html><body><script>var ytInitialData = {
+                "contents": {
+                    "twoColumnSearchResultsRenderer": {
+                        "itemSectionRenderer": {
+                            "contents": [
+                                {"promotedSparklesWebRenderer":{"videoId":"bad"}},
+                                {"videoRenderer":{"videoId":"dQw4w9WgXcQ","title":{"runs":[{"text":"Official Trailer"}]}}}
+                            ]
+                        }
+                    }
+                }
+            };</script></body></html>
+        "#;
+        assert_eq!(
+            extract_first_video_id_from_youtube_search_html(html_with_renderer).as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+
+        let fallback_html = r#"{"trackingParams":"x","videoId":"too_short","videoId":"9bZkp7q19f0"}"#;
+        assert_eq!(
+            extract_first_video_id_from_youtube_search_html(fallback_html).as_deref(),
+            Some("9bZkp7q19f0")
+        );
+
+        assert_eq!(extract_first_video_id_from_youtube_search_html("no video here"), None);
     }
 }
