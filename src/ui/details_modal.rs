@@ -145,7 +145,7 @@ impl DetailsViewState {
                     in_library: false,
                     is_loading_details: true,
                     details_error: None,
-                    status: WatchStatus::PlanToWatch,
+                    status: WatchStatus::WatchLater,
                     personal_rating: 0,
                     current_season: 1,
                     current_episode: 0,
@@ -404,7 +404,7 @@ pub fn render_details_view(
         .inner_margin(Margin {
             left: 0,
             right: 0,
-            top: 12,
+            top: 8,
             bottom: 10,
         })
         .show(ui, |ui| {
@@ -1140,13 +1140,10 @@ fn draw_hero_card(
                                             RichText::new("⬆ Restore Video")
                                                 .size(12.5)
                                                 .strong()
-                                                .color(Color32::WHITE),
+                                                .color(theme::PRIMARY_TEXT),
                                         )
-                                        .fill(Color32::from_rgba_unmultiplied(30, 27, 75, 210))
-                                        .stroke(Stroke::new(
-                                            1.0,
-                                            Color32::from_rgba_unmultiplied(129, 140, 248, 128),
-                                        ))
+                                        .fill(theme::PRIMARY)
+                                        .stroke(Stroke::new(1.0, theme::PRIMARY_HOVER))
                                         .corner_radius(CornerRadius::same(16))
                                         .min_size(vec2(138.0, 32.0));
                                         if ui
@@ -1179,16 +1176,16 @@ fn draw_hero_card(
                                                 RichText::new(label)
                                                     .size(12.5)
                                                     .strong()
-                                                    .color(Color32::WHITE),
+                                                    .color(theme::PRIMARY_TEXT),
                                             )
                                             .fill(if was_tr_hov {
-                                                Color32::from_rgb(0x4F, 0x46, 0xE5)
+                                                theme::PRIMARY_HOVER
                                             } else {
-                                                Color32::from_rgb(0x5B, 0x61, 0xF6)
+                                                theme::PRIMARY
                                             })
                                             .stroke(Stroke::new(
                                                 1.0,
-                                                Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+                                                Color32::from_rgba_unmultiplied(0xF3, 0xC3, 0x68, 90),
                                             ))
                                             .corner_radius(CornerRadius::same(16))
                                             .min_size(vec2(148.0, 32.0));
@@ -1339,8 +1336,8 @@ fn draw_pip_mini_player(ctx: &egui::Context, central_clip_rect: Rect) -> (Rect, 
         .fade_in(false)
         .show(ctx, |ui| {
             egui::Frame::new()
-                .fill(Color32::from_rgb(0x0B, 0x0F, 0x17))
-                .stroke(Stroke::new(1.5, Color32::from_rgb(0x63, 0x66, 0xF1)))
+                .fill(theme::BG_WINDOW)
+                .stroke(Stroke::new(1.5, theme::PRIMARY))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(Margin::ZERO)
                 .show(ui, |ui| {
@@ -1389,8 +1386,8 @@ fn draw_pip_mini_player(ctx: &egui::Context, central_clip_rect: Rect) -> (Rect, 
                                             .strong()
                                             .color(Color32::from_rgb(0xE2, 0xE8, 0xF0)),
                                     )
-                                    .fill(Color32::from_rgb(0x1E, 0x1B, 0x4B))
-                                    .stroke(Stroke::new(1.0, Color32::from_rgb(0x63, 0x66, 0xF1)))
+                                    .fill(Color32::from_rgb(0x1C, 0x18, 0x10))
+                                    .stroke(Stroke::new(1.0, theme::PRIMARY))
                                     .corner_radius(CornerRadius::same(6))
                                     .min_size(vec2(0.0, 22.0));
                                     if ui
@@ -1623,7 +1620,7 @@ fn draw_quick_watch_tiles(
                         (
                             Color32::from_rgb(0x18, 0x1D, 0x27),
                             if active_hov {
-                                Color32::from_rgb(0xEF, 0x44, 0x44)
+                                theme::BORDER_HOVER
                             } else {
                                 Color32::from_rgb(0x2E, 0x37, 0x48)
                             },
@@ -1634,7 +1631,7 @@ fn draw_quick_watch_tiles(
                         (
                             Color32::from_rgb(0x16, 0x23, 0x3E),
                             if active_hov {
-                                Color32::from_rgb(0x60, 0xA5, 0xFA)
+                                theme::BORDER_HOVER
                             } else {
                                 Color32::from_rgb(0x25, 0x63, 0xEB)
                             },
@@ -2178,11 +2175,11 @@ fn draw_watchlist_card(
                         visuals.hovered.weak_bg_fill = Color32::from_rgb(0x1E, 0x26, 0x34);
                         visuals.hovered.bg_fill = Color32::from_rgb(0x1E, 0x26, 0x34);
                         visuals.hovered.bg_stroke =
-                            Stroke::new(1.0, Color32::from_rgb(0x63, 0x66, 0xF1));
+                            Stroke::new(1.0, theme::PRIMARY);
                         visuals.hovered.corner_radius = CornerRadius::same(10);
                         visuals.active.weak_bg_fill = Color32::from_rgb(0x1A, 0x20, 0x2C);
                         visuals.active.bg_stroke =
-                            Stroke::new(1.0, Color32::from_rgb(0x63, 0x66, 0xF1));
+                            Stroke::new(1.0, theme::PRIMARY);
                         visuals.active.corner_radius = CornerRadius::same(10);
                         egui::ComboBox::from_id_salt("details_status_combo")
                             .width(184.0)
@@ -2333,7 +2330,7 @@ fn draw_watchlist_card(
                                 .stroke(Stroke::new(
                                     1.0,
                                     if was_ep_hov && !at_cap {
-                                        Color32::from_rgb(0x63, 0x66, 0xF1)
+                                        theme::PRIMARY
                                     } else {
                                         Color32::from_rgb(0x33, 0x41, 0x55)
                                     },
@@ -2658,7 +2655,7 @@ fn draw_watchlist_card(
                 .stroke(Stroke::new(
                     1.0,
                     if was_save_hov {
-                        Color32::from_rgb(0x63, 0x66, 0xF1)
+                        theme::PRIMARY
                     } else {
                         Color32::from_rgb(0x33, 0x41, 0x55)
                     },
@@ -4600,11 +4597,11 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         let mut cache = test_image_cache();
 
-        // 1. Plan to Watch / Completed -> Last Paused At hidden
+        // 1. Watch Later / Completed -> Last Paused At hidden
         let mut state = sample_details_state();
         state.item.runtime = 155; // 02:35:00
         state.in_library = true;
-        state.status = WatchStatus::PlanToWatch;
+        state.status = WatchStatus::WatchLater;
 
         let mut ptw_out = ctx.run_ui(
             RawInput {

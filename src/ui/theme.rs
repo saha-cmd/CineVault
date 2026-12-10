@@ -1,36 +1,47 @@
 use crate::models::{MediaCategory, WatchStatus};
 use egui::{Color32, CornerRadius, Margin, Stroke, Visuals};
 
-// Dark Obsidian / Glassmorphic Showcase Palette
-pub const BG_WINDOW: Color32 = Color32::from_rgb(0x0B, 0x0E, 0x14);
-pub const BG_ELEVATED: Color32 = Color32::from_rgb(0x16, 0x1B, 0x24);
+// Noir Gold / Dark Obsidian Showcase Palette
+pub const BG_WINDOW: Color32 = Color32::from_rgb(0x08, 0x0A, 0x0F);
+pub const BG_ELEVATED: Color32 = Color32::from_rgb(0x12, 0x15, 0x1D);
 pub const BG_PANEL: Color32 = BG_ELEVATED;
-pub const BG_CARD: Color32 = Color32::from_rgb(0x16, 0x1B, 0x24);
-pub const BG_CARD_HOVER: Color32 = Color32::from_rgb(0x1C, 0x22, 0x2F);
-pub const BG_CW_CARD: Color32 = Color32::from_rgb(0x1A, 0x1F, 0x29);
-pub const BG_CW_CARD_HOVER: Color32 = Color32::from_rgb(0x21, 0x28, 0x36);
-pub const BG_INPUT: Color32 = Color32::from_rgb(0x0F, 0x14, 0x1D);
+pub const BG_CARD: Color32 = Color32::from_rgb(0x12, 0x15, 0x1D);
+pub const BG_CARD_HOVER: Color32 = Color32::from_rgb(0x19, 0x1D, 0x28);
+pub const BG_CW_CARD: Color32 = Color32::from_rgb(0x14, 0x18, 0x22);
+pub const BG_CW_CARD_HOVER: Color32 = Color32::from_rgb(0x1C, 0x21, 0x2E);
+pub const BG_INPUT: Color32 = Color32::from_rgb(0x0C, 0x0F, 0x16);
 
-// Frosted / Hairline Surfaces & Borders (exact alpha values)
-pub const FROST_GLASS_FILL: Color32 = Color32::from_rgba_premultiplied(34, 34, 34, 34);
-pub const FROST_GLASS_STROKE: Color32 = Color32::from_rgba_premultiplied(52, 52, 52, 52);
-pub const FROST_CTRL_STROKE: Color32 = Color32::from_rgba_premultiplied(50, 50, 50, 50);
-pub const KEYCAP_FILL: Color32 = Color32::from_rgba_premultiplied(24, 24, 24, 24);
+// Liquid Glass / Frosted Obsidian Glassmorphism Constants
+pub const FROST_GLASS_FILL: Color32 = Color32::from_rgba_premultiplied(5, 7, 9, 88);
+pub const FROST_GLASS_FILL_HOVER: Color32 = Color32::from_rgba_premultiplied(10, 13, 19, 118);
+pub const FROST_GLASS_STROKE: Color32 = Color32::from_rgba_premultiplied(42, 42, 42, 42);
+#[allow(dead_code)]
+pub const FROST_CTRL_STROKE: Color32 = Color32::from_rgba_premultiplied(40, 40, 40, 40);
+pub const FROST_RIM_TOP: Color32 = Color32::from_rgba_premultiplied(74, 74, 74, 74);
+pub const FROST_SHEEN_TOP: Color32 = Color32::from_rgba_premultiplied(22, 22, 22, 22);
+pub const FROST_SHEEN_BOTTOM: Color32 = Color32::from_rgba_premultiplied(13, 10, 4, 14);
+pub const FROST_ACTIVE_PILL_FILL: Color32 = Color32::from_rgba_premultiplied(38, 29, 12, 42);
+pub const FROST_ACTIVE_PILL_STROKE: Color32 = Color32::from_rgba_premultiplied(133, 107, 57, 140);
+pub const KEYCAP_FILL: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18);
 pub const HERO_SECONDARY_FILL: Color32 = Color32::from_rgba_premultiplied(22, 27, 37, 200);
 pub const HERO_SECONDARY_STROKE: Color32 = Color32::from_rgba_premultiplied(45, 45, 45, 45);
 pub const RATING_PILL_FILL: Color32 = Color32::from_rgba_premultiplied(13, 17, 24, 215);
-pub const RATING_PILL_STROKE: Color32 = Color32::from_rgba_premultiplied(28, 28, 28, 28);
+pub const RATING_PILL_STROKE: Color32 = Color32::from_rgba_premultiplied(50, 38, 16, 55);
 
-pub const BORDER_CARD: Color32 = Color32::from_rgb(0x23, 0x2A, 0x38);
-pub const BORDER_CW_CARD: Color32 = Color32::from_rgb(0x2A, 0x32, 0x41);
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x23, 0x2A, 0x38);
-pub const BORDER_HOVER: Color32 = Color32::from_rgb(0x58, 0x65, 0xF2);
+pub const BORDER_CARD: Color32 = Color32::from_rgb(0x23, 0x26, 0x31);
+pub const BORDER_CW_CARD: Color32 = Color32::from_rgb(0x29, 0x2D, 0x3A);
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x23, 0x26, 0x31);
+pub const BORDER_HOVER: Color32 = Color32::from_rgb(0xE8, 0xB0, 0x4B);
 
-// Brand & Semantic Accents
-pub const PRIMARY: Color32 = Color32::from_rgb(0x58, 0x65, 0xF2);
-pub const PRIMARY_HOVER: Color32 = Color32::from_rgb(0x4F, 0x46, 0xE5);
-pub const INDIGO_PROGRESS: Color32 = Color32::from_rgb(0x63, 0x66, 0xF1);
-pub const GOLD_RATING: Color32 = Color32::from_rgb(0xFB, 0xBF, 0x24);
+// Brand & Semantic Accents (Noir Gold)
+pub const PRIMARY: Color32 = Color32::from_rgb(0xE8, 0xB0, 0x4B);
+pub const PRIMARY_HOVER: Color32 = Color32::from_rgb(0xF3, 0xC3, 0x68);
+pub const PRIMARY_TEXT: Color32 = Color32::from_rgb(0x0B, 0x0D, 0x12);
+#[allow(dead_code)]
+pub const GOLD_GLOW_SOFT: Color32 = Color32::from_rgba_premultiplied(31, 23, 10, 34);
+pub const GOLD_BORDER_SUBTLE: Color32 = Color32::from_rgba_premultiplied(71, 54, 23, 78);
+pub const INDIGO_PROGRESS: Color32 = Color32::from_rgb(0xE8, 0xB0, 0x4B);
+pub const GOLD_RATING: Color32 = Color32::from_rgb(0xF5, 0xC4, 0x51);
 
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF8, 0xFA, 0xFC);
 pub const TEXT_NAV_INACTIVE: Color32 = Color32::from_rgb(0xE2, 0xE8, 0xF0);
@@ -84,12 +95,12 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.widgets.active.bg_fill = PRIMARY;
     visuals.widgets.active.weak_bg_fill = PRIMARY;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0, PRIMARY_HOVER);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, PRIMARY_TEXT);
     visuals.widgets.active.corner_radius = CornerRadius::same(8);
 
-    visuals.selection.bg_fill = PRIMARY.linear_multiply(0.35);
+    visuals.selection.bg_fill = PRIMARY.linear_multiply(0.28);
     visuals.selection.stroke = Stroke::new(1.0, PRIMARY);
-    visuals.hyperlink_color = Color32::from_rgb(0x81, 0x8C, 0xF8);
+    visuals.hyperlink_color = Color32::from_rgb(0xF3, 0xC3, 0x68);
 
     ctx.set_visuals(visuals);
 
@@ -109,12 +120,12 @@ pub fn category_badge_colors(cat: MediaCategory) -> (Color32, Color32, &'static 
     }
 }
 
+#[allow(dead_code)]
 pub fn status_accent(status: WatchStatus) -> Color32 {
     match status {
         WatchStatus::Watching => Color32::from_rgb(0x86, 0xEF, 0xAC),
         WatchStatus::Completed => Color32::from_rgb(0x5E, 0xEA, 0xD4),
-        WatchStatus::PlanToWatch => Color32::from_rgb(0x93, 0xC5, 0xFD),
-        WatchStatus::WatchLater => Color32::from_rgb(0xFC, 0xD3, 0x4D),
+        WatchStatus::WatchLater => Color32::from_rgb(0x7D, 0xD3, 0xFC),
         WatchStatus::OnHold => Color32::from_rgb(0xFD, 0xBA, 0x74),
         WatchStatus::Dropped => Color32::from_rgb(0xFC, 0xA5, 0xA5),
     }
@@ -128,20 +139,15 @@ pub fn status_pill_colors(status: WatchStatus) -> (Color32, Color32, Color32) {
             Color32::from_rgb(0x2F, 0x67, 0x57),
             Color32::from_rgb(0x86, 0xEF, 0xAC),
         ),
-        WatchStatus::PlanToWatch => (
-            Color32::from_rgb(0x2A, 0x42, 0x60),
-            Color32::from_rgb(0x37, 0x56, 0x7D),
-            Color32::from_rgb(0x93, 0xC5, 0xFD),
-        ),
         WatchStatus::Completed => (
             Color32::from_rgb(0x19, 0x3E, 0x37),
             Color32::from_rgb(0x27, 0x5B, 0x51),
             Color32::from_rgb(0x5E, 0xEA, 0xD4),
         ),
         WatchStatus::WatchLater => (
-            Color32::from_rgb(0x3B, 0x2D, 0x16),
-            Color32::from_rgb(0x5A, 0x44, 0x21),
-            Color32::from_rgb(0xFC, 0xD3, 0x4D),
+            Color32::from_rgb(0x1E, 0x33, 0x4D),
+            Color32::from_rgb(0x2E, 0x4F, 0x75),
+            Color32::from_rgb(0x7D, 0xD3, 0xFC),
         ),
         WatchStatus::OnHold => (
             Color32::from_rgb(0x3E, 0x26, 0x17),
@@ -178,7 +184,7 @@ pub fn pill_button(
 ) -> egui::Response {
     let fill = if selected { PRIMARY } else { BG_ELEVATED };
     let stroke_col = if selected { BORDER_HOVER } else { BORDER_SUBTLE };
-    let text_col = if selected { Color32::WHITE } else { TEXT_MUTED };
+    let text_col = if selected { PRIMARY_TEXT } else { TEXT_MUTED };
 
     let btn = egui::Button::new(
         egui::RichText::new(label)
@@ -191,6 +197,152 @@ pub fn pill_button(
     .corner_radius(CornerRadius::same(16));
 
     ui.add(btn)
+}
+
+fn lerp_color32(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    Color32::from_rgba_premultiplied(
+        (a.r() as f32 * inv + b.r() as f32 * t).round() as u8,
+        (a.g() as f32 * inv + b.g() as f32 * t).round() as u8,
+        (a.b() as f32 * inv + b.b() as f32 * t).round() as u8,
+        (a.a() as f32 * inv + b.a() as f32 * t).round() as u8,
+    )
+}
+
+pub fn liquid_glass_shapes(
+    rect: egui::Rect,
+    rounding: CornerRadius,
+    hovered: bool,
+    gold_focus: bool,
+) -> Vec<egui::Shape> {
+    if rect.width() <= 1.0 || rect.height() <= 1.0 {
+        return Vec::new();
+    }
+
+    let mut shapes = Vec::with_capacity(5);
+
+    // 1. Soft rounded drop shadow
+    let shadow = egui::epaint::Shadow {
+        offset: [0, 4],
+        blur: 14,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(0, 0, 0, 72),
+    };
+    shapes.push(egui::Shape::Rect(shadow.as_shape(rect, rounding)));
+
+    // 2. Translucent base fill
+    let base_fill = if hovered {
+        FROST_GLASS_FILL_HOVER
+    } else {
+        FROST_GLASS_FILL
+    };
+    shapes.push(egui::Shape::rect_filled(rect, rounding, base_fill));
+
+    // 3. Rounded-contour vertical specular sheen mesh (follows exact CornerRadius perimeter)
+    let h = rect.height();
+    let r = (rounding.nw as f32)
+        .min(rect.width() * 0.5)
+        .min(h * 0.5);
+    if h > 2.0 && rect.width() > 2.0 {
+        let mid_col = Color32::from_rgba_unmultiplied(255, 255, 255, 5);
+        let mut ys = Vec::with_capacity(17);
+        if r > 0.5 {
+            for i in 0..=6 {
+                ys.push(rect.top() + r * (i as f32 / 6.0));
+            }
+            ys.push(rect.top() + h * 0.52);
+            for i in 0..=6 {
+                ys.push(rect.bottom() - r + r * (i as f32 / 6.0));
+            }
+        } else {
+            ys.push(rect.top());
+            ys.push(rect.top() + h * 0.52);
+            ys.push(rect.bottom());
+        }
+        ys.sort_by(|a, b| a.total_cmp(b));
+        ys.dedup_by(|a, b| (*a - *b).abs() < 0.15);
+
+        let mut mesh = egui::epaint::Mesh::default();
+        let mut row_count = 0_u32;
+        for y in ys {
+            let d_top = y - rect.top();
+            let d_bot = rect.bottom() - y;
+            let dx = if r > 0.5 && d_top < r {
+                let dy = r - d_top;
+                r - (r * r - dy * dy).max(0.0).sqrt()
+            } else if r > 0.5 && d_bot < r {
+                let dy = r - d_bot;
+                r - (r * r - dy * dy).max(0.0).sqrt()
+            } else {
+                0.0
+            };
+            let lx = rect.left() + dx;
+            let rx = rect.right() - dx;
+            if rx <= lx + 0.2 {
+                continue;
+            }
+            let t = ((y - rect.top()) / h).clamp(0.0, 1.0);
+            let col = if t <= 0.52 {
+                lerp_color32(FROST_SHEEN_TOP, mid_col, t / 0.52)
+            } else {
+                lerp_color32(mid_col, FROST_SHEEN_BOTTOM, (t - 0.52) / 0.48)
+            };
+            mesh.colored_vertex(egui::Pos2::new(lx, y), col);
+            mesh.colored_vertex(egui::Pos2::new(rx, y), col);
+            if row_count > 0 {
+                let base = (row_count - 1) * 2;
+                mesh.add_triangle(base, base + 1, base + 2);
+                mesh.add_triangle(base + 1, base + 3, base + 2);
+            }
+            row_count += 1;
+        }
+        if row_count >= 2 {
+            shapes.push(egui::Shape::mesh(mesh));
+        }
+    }
+
+    // 4. 1.0px outer glass border
+    let border_col = if gold_focus {
+        Color32::from_rgba_unmultiplied(232, 176, 75, 145)
+    } else if hovered {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 74)
+    } else {
+        FROST_GLASS_STROKE
+    };
+    shapes.push(egui::Shape::rect_stroke(
+        rect,
+        rounding,
+        Stroke::new(1.0, border_col),
+        egui::StrokeKind::Inside,
+    ));
+
+    // 5. Delicate 1.0px horizontal specular rim line inset safely inside curved top edge
+    let rim_inset = r.max(1.0).min(rect.width() * 0.45);
+    let rim_y = rect.top() + 1.0;
+    if rect.right() - rim_inset > rect.left() + rim_inset {
+        shapes.push(egui::Shape::line_segment(
+            [
+                egui::Pos2::new(rect.left() + rim_inset, rim_y),
+                egui::Pos2::new(rect.right() - rim_inset, rim_y),
+            ],
+            Stroke::new(1.0, FROST_RIM_TOP),
+        ));
+    }
+
+    shapes
+}
+
+pub fn paint_liquid_glass_panel(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    rounding: CornerRadius,
+    hovered: bool,
+    gold_focus: bool,
+) {
+    for shape in liquid_glass_shapes(rect, rounding, hovered, gold_focus) {
+        painter.add(shape);
+    }
 }
 
 pub fn ease_out_cubic(t: f32) -> f32 {

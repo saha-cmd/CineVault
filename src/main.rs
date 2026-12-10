@@ -18,8 +18,11 @@ fn main() {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("CineVault")
+            .with_decorations(false)
+            .with_maximized(true)
             .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([1024.0, 680.0]),
+        persist_window: false,
         ..Default::default()
     };
 

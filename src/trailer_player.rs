@@ -445,7 +445,7 @@ pub fn build_embed_html_with_stage(
     padding: 0;
     width: 100%;
     height: 100%;
-    background: #0B0F17;
+    background: #080A0F;
     overflow: hidden;
     user-select: none;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -457,7 +457,7 @@ pub fn build_embed_html_with_stage(
     border-radius: 14px;
     overflow: hidden;
     border: 1px solid #252E3D;
-    background: #0B0F17;
+    background: #080A0F;
   }}
   #hero-stage.mode-pip {{
     border-radius: 0;
@@ -507,7 +507,7 @@ pub fn build_embed_html_with_stage(
   #video-veil {{
     position: absolute;
     inset: 0;
-    background: #0B0F17;
+    background: #080A0F;
     pointer-events: none;
     opacity: 1;
     transition: opacity 180ms ease;
@@ -518,7 +518,7 @@ pub fn build_embed_html_with_stage(
     inset: 0;
     z-index: 3;
     pointer-events: none;
-    background: linear-gradient(90deg, rgba(11,15,23,0.92) 0%, rgba(11,15,23,0.78) 42%, rgba(11,15,23,0.26) 68%, rgba(11,15,23,0.12) 100%);
+    background: linear-gradient(90deg, rgba(8,10,15,0.92) 0%, rgba(8,10,15,0.78) 42%, rgba(8,10,15,0.26) 68%, rgba(8,10,15,0.12) 100%);
   }}
   #hero-stage.mode-pip #scrim-layer,
   #hero-stage.mode-pip #hud-layer,
@@ -591,7 +591,7 @@ pub fn build_embed_html_with_stage(
   .tagline {{
     font-size: 14px;
     font-style: italic;
-    color: #A5B4FC;
+    color: #E8C988;
     margin-bottom: 8px;
   }}
   .meta-row {{
@@ -694,13 +694,13 @@ pub fn build_embed_html_with_stage(
     pointer-events: none;
   }}
   .icon-ctrl.is-muted {{
-    background: rgba(99, 102, 241, 0.25);
-    border-color: rgba(129, 140, 248, 0.48);
-    color: #E0E7FF;
+    background: rgba(232, 176, 75, 0.24);
+    border-color: rgba(232, 176, 75, 0.58);
+    color: #FDE68A;
   }}
   .icon-ctrl.is-muted:hover {{
-    background: rgba(99, 102, 241, 0.36);
-    border-color: rgba(165, 180, 252, 0.65);
+    background: rgba(232, 176, 75, 0.36);
+    border-color: rgba(243, 195, 104, 0.72);
     color: #FFFFFF;
   }}
   .icon-ctrl.hide-ctrl:hover {{
@@ -718,7 +718,7 @@ pub fn build_embed_html_with_stage(
     gap: 10px;
     padding: 5px 10px;
     border-radius: 8px;
-    background: rgba(11, 15, 23, 0.68);
+    background: rgba(8, 10, 15, 0.68);
     backdrop-filter: blur(10px);
     -webkit-backdrop-filter: blur(10px);
     border: 1px solid rgba(148, 163, 184, 0.22);
@@ -735,7 +735,7 @@ pub fn build_embed_html_with_stage(
   .scrub-fill {{
     height: 100%;
     width: 0%;
-    background: #EF4444;
+    background: linear-gradient(90deg, #D99B26 0%, #F3C368 100%);
     border-radius: 999px;
   }}
   .time-readout {{
@@ -754,7 +754,7 @@ pub fn build_embed_html_with_stage(
     gap: 8px;
     padding: 5px 8px;
     border-radius: 8px;
-    background: rgba(11, 15, 23, 0.78);
+    background: rgba(8, 10, 15, 0.78);
     backdrop-filter: blur(8px);
     opacity: 0;
     transition: opacity 0.16s ease;
@@ -797,8 +797,8 @@ pub fn build_embed_html_with_stage(
     transition: background 140ms ease, border-color 140ms ease, color 140ms ease, transform 140ms ease;
   }}
   #btn-fullscreen:hover {{
-    background: rgba(99, 102, 241, 0.32);
-    border-color: #818CF8;
+    background: rgba(232, 176, 75, 0.26);
+    border-color: #E8B04B;
     color: #FFFFFF;
     transform: translateY(-1px);
   }}
@@ -832,8 +832,8 @@ pub fn build_embed_html_with_stage(
     opacity: 1;
   }}
   #btn-exit-fullscreen:hover {{
-    background: rgba(99, 102, 241, 0.36);
-    border-color: #818CF8;
+    background: rgba(232, 176, 75, 0.26);
+    border-color: #E8B04B;
     color: #FFFFFF;
   }}
   #fullscreen-controls {{
@@ -847,7 +847,7 @@ pub fn build_embed_html_with_stage(
     gap: 12px;
     padding: 8px 14px;
     border-radius: 12px;
-    background: rgba(11, 15, 23, 0.78);
+    background: rgba(8, 10, 15, 0.78);
     border: 1px solid rgba(148, 163, 184, 0.24);
     backdrop-filter: blur(10px);
     -webkit-backdrop-filter: blur(10px);
@@ -1525,7 +1525,7 @@ impl InlineTrailerPlayer {
 
         let webview = wry::WebViewBuilder::new_with_web_context(&mut web_context)
             .with_url(&embed_url)
-            .with_background_color((11, 15, 23, 255))
+            .with_background_color((8, 10, 15, 255))
             .with_bounds(to_wry_rect(safe_rect, pixels_per_point))
             .with_visible(false)
             .with_ipc_handler(move |req| {
@@ -1920,8 +1920,8 @@ mod tests {
         assert!(response.contains("Whalefall"));
         assert!(response.contains("One breath away."));
         assert!(response.contains("window.setStageMode"));
-        assert!(response.contains("linear-gradient(90deg, rgba(11,15,23,0.92)"));
-        assert!(response.contains("background: #0B0F17;"));
+        assert!(response.contains("linear-gradient(90deg, rgba(8,10,15,0.92)"));
+        assert!(response.contains("background: #080A0F;"));
         assert!(response.contains("requestAnimationFrame(() => requestAnimationFrame(() => postIpc('ready')))"));
         assert!(response.contains(".icon-ctrl"));
         assert!(response.contains("border-radius: 50%"));

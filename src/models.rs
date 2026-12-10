@@ -4,16 +4,14 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Default)]
 pub enum WatchStatus {
     #[serde(rename = "Watching")]
     Watching,
     #[serde(rename = "Completed")]
     Completed,
-    #[serde(rename = "Plan to Watch")]
-    #[default]
-    PlanToWatch,
     #[serde(rename = "Watch Later")]
+    #[default]
     WatchLater,
     #[serde(rename = "On Hold")]
     OnHold,
@@ -22,10 +20,9 @@ pub enum WatchStatus {
 }
 
 impl WatchStatus {
-    pub const ALL: [WatchStatus; 6] = [
+    pub const ALL: [WatchStatus; 5] = [
         WatchStatus::Watching,
         WatchStatus::Completed,
-        WatchStatus::PlanToWatch,
         WatchStatus::WatchLater,
         WatchStatus::OnHold,
         WatchStatus::Dropped,
@@ -35,7 +32,6 @@ impl WatchStatus {
         match self {
             WatchStatus::Watching => "Watching",
             WatchStatus::Completed => "Completed",
-            WatchStatus::PlanToWatch => "Plan to Watch",
             WatchStatus::WatchLater => "Watch Later",
             WatchStatus::OnHold => "On Hold",
             WatchStatus::Dropped => "Dropped",
@@ -43,15 +39,34 @@ impl WatchStatus {
     }
 
     pub fn from_str_lossy(s: &str) -> Self {
-        match s.trim() {
-            "Watching" => WatchStatus::Watching,
-            "Completed" => WatchStatus::Completed,
-            "Plan to Watch" => WatchStatus::PlanToWatch,
-            "Watch Later" => WatchStatus::WatchLater,
-            "On Hold" => WatchStatus::OnHold,
-            "Dropped" => WatchStatus::Dropped,
-            _ => WatchStatus::PlanToWatch,
+        s.parse::<WatchStatus>().unwrap_or(WatchStatus::WatchLater)
+    }
+}
+
+impl std::str::FromStr for WatchStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "watching" => Ok(WatchStatus::Watching),
+            "completed" => Ok(WatchStatus::Completed),
+            "watch later" | "watchlater" | "plan to watch" | "plantowatch" => {
+                Ok(WatchStatus::WatchLater)
+            }
+            "on hold" | "onhold" => Ok(WatchStatus::OnHold),
+            "dropped" => Ok(WatchStatus::Dropped),
+            _ => Err(format!("Unknown WatchStatus: '{s}'")),
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for WatchStatus {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        Ok(WatchStatus::from_str_lossy(&s))
     }
 }
 
@@ -900,5 +915,22 @@ mod tests {
         assert!(MediaGenre::Animation.matches_item(&anime_item));
         assert!(MediaGenre::Fantasy.matches_item(&anime_item));
         assert!(!MediaGenre::Horror.matches_item(&anime_item));
+    }
+
+    #[test]
+    fn watch_status_maps_legacy_plan_to_watch_to_watch_later() {
+        assert_eq!(WatchStatus::ALL.len(), 5);
+        assert_eq!(WatchStatus::default(), WatchStatus::WatchLater);
+
+        assert_eq!("Plan to Watch".parse::<WatchStatus>(), Ok(WatchStatus::WatchLater));
+        assert_eq!("plan to watch".parse::<WatchStatus>(), Ok(WatchStatus::WatchLater));
+        assert_eq!("plantowatch".parse::<WatchStatus>(), Ok(WatchStatus::WatchLater));
+        assert_eq!(
+            WatchStatus::from_str_lossy("Plan to Watch"),
+            WatchStatus::WatchLater
+        );
+
+        let parsed: WatchStatus = serde_json::from_str("\"Plan to Watch\"").unwrap();
+        assert_eq!(parsed, WatchStatus::WatchLater);
     }
 }

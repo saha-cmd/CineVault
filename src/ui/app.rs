@@ -7,6 +7,7 @@ use crate::models::{
     format_timestamp, AppEvent, LibraryEntry, LibrarySort, MediaCategory, MediaGenre, MediaItem,
     WatchStatus,
 };
+use crate::ui::boot_splash::{self, eval_boot_frame, BootConfig};
 use crate::ui::details_modal::{
     render_details_view, DetailsViewAction, DetailsViewState,
 };
@@ -95,6 +96,8 @@ pub struct CineVaultApp {
     // Bottom status feedback
     toast: Option<StatusToast>,
     initial_load_started: bool,
+    boot_started_at: Option<Instant>,
+    boot_config: BootConfig,
 
     // In-app updater
     update_status: UpdateStatus,
@@ -208,6 +211,8 @@ impl CineVaultApp {
             settings_modal: None,
             toast: None,
             initial_load_started: false,
+            boot_started_at: Some(Instant::now()),
+            boot_config: BootConfig::default(),
             update_status: UpdateStatus::Idle,
             last_update_check: None,
             is_portable: updater::is_portable_mode(),
@@ -661,6 +666,7 @@ impl CineVaultApp {
                                 self.discover_items = paginated.items;
                             }
                             self.maybe_auto_top_up_discover(ctx);
+                            self.maybe_enrich_spotlight_hero(ctx);
                         }
                         Err(err) => {
                             self.discover_error = Some(err);
@@ -854,6 +860,7 @@ impl CineVaultApp {
                                 self.refresh_library();
                                 self.sync_active_details_from_db();
                                 self.maybe_auto_top_up_discover(ctx);
+                                self.maybe_enrich_spotlight_hero(ctx);
                             }
                             if manual || summary.pulled_updates > 0 || summary.applied_deletes > 0 {
                                 self.set_toast("Google Drive synced", false);
@@ -999,15 +1006,32 @@ impl CineVaultApp {
         status: WatchStatus,
     ) {
         if let Some(ref db) = self.db {
+            let already_saved = self.library_status_index.get_for_item(item).is_some();
             match db.upsert_from_media_item(item, status) {
                 Ok(_) => {
                     self.refresh_library();
                     self.maybe_auto_top_up_discover(ctx);
                     self.schedule_google_drive_sync(ctx);
-                    self.set_toast(
-                        format!("Added '{}' as {}", item.title, status.as_str()),
-                        false,
-                    );
+                    let msg = if already_saved {
+                        format!("Updated '{}' to {}", item.title, status.as_str())
+                    } else {
+                        format!("Added '{}' as {}", item.title, status.as_str())
+                    };
+                    self.set_toast(msg, false);
+                }
+                Err(e) => self.set_toast(e, true),
+            }
+        }
+    }
+
+    fn handle_remove_discover_item(&mut self, ctx: &egui::Context, item: &MediaItem) {
+        if let Some(ref db) = self.db {
+            match db.remove_entry_by_identity(&item.imdb_id, item.tmdb_id, &item.media_type) {
+                Ok(_) => {
+                    self.refresh_library();
+                    self.maybe_auto_top_up_discover(ctx);
+                    self.schedule_google_drive_sync(ctx);
+                    self.set_toast(format!("Removed '{}' from library.", item.title), false);
                 }
                 Err(e) => self.set_toast(e, true),
             }
@@ -1047,33 +1071,327 @@ impl CineVaultApp {
             .discover_items
             .iter()
             .filter(|it| !self.library_status_index.is_completed(it))
+            .take(5)
             .collect();
         if visible.is_empty() {
             return;
         }
+        let any_missing_backdrop = visible.iter().any(|it| it.backdrop_path.trim().is_empty());
         let idx = self.hero_index.min(visible.len().saturating_sub(1));
-        let hero = visible[idx].clone();
-        let key = hero.unique_key();
-        if (!hero.overview.trim().is_empty() && !hero.backdrop_path.trim().is_empty())
-            || self.spotlight_enriched_keys.contains(&key)
-        {
-            return;
+        let mut target_indices = vec![idx];
+        if visible.len() > 1 && any_missing_backdrop {
+            target_indices.push((idx + 1) % visible.len());
         }
 
-        self.spotlight_enriched_keys.insert(key);
         let tmdb_key = self.config.tmdb_api_key.clone();
         let omdb_key = self.config.omdb_api_key.clone();
         let db_path = self.config.db_path.clone();
-        let tx = self.tx.clone();
-        let ctx_clone = ctx.clone();
 
-        self.runtime.spawn(async move {
-            let enriched = service
-                .enrich_spotlight_item(hero, &tmdb_key, &omdb_key, &db_path)
-                .await;
-            let _ = tx.send(AppEvent::SpotlightEnriched { item: enriched });
-            ctx_clone.request_repaint();
+        for target_idx in target_indices {
+            let hero = visible[target_idx].clone();
+            let key = hero.unique_key();
+            if (!hero.overview.trim().is_empty() && !hero.backdrop_path.trim().is_empty())
+                || self.spotlight_enriched_keys.contains(&key)
+            {
+                continue;
+            }
+
+            self.spotlight_enriched_keys.insert(key);
+            let service_clone = service.clone();
+            let tmdb_key = tmdb_key.clone();
+            let omdb_key = omdb_key.clone();
+            let db_path = db_path.clone();
+            let tx = self.tx.clone();
+            let ctx_clone = ctx.clone();
+
+            self.runtime.spawn(async move {
+                let enriched = service_clone
+                    .enrich_spotlight_item(hero, &tmdb_key, &omdb_key, &db_path)
+                    .await;
+                let _ = tx.send(AppEvent::SpotlightEnriched { item: enriched });
+                ctx_clone.request_repaint();
+            });
+        }
+    }
+
+    fn render_brand_wordmark(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) -> egui::Response {
+        let mut brand_job = egui::text::LayoutJob::default();
+        brand_job.append(
+            "Cine",
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::new(22.0, egui::FontFamily::Proportional),
+                color: theme::TEXT_PRIMARY,
+                ..Default::default()
+            },
+        );
+        brand_job.append(
+            "Vault",
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::new(22.0, egui::FontFamily::Proportional),
+                color: theme::PRIMARY,
+                ..Default::default()
+            },
+        );
+        let brand_resp = ui
+            .add(
+                egui::Label::new(brand_job)
+                    .selectable(false)
+                    .sense(Sense::click()),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if brand_resp.clicked() {
+            self.close_active_details();
+            self.select_discover_category(ctx, MediaCategory::All);
+        }
+        brand_resp
+    }
+
+    fn render_window_controls(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) -> Rect {
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let container_resp = ui.allocate_ui_with_layout(
+            vec2(117.0, 32.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+
+                // Subtle 1.0px vertical glass divider (height 22.0px)
+                let (div_rect, _) = ui.allocate_exact_size(vec2(1.0, 22.0), Sense::hover());
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(div_rect.center().x, div_rect.top()),
+                        Pos2::new(div_rect.center().x, div_rect.bottom()),
+                    ],
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
+                );
+                ui.add_space(2.0);
+
+                let rounding = CornerRadius::same(10);
+
+                // 1. Minimize
+                let (min_rect, min_resp) =
+                    ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
+                let min_hov = min_resp.hovered();
+                theme::paint_liquid_glass_panel(ui.painter(), min_rect, rounding, min_hov, false);
+                let min_fg = if min_hov {
+                    Color32::WHITE
+                } else {
+                    Color32::from_rgb(0xE2, 0xE8, 0xF0)
+                };
+                let mc = min_rect.center();
+                ui.painter().line_segment(
+                    [Pos2::new(mc.x - 5.0, mc.y), Pos2::new(mc.x + 5.0, mc.y)],
+                    Stroke::new(1.5, min_fg),
+                );
+                let min_resp = min_resp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Minimize");
+                if min_resp.clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+
+                // 2. Maximize / Restore
+                let (max_rect, max_resp) =
+                    ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
+                let max_hov = max_resp.hovered();
+                theme::paint_liquid_glass_panel(ui.painter(), max_rect, rounding, max_hov, false);
+                let max_fg = if max_hov {
+                    Color32::WHITE
+                } else {
+                    Color32::from_rgb(0xE2, 0xE8, 0xF0)
+                };
+                let xc = max_rect.center();
+                if is_maximized {
+                    let front = Rect::from_center_size(xc + vec2(-1.4, 1.4), vec2(7.5, 7.5));
+                    let back = Rect::from_center_size(xc + vec2(1.4, -1.4), vec2(7.5, 7.5));
+                    ui.painter().rect_stroke(
+                        front,
+                        CornerRadius::same(1),
+                        Stroke::new(1.3, max_fg),
+                        egui::StrokeKind::Middle,
+                    );
+                    ui.painter().add(egui::Shape::line(
+                        vec![
+                            Pos2::new(back.left(), front.top()),
+                            back.left_top(),
+                            back.right_top(),
+                            back.right_bottom(),
+                            Pos2::new(front.right(), back.bottom()),
+                        ],
+                        Stroke::new(1.3, max_fg),
+                    ));
+                } else {
+                    ui.painter().rect_stroke(
+                        Rect::from_center_size(xc, vec2(9.5, 9.5)),
+                        CornerRadius::same(1),
+                        Stroke::new(1.4, max_fg),
+                        egui::StrokeKind::Middle,
+                    );
+                }
+                let max_resp = max_resp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(if is_maximized { "Restore" } else { "Maximize" });
+                if max_resp.clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                }
+
+                // 3. Close
+                let (close_rect, close_resp) =
+                    ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
+                let close_hov = close_resp.hovered();
+                if close_hov {
+                    let shadow = egui::epaint::Shadow {
+                        offset: [0, 4],
+                        blur: 14,
+                        spread: 0,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 72),
+                    };
+                    ui.painter()
+                        .add(egui::Shape::Rect(shadow.as_shape(close_rect, rounding)));
+                    ui.painter().rect(
+                        close_rect,
+                        rounding,
+                        Color32::from_rgba_unmultiplied(225, 29, 72, 175),
+                        Stroke::new(1.0, Color32::from_rgb(0xFD, 0xA4, 0xAF)),
+                        egui::StrokeKind::Inside,
+                    );
+                } else {
+                    theme::paint_liquid_glass_panel(
+                        ui.painter(),
+                        close_rect,
+                        rounding,
+                        false,
+                        false,
+                    );
+                }
+                let close_fg = if close_hov {
+                    Color32::WHITE
+                } else {
+                    Color32::from_rgb(0xE2, 0xE8, 0xF0)
+                };
+                let cc = close_rect.center();
+                ui.painter().line_segment(
+                    [cc + vec2(-4.5, -4.5), cc + vec2(4.5, 4.5)],
+                    Stroke::new(1.5, close_fg),
+                );
+                ui.painter().line_segment(
+                    [cc + vec2(4.5, -4.5), cc + vec2(-4.5, 4.5)],
+                    Stroke::new(1.5, close_fg),
+                );
+                let close_resp = close_resp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Close");
+                if close_resp.clicked() {
+                    self.close_active_details();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            },
+        );
+        container_resp.response.rect
+    }
+
+    fn handle_borderless_window_chrome(
+        &self,
+        ctx: &egui::Context,
+        is_trailer_fullscreen: bool,
+    ) {
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        if is_maximized || is_trailer_fullscreen {
+            return;
+        }
+
+        let screen = ctx.viewport_rect();
+        ctx.layer_painter(egui::LayerId::new(
+            Order::Foreground,
+            egui::Id::unique("borderless_window_hairline"),
+        ))
+        .rect_stroke(
+            screen,
+            CornerRadius::ZERO,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+            egui::StrokeKind::Inside,
+        );
+
+        if self.boot_started_at.is_some() {
+            return;
+        }
+
+        let edge = 5.0_f32;
+        if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
+            let near_left = pos.x <= screen.left() + edge;
+            let near_right = pos.x >= screen.right() - edge;
+            let near_top = pos.y <= screen.top() + edge;
+            let near_bottom = pos.y >= screen.bottom() - edge;
+
+            let resize = match (near_left, near_right, near_top, near_bottom) {
+                (true, false, true, false) => Some((
+                    egui::ResizeDirection::NorthWest,
+                    CursorIcon::ResizeNwSe,
+                )),
+                (false, true, true, false) => Some((
+                    egui::ResizeDirection::NorthEast,
+                    CursorIcon::ResizeNeSw,
+                )),
+                (true, false, false, true) => Some((
+                    egui::ResizeDirection::SouthWest,
+                    CursorIcon::ResizeNeSw,
+                )),
+                (false, true, false, true) => Some((
+                    egui::ResizeDirection::SouthEast,
+                    CursorIcon::ResizeNwSe,
+                )),
+                (true, false, false, false) => {
+                    Some((egui::ResizeDirection::West, CursorIcon::ResizeHorizontal))
+                }
+                (false, true, false, false) => {
+                    Some((egui::ResizeDirection::East, CursorIcon::ResizeHorizontal))
+                }
+                (false, false, true, false) => {
+                    Some((egui::ResizeDirection::North, CursorIcon::ResizeVertical))
+                }
+                (false, false, false, true) => {
+                    Some((egui::ResizeDirection::South, CursorIcon::ResizeVertical))
+                }
+                _ => None,
+            };
+
+            if let Some((dir, cursor)) = resize {
+                ctx.set_cursor_icon(cursor);
+                if ctx.input(|i| i.pointer.primary_pressed()) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+                }
+            }
+        }
+    }
+
+    fn handle_header_drag_and_double_click(
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        strip_rect: Rect,
+        occupied_rects: &[Rect],
+        id_salt: &str,
+    ) {
+        let over_occupied = ctx.input(|i| {
+            i.pointer
+                .interact_pos()
+                .is_some_and(|p| occupied_rects.iter().any(|r| r.contains(p)))
         });
+        if over_occupied {
+            return;
+        }
+        let strip_resp = ui.interact(
+            strip_rect,
+            egui::Id::unique(id_salt),
+            Sense::click_and_drag(),
+        );
+        if strip_resp.drag_started() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if strip_resp.double_clicked() {
+            let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+        }
     }
 
     fn render_floating_top_bar(
@@ -1086,7 +1404,14 @@ impl CineVaultApp {
         let mut search_active = false;
 
         let screen = ctx.viewport_rect();
-        let pad_x = 28.0_f32;
+        let narrow = screen.width() < 1180.0;
+        let pad_x = if narrow { 16.0_f32 } else { 26.0_f32 };
+        let search_w = if narrow { 142.0_f32 } else { 182.0_f32 };
+        let brand_gap = if narrow { 12.0_f32 } else { 18.0_f32 };
+        let nav_capsule_pad_x = if narrow { 10_i8 } else { 14_i8 };
+        let pill_pad_x = if narrow { 8_i8 } else { 12_i8 };
+        let nav_pill_gap = if narrow { 4.0_f32 } else { 6.0_f32 };
+        let right_gap = if narrow { 6.0_f32 } else { 8.0_f32 };
         let inner_w = (screen.width() - pad_x * 2.0).max(300.0);
         let interactive = self.settings_modal.is_none();
 
@@ -1100,8 +1425,11 @@ impl CineVaultApp {
             .fixed_pos(Pos2::ZERO)
             .interactable(interactive)
             .show(ctx, |ui| {
+                let mut occupied_rects: Vec<Rect> = Vec::with_capacity(8);
+
                 egui::Frame::new()
                     .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE)
                     .inner_margin(Margin::symmetric(pad_x as i8, 10))
                     .show(ui, |ui| {
                         ui.set_width(inner_w);
@@ -1110,35 +1438,23 @@ impl CineVaultApp {
                         ui.horizontal(|ui| {
                             ui.set_width(inner_w);
                             ui.set_height(44.0);
-                            ui.spacing_mut().item_spacing = vec2(18.0, 0.0);
+                            ui.spacing_mut().item_spacing = vec2(brand_gap, 0.0);
 
-                            // 1. Left Brand: Bold white CineVault wordmark (22.0px)
-                            let brand_resp = ui
-                                .add(
-                                    egui::Label::new(
-                                        RichText::new("CineVault")
-                                            .size(22.0)
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    )
-                                    .selectable(false)
-                                    .sense(Sense::click()),
-                                )
-                                .on_hover_cursor(CursorIcon::PointingHand);
-                            if brand_resp.clicked() {
-                                self.select_discover_category(ctx, MediaCategory::All);
-                            }
+                            // 1. Left Brand: CineVault wordmark ("Cine" #F8FAFC + "Vault" #E8B04B)
+                            let brand_resp = self.render_brand_wordmark(ctx, ui);
+                            occupied_rects.push(brand_resp.rect);
 
-                            // 2. Center-Left Frosted Glass Navigation Pill (height: 44.0px, radius: 22)
+                            // 2. Center-Left Liquid Glass Navigation Capsule (height: 44.0px, radius: 22)
+                            let nav_bg_slot = ui.painter().add(egui::Shape::Noop);
                             let nav_capsule = egui::Frame::new()
-                                .fill(theme::FROST_GLASS_FILL)
-                                .stroke(Stroke::new(1.0, theme::FROST_GLASS_STROKE))
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE)
                                 .corner_radius(CornerRadius::same(22))
-                                .inner_margin(Margin::symmetric(22, 0));
+                                .inner_margin(Margin::symmetric(nav_capsule_pad_x, 0));
 
-                            nav_capsule.show(ui, |ui| {
+                            let nav_resp = nav_capsule.show(ui, |ui| {
                                 ui.set_height(44.0);
-                                ui.spacing_mut().item_spacing = vec2(24.0, 0.0);
+                                ui.spacing_mut().item_spacing = vec2(nav_pill_gap, 0.0);
 
                                 let lib_label = format!("My Library ({})", self.library_total_count);
                                 let nav_items: [(&str, bool, Option<MediaCategory>); 5] = [
@@ -1170,32 +1486,69 @@ impl CineVaultApp {
                                 ];
 
                                 ui.horizontal_centered(|ui| {
-                                    ui.spacing_mut().item_spacing = vec2(24.0, 0.0);
+                                    ui.spacing_mut().item_spacing = vec2(nav_pill_gap, 0.0);
                                     for (label, is_selected, maybe_cat) in nav_items {
+                                        let pill_bg_slot = ui.painter().add(egui::Shape::Noop);
                                         let mut rt = RichText::new(label).size(13.5).color(
                                             if is_selected {
                                                 Color32::WHITE
                                             } else {
-                                                theme::TEXT_NAV_INACTIVE
+                                                Color32::from_rgb(0xCB, 0xD5, 0xE1)
                                             },
                                         );
                                         if is_selected {
                                             rt = rt.strong();
                                         }
-                                        let resp = ui
-                                            .add(
-                                                egui::Label::new(rt)
-                                                    .selectable(false)
-                                                    .sense(Sense::click()),
-                                            )
+                                        let inner_resp = egui::Frame::new()
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(CornerRadius::same(17))
+                                            .inner_margin(Margin::symmetric(pill_pad_x, 5))
+                                            .show(ui, |ui| {
+                                                ui.add(
+                                                    egui::Label::new(rt)
+                                                        .selectable(false)
+                                                        .sense(Sense::click()),
+                                                )
+                                            });
+                                        let pill_rect = inner_resp.response.rect;
+                                        let resp = inner_resp
+                                            .inner
                                             .on_hover_cursor(CursorIcon::PointingHand);
-                                        if resp.hovered() && !is_selected {
+                                        let hovered = resp.hovered();
+
+                                        if is_selected {
+                                            ui.painter().set(
+                                                pill_bg_slot,
+                                                egui::Shape::Vec(vec![
+                                                    egui::Shape::rect_filled(
+                                                        pill_rect,
+                                                        CornerRadius::same(17),
+                                                        theme::FROST_ACTIVE_PILL_FILL,
+                                                    ),
+                                                    egui::Shape::rect_stroke(
+                                                        pill_rect,
+                                                        CornerRadius::same(17),
+                                                        Stroke::new(1.0, theme::FROST_ACTIVE_PILL_STROKE),
+                                                        egui::StrokeKind::Inside,
+                                                    ),
+                                                ]),
+                                            );
+                                        } else if hovered {
+                                            ui.painter().set(
+                                                pill_bg_slot,
+                                                egui::Shape::rect_filled(
+                                                    pill_rect,
+                                                    CornerRadius::same(17),
+                                                    Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                                                ),
+                                            );
                                             ui.painter().text(
                                                 resp.rect.center(),
                                                 egui::Align2::CENTER_CENTER,
                                                 label,
                                                 egui::FontId::new(13.5, egui::FontFamily::Proportional),
-                                                Color32::WHITE,
+                                                theme::TEXT_PRIMARY,
                                             );
                                         }
                                         if resp.clicked() {
@@ -1212,21 +1565,44 @@ impl CineVaultApp {
                                     }
                                 });
                             });
+                            ui.painter().set(
+                                nav_bg_slot,
+                                egui::Shape::Vec(theme::liquid_glass_shapes(
+                                    nav_resp.response.rect,
+                                    CornerRadius::same(22),
+                                    false,
+                                    false,
+                                )),
+                            );
+                            occupied_rects.push(nav_resp.response.rect);
 
-                            // 3. Right-Aligned Frosted Glass Controls (8.0px gap)
+                            // 3. Right-Aligned Liquid Glass Utility & Window Cluster
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                                ui.spacing_mut().item_spacing = vec2(right_gap, 0.0);
 
-                                // Settings Gear Icon Button (38x38, radius 10)
-                                let settings_btn = egui::Button::new(
-                                    RichText::new("⚙").size(15.5).color(Color32::WHITE),
-                                )
-                                .fill(theme::FROST_GLASS_FILL)
-                                .stroke(Stroke::new(1.0, theme::FROST_CTRL_STROKE))
-                                .corner_radius(CornerRadius::same(10))
-                                .min_size(vec2(38.0, 38.0));
-                                let settings_resp = ui
-                                    .add(settings_btn)
+                                // Window Controls (far right)
+                                let win_ctrl_rect = self.render_window_controls(ctx, ui);
+                                occupied_rects.push(win_ctrl_rect);
+
+                                // Settings Gear Icon Button (38x38, radius 11)
+                                let (settings_rect, settings_resp) =
+                                    ui.allocate_exact_size(vec2(38.0, 38.0), Sense::click());
+                                occupied_rects.push(settings_rect);
+                                theme::paint_liquid_glass_panel(
+                                    ui.painter(),
+                                    settings_rect,
+                                    CornerRadius::same(11),
+                                    settings_resp.hovered(),
+                                    self.settings_modal.is_some(),
+                                );
+                                ui.painter().text(
+                                    settings_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "⚙",
+                                    egui::FontId::new(15.5, egui::FontFamily::Proportional),
+                                    Color32::WHITE,
+                                );
+                                let settings_resp = settings_resp
                                     .on_hover_cursor(CursorIcon::PointingHand)
                                     .on_hover_text(format!("Settings ({})", self.config.region));
                                 if has_update_badge {
@@ -1245,22 +1621,18 @@ impl CineVaultApp {
                                     self.open_settings_modal();
                                 }
 
-                                // Backup / Data Transfer Icon Button (38x38, radius 10)
+                                // Backup / Data Transfer Icon Button (38x38, radius 11)
                                 let data_popup_id = egui::Id::unique("header_data_backup_menu");
                                 let data_popup_open = egui::Popup::is_id_open(ctx, data_popup_id);
                                 let (data_rect, data_resp) =
                                     ui.allocate_exact_size(vec2(38.0, 38.0), Sense::click());
-                                let data_stroke = if data_resp.hovered() || data_popup_open {
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 110)
-                                } else {
-                                    theme::FROST_CTRL_STROKE
-                                };
-                                ui.painter().rect(
+                                occupied_rects.push(data_rect);
+                                theme::paint_liquid_glass_panel(
+                                    ui.painter(),
                                     data_rect,
-                                    CornerRadius::same(10),
-                                    theme::FROST_GLASS_FILL,
-                                    Stroke::new(1.0, data_stroke),
-                                    egui::StrokeKind::Inside,
+                                    CornerRadius::same(11),
+                                    data_resp.hovered(),
+                                    data_popup_open,
                                 );
                                 let dc = data_rect.center();
                                 let icon_stroke = Stroke::new(1.5, Color32::WHITE);
@@ -1296,6 +1668,10 @@ impl CineVaultApp {
                                 egui::Popup::menu(&data_resp)
                                     .id(data_popup_id)
                                     .show(|ui| {
+                                        ui.visuals_mut().window_fill =
+                                            Color32::from_rgba_unmultiplied(16, 20, 28, 232);
+                                        ui.visuals_mut().window_stroke =
+                                            Stroke::new(1.0, theme::FROST_GLASS_STROKE);
                                         ui.set_min_width(175.0);
                                         if ui.button("Export JSON").clicked() {
                                             trigger_export = true;
@@ -1332,21 +1708,17 @@ impl CineVaultApp {
                                     }
                                 }
 
-                                // Filter Funnel Icon Button (38x38, radius 10)
+                                // Filter Funnel Icon Button (38x38, radius 11)
                                 let genre_active = self.selected_genre != MediaGenre::All;
                                 let (genre_rect, genre_resp) =
                                     ui.allocate_exact_size(vec2(38.0, 38.0), Sense::click());
-                                let genre_stroke = if self.genres_popover_open || genre_resp.hovered() {
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 110)
-                                } else {
-                                    theme::FROST_CTRL_STROKE
-                                };
-                                ui.painter().rect(
+                                occupied_rects.push(genre_rect);
+                                theme::paint_liquid_glass_panel(
+                                    ui.painter(),
                                     genre_rect,
-                                    CornerRadius::same(10),
-                                    theme::FROST_GLASS_FILL,
-                                    Stroke::new(1.0, genre_stroke),
-                                    egui::StrokeKind::Inside,
+                                    CornerRadius::same(11),
+                                    genre_resp.hovered(),
+                                    self.genres_popover_open || genre_active,
                                 );
                                 let gc = genre_rect.center();
                                 let funnel_pts = vec![
@@ -1381,17 +1753,23 @@ impl CineVaultApp {
                                     self.autocomplete_visible = false;
                                 }
 
-                                // Search Pill (width 195.0, height 38.0, radius 19)
-                                let search_w = 195.0_f32;
+                                // Search Pill (height 38.0, radius 19)
                                 let (pill_rect, _) =
                                     ui.allocate_exact_size(vec2(search_w, 38.0), Sense::hover());
                                 search_box_rect = Some(pill_rect);
-                                ui.painter().rect(
+                                occupied_rects.push(pill_rect);
+                                let search_focused = ctx.memory(|m| m.has_focus(search_id));
+                                let search_hovered = ctx.input(|i| {
+                                    i.pointer
+                                        .hover_pos()
+                                        .is_some_and(|p| pill_rect.contains(p))
+                                });
+                                theme::paint_liquid_glass_panel(
+                                    ui.painter(),
                                     pill_rect,
                                     CornerRadius::same(19),
-                                    theme::FROST_GLASS_FILL,
-                                    Stroke::new(1.0, theme::FROST_CTRL_STROKE),
-                                    egui::StrokeKind::Inside,
+                                    search_hovered,
+                                    search_focused,
                                 );
 
                                 let pill_inner = Rect::from_min_max(
@@ -1404,6 +1782,18 @@ impl CineVaultApp {
                                         .layout(Layout::left_to_right(Align::Center)),
                                 );
                                 pill_ui.spacing_mut().item_spacing = vec2(7.0, 0.0);
+                                {
+                                    let w = &mut pill_ui.visuals_mut().widgets;
+                                    w.inactive.bg_fill = Color32::TRANSPARENT;
+                                    w.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                                    w.inactive.bg_stroke = Stroke::NONE;
+                                    w.hovered.bg_fill = Color32::TRANSPARENT;
+                                    w.hovered.weak_bg_fill = Color32::TRANSPARENT;
+                                    w.hovered.bg_stroke = Stroke::NONE;
+                                    w.active.bg_fill = Color32::TRANSPARENT;
+                                    w.active.weak_bg_fill = Color32::TRANSPARENT;
+                                    w.active.bg_stroke = Stroke::NONE;
+                                }
 
                                 // Search icon
                                 let (icon_r, _) =
@@ -1419,11 +1809,12 @@ impl CineVaultApp {
                                     Stroke::new(1.3, theme::TEXT_NAV_INACTIVE),
                                 );
 
-                                let edit_w = (pill_inner.width() - 72.0).max(56.0);
+                                let edit_w = (pill_inner.width() - 72.0).max(40.0);
                                 let search_resp = pill_ui.add(
                                     egui::TextEdit::singleline(&mut self.search_input)
                                         .id(search_id)
                                         .frame(egui::Frame::NONE)
+                                        .background_color(Color32::TRANSPARENT)
                                         .desired_width(edit_w)
                                         .hint_text(
                                             RichText::new("Search")
@@ -1437,7 +1828,7 @@ impl CineVaultApp {
                                 if self.search_input.is_empty() {
                                     egui::Frame::new()
                                         .fill(theme::KEYCAP_FILL)
-                                        .stroke(Stroke::new(1.0, theme::FROST_CTRL_STROKE))
+                                        .stroke(Stroke::new(1.0, theme::FROST_GLASS_STROKE))
                                         .corner_radius(CornerRadius::same(6))
                                         .inner_margin(Margin::symmetric(5, 2))
                                         .show(&mut pill_ui, |ui| {
@@ -1529,6 +1920,23 @@ impl CineVaultApp {
                             });
                         });
                     });
+
+                let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                let top_inset = if is_maximized { 0.0 } else { 5.0 };
+                let strip_rect = Rect::from_min_max(
+                    Pos2::new(if is_maximized { 0.0 } else { 5.0 }, top_inset),
+                    Pos2::new(
+                        screen.width() - if is_maximized { 0.0 } else { 5.0 },
+                        60.0,
+                    ),
+                );
+                Self::handle_header_drag_and_double_click(
+                    ctx,
+                    ui,
+                    strip_rect,
+                    &occupied_rects,
+                    "floating_header_drag_strip",
+                );
             });
 
         (search_box_rect, genres_btn_rect, search_active)
@@ -1561,8 +1969,14 @@ impl CineVaultApp {
             .fixed_pos(Pos2::new(pos_x, pos_y))
             .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(0x16, 0x1B, 0x24, 245))
+                    .fill(Color32::from_rgba_unmultiplied(16, 20, 28, 232))
                     .stroke(Stroke::new(1.0, theme::FROST_GLASS_STROKE))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 6],
+                        blur: 18,
+                        spread: 0,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 125),
+                    })
                     .corner_radius(CornerRadius::same(14))
                     .inner_margin(Margin::same(14))
                     .show(ui, |ui| {
@@ -1584,7 +1998,7 @@ impl CineVaultApp {
                                     let btn = egui::Button::new(
                                         RichText::new(genre.label()).size(12.0).strong().color(
                                             if selected {
-                                                Color32::WHITE
+                                                theme::PRIMARY_TEXT
                                             } else {
                                                 theme::TEXT_NAV_INACTIVE
                                             },
@@ -1676,8 +2090,14 @@ impl CineVaultApp {
             .fixed_pos(popup_pos)
             .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(theme::BG_PANEL)
-                    .stroke(Stroke::new(1.0, theme::PRIMARY))
+                    .fill(Color32::from_rgba_unmultiplied(16, 20, 28, 232))
+                    .stroke(Stroke::new(1.0, theme::FROST_GLASS_STROKE))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 6],
+                        blur: 18,
+                        spread: 0,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 125),
+                    })
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::same(6))
                     .show(ui, |ui| {
@@ -1815,8 +2235,32 @@ impl eframe::App for CineVaultApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
+        let active_boot_frame = if let Some(started_at) = self.boot_started_at {
+            let skipped = ctx.input_mut(|i| {
+                i.consume_key(Modifiers::NONE, Key::Escape)
+                    || i.consume_key(Modifiers::NONE, Key::Space)
+                    || i.consume_key(Modifiers::NONE, Key::Enter)
+            });
+            if skipped {
+                self.boot_started_at = None;
+                None
+            } else {
+                let boot_frame = eval_boot_frame(started_at.elapsed(), &self.boot_config);
+                if boot_frame.progress >= 1.0 {
+                    self.boot_started_at = None;
+                    None
+                } else {
+                    ctx.request_repaint();
+                    Some(boot_frame)
+                }
+            }
+        } else {
+            None
+        };
+
         if !self.initial_load_started {
             self.initial_load_started = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
             self.start_imdb_ratings_sync_if_needed(&ctx);
             self.start_discover_or_search(&ctx, 1, false);
             self.start_update_check(&ctx, true);
@@ -1846,6 +2290,57 @@ impl eframe::App for CineVaultApp {
 
         if !is_trailer_fullscreen {
             self.render_floating_toast(&ctx);
+        }
+
+        self.handle_borderless_window_chrome(&ctx, is_trailer_fullscreen);
+
+        // Integrated 48.0px merged title bar when inline Details View is open
+        if self.active_details.is_some() && !is_trailer_fullscreen {
+            let screen = ctx.viewport_rect();
+            let pad_x = if screen.width() < 1180.0 { 16 } else { 26 };
+            let bar_resp = egui::Panel::top("details_merged_title_bar")
+                .exact_size(48.0)
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::BG_WINDOW)
+                        .stroke(Stroke::NONE)
+                        .inner_margin(Margin::symmetric(pad_x, 8)),
+                )
+                .show(ui, |ui| {
+                    let mut occupied_rects: Vec<Rect> = Vec::with_capacity(2);
+                    ui.horizontal(|ui| {
+                        ui.set_height(32.0);
+                        let brand_resp = self.render_brand_wordmark(&ctx, ui);
+                        occupied_rects.push(brand_resp.rect);
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let win_ctrl_rect = self.render_window_controls(&ctx, ui);
+                            occupied_rects.push(win_ctrl_rect);
+                        });
+                    });
+
+                    let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    let strip_rect = Rect::from_min_max(
+                        Pos2::new(if is_maximized { 0.0 } else { 5.0 }, if is_maximized { 0.0 } else { 5.0 }),
+                        Pos2::new(screen.width() - if is_maximized { 0.0 } else { 5.0 }, 48.0),
+                    );
+                    Self::handle_header_drag_and_double_click(
+                        &ctx,
+                        ui,
+                        strip_rect,
+                        &occupied_rects,
+                        "details_title_bar_drag_strip",
+                    );
+                });
+            let bar_rect = bar_resp.response.rect;
+            ui.painter().line_segment(
+                [
+                    Pos2::new(bar_rect.left(), bar_rect.bottom()),
+                    Pos2::new(bar_rect.right(), bar_rect.bottom()),
+                ],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+            );
         }
 
         egui::CentralPanel::default()
@@ -2068,6 +2563,9 @@ impl eframe::App for CineVaultApp {
                                 }
                                 DiscoverUiAction::SetStatus(item, status) => {
                                     self.handle_set_discover_status(&ctx, &item, status);
+                                }
+                                DiscoverUiAction::RemoveFromLibrary(item) => {
+                                    self.handle_remove_discover_item(&ctx, &item);
                                 }
                                 DiscoverUiAction::IncrementEpisode {
                                     imdb_id,
@@ -2387,6 +2885,10 @@ impl eframe::App for CineVaultApp {
                 self.settings_modal = Some(settings_state);
             }
         }
+
+        if let Some(boot_frame) = active_boot_frame {
+            boot_splash::render_boot_splash(&ctx, &boot_frame, &self.boot_config);
+        }
     }
 }
 
@@ -2459,6 +2961,8 @@ mod tests {
             settings_modal: None,
             toast: None,
             initial_load_started: true,
+            boot_started_at: None,
+            boot_config: BootConfig::default(),
             update_status: UpdateStatus::Idle,
             last_update_check: None,
             is_portable: true,
@@ -2659,11 +3163,11 @@ mod tests {
         app.handle_increment_episode(&ctx, &item.imdb_id, item.tmdb_id, &item.media_type);
         assert_eq!(app.continue_watching_entries[0].current_episode, 1);
 
-        // 3. Update status to PlanToWatch removes from Continue Watching
+        // 3. Update status to WatchLater removes from Continue Watching
         app.db
             .as_ref()
             .unwrap()
-            .update_status_by_identity(&item.imdb_id, item.tmdb_id, &item.media_type, WatchStatus::PlanToWatch)
+            .update_status_by_identity(&item.imdb_id, item.tmdb_id, &item.media_type, WatchStatus::WatchLater)
             .unwrap();
         app.refresh_library();
         assert_eq!(app.library_total_count, 1);

@@ -547,7 +547,7 @@ pub fn render_settings_modal(
                     let save_btn = egui::Button::new(
                         RichText::new("Save Settings")
                             .strong()
-                            .color(Color32::WHITE),
+                            .color(theme::PRIMARY_TEXT),
                     )
                     .fill(theme::PRIMARY)
                     .min_size(vec2(124.0, 34.0));
@@ -773,7 +773,7 @@ fn render_google_drive_card(
                         ui.add_enabled(false, egui::Button::new("Syncing..."));
                     } else {
                         let sync_btn = egui::Button::new(
-                            RichText::new("Sync Now").strong().color(Color32::WHITE),
+                            RichText::new("Sync Now").strong().color(theme::PRIMARY_TEXT),
                         )
                         .fill(theme::PRIMARY)
                         .min_size(vec2(104.0, 28.0));
@@ -806,7 +806,7 @@ fn render_google_drive_card(
                     let connect_btn = egui::Button::new(
                         RichText::new("Connect Google Drive")
                             .strong()
-                            .color(Color32::WHITE),
+                            .color(theme::PRIMARY_TEXT),
                     )
                     .fill(theme::PRIMARY)
                     .min_size(vec2(168.0, 28.0));
@@ -980,7 +980,7 @@ fn render_updates_card(
                                 "Download Update".to_string()
                             };
                             let dl_btn = egui::Button::new(
-                                RichText::new(dl_label).strong().color(Color32::WHITE),
+                                RichText::new(dl_label).strong().color(theme::PRIMARY_TEXT),
                             )
                             .fill(theme::PRIMARY)
                             .min_size(vec2(160.0, 30.0));

@@ -186,23 +186,29 @@ fn draw_clamped_title(
     (title_box_resp, title_label_resp)
 }
 
-const ADD_STATUS_MENU_OPTIONS: [(WatchStatus, Color32); 6] = [
+const ADD_STATUS_MENU_OPTIONS: [(WatchStatus, Color32); 5] = [
     (WatchStatus::Watching, Color32::from_rgb(0x86, 0xEF, 0xAC)),
-    (WatchStatus::PlanToWatch, Color32::from_rgb(0x93, 0xC5, 0xFD)),
-    (WatchStatus::Completed, Color32::from_rgb(0xA5, 0xB4, 0xFC)),
-    (WatchStatus::WatchLater, Color32::from_rgb(0x67, 0xE8, 0xF9)),
+    (WatchStatus::Completed, Color32::from_rgb(0x5E, 0xEA, 0xD4)),
+    (WatchStatus::WatchLater, Color32::from_rgb(0x7D, 0xD3, 0xFC)),
     (WatchStatus::OnHold, Color32::from_rgb(0xFC, 0xD3, 0x4D)),
     (WatchStatus::Dropped, Color32::from_rgb(0xFD, 0xA4, 0xAF)),
 ];
 
-/// Renders the 6-option dark frosted-glass status picker menu anchored to an `+ Add to Library` button.
-pub fn render_add_status_menu_popup(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusPickerChoice {
+    SetStatus(WatchStatus),
+    RemoveFromLibrary,
+}
+
+/// Renders the 5-option dark frosted-glass status picker menu anchored to a status pill or `+ Add to Library` button.
+pub fn render_status_picker_popup(
     ctx: &egui::Context,
     area_salt: &str,
     anchor_rect: Rect,
     open_key: &mut Option<String>,
     expected_key: &str,
-) -> Option<WatchStatus> {
+    current_status: Option<WatchStatus>,
+) -> Option<StatusPickerChoice> {
     if open_key.as_deref() != Some(expected_key) {
         return None;
     }
@@ -212,8 +218,10 @@ pub fn render_add_status_menu_popup(
         return None;
     }
 
-    let menu_w = 158.0_f32;
-    let menu_est_h = 6.0 * 28.0 + 5.0 * 2.0 + 12.0;
+    let menu_w = 164.0_f32;
+    let inner_w = 152.0_f32;
+    let menu_est_h =
+        5.0 * 28.0 + 4.0 * 2.0 + 12.0 + if current_status.is_some() { 38.0 } else { 0.0 };
     let screen = ctx.viewport_rect();
     let pos_x = anchor_rect
         .left()
@@ -226,7 +234,7 @@ pub fn render_add_status_menu_popup(
         anchor_rect.bottom() + 6.0
     };
 
-    let mut chosen: Option<WatchStatus> = None;
+    let mut chosen: Option<StatusPickerChoice> = None;
 
     let area_resp = egui::Area::new(egui::Id::unique(area_salt))
         .order(egui::Order::Foreground)
@@ -241,18 +249,30 @@ pub fn render_add_status_menu_popup(
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::same(6))
                 .show(ui, |ui| {
-                    ui.set_width(146.0);
+                    ui.set_width(inner_w);
                     ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
 
                     for (status, dot_col) in ADD_STATUS_MENU_OPTIONS {
+                        let is_current = current_status == Some(status);
                         let (row_rect, row_resp) =
-                            ui.allocate_exact_size(vec2(146.0, 28.0), Sense::click());
+                            ui.allocate_exact_size(vec2(inner_w, 28.0), Sense::click());
                         let row_resp = row_resp.on_hover_cursor(CursorIcon::PointingHand);
                         if row_resp.hovered() {
                             ui.painter().rect_filled(
                                 row_rect,
                                 CornerRadius::same(7),
                                 Color32::from_rgb(0x26, 0x30, 0x44),
+                            );
+                        } else if is_current {
+                            ui.painter().rect_filled(
+                                row_rect,
+                                CornerRadius::same(7),
+                                Color32::from_rgba_unmultiplied(
+                                    dot_col.r(),
+                                    dot_col.g(),
+                                    dot_col.b(),
+                                    26,
+                                ),
                             );
                         }
                         ui.painter().circle_filled(
@@ -265,10 +285,58 @@ pub fn render_add_status_menu_popup(
                             egui::Align2::LEFT_CENTER,
                             status.as_str(),
                             egui::FontId::new(12.5, egui::FontFamily::Proportional),
-                            Color32::from_rgb(0xF1, 0xF5, 0xF9),
+                            if is_current {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgb(0xF1, 0xF5, 0xF9)
+                            },
                         );
+                        if is_current {
+                            ui.painter().text(
+                                Pos2::new(row_rect.right() - 10.0, row_rect.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                "✓",
+                                egui::FontId::new(12.0, egui::FontFamily::Proportional),
+                                dot_col,
+                            );
+                        }
                         if row_resp.clicked() {
-                            chosen = Some(status);
+                            chosen = Some(StatusPickerChoice::SetStatus(status));
+                        }
+                    }
+
+                    if current_status.is_some() {
+                        ui.add_space(2.0);
+                        let (div_rect, _) =
+                            ui.allocate_exact_size(vec2(inner_w, 1.0), Sense::hover());
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(div_rect.left() + 4.0, div_rect.center().y),
+                                Pos2::new(div_rect.right() - 4.0, div_rect.center().y),
+                            ],
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
+                        );
+                        ui.add_space(2.0);
+
+                        let (rm_rect, rm_resp) =
+                            ui.allocate_exact_size(vec2(inner_w, 28.0), Sense::click());
+                        let rm_resp = rm_resp.on_hover_cursor(CursorIcon::PointingHand);
+                        if rm_resp.hovered() {
+                            ui.painter().rect_filled(
+                                rm_rect,
+                                CornerRadius::same(7),
+                                Color32::from_rgba_unmultiplied(225, 29, 72, 38),
+                            );
+                        }
+                        ui.painter().text(
+                            Pos2::new(rm_rect.left() + 12.0, rm_rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            "Remove from Library",
+                            egui::FontId::new(12.0, egui::FontFamily::Proportional),
+                            Color32::from_rgb(0xFD, 0xA4, 0xAF),
+                        );
+                        if rm_resp.clicked() {
+                            chosen = Some(StatusPickerChoice::RemoveFromLibrary);
                         }
                     }
                 });
@@ -315,17 +383,14 @@ pub fn draw_discover_poster_card(
     let secondary_tmdb =
         (item.imdb_rating > 0.0 && item.tmdb_rating > 0.0).then_some(item.tmdb_rating);
 
-    let add_menu_state_id = egui::Id::unique("poster_add_status_menu_open");
-    let mut open_add_menu = ui
+    let status_menu_state_id = egui::Id::unique("poster_status_menu_open");
+    let mut open_status_menu = ui
         .ctx()
-        .data(|d| d.get_temp::<Option<String>>(add_menu_state_id).unwrap_or(None));
-    let add_menu_open = open_add_menu.as_deref() == Some(id_salt);
-    let mut add_btn_rect: Option<Rect> = None;
+        .data(|d| d.get_temp::<Option<String>>(status_menu_state_id).unwrap_or(None));
+    let status_menu_open = open_status_menu.as_deref() == Some(id_salt);
+    let mut pill_btn_rect: Option<Rect> = None;
 
-    let status_popup_id = ui.make_persistent_id(format!("disc_status_menu_{id_salt}"));
-    let popup_open = egui::Popup::is_id_open(ui.ctx(), status_popup_id);
-    let is_active =
-        hovered_card_id.as_deref() == Some(item_key.as_str()) || popup_open || add_menu_open;
+    let is_active = hovered_card_id.as_deref() == Some(item_key.as_str()) || status_menu_open;
 
     let mut focus_hit = false;
 
@@ -456,52 +521,52 @@ pub fn draw_discover_poster_card(
                                 .color(text_col),
                         )
                         .fill(fill)
-                        .stroke(Stroke::new(1.0, border))
+                        .stroke(Stroke::new(
+                            1.0,
+                            if status_menu_open {
+                                theme::BORDER_HOVER
+                            } else {
+                                border
+                            },
+                        ))
                         .corner_radius(CornerRadius::same(8))
                         .min_size(vec2(inner_w, pill_h));
 
                         let pill_resp = ui
                             .add(pill_btn)
                             .on_hover_cursor(CursorIcon::PointingHand);
+                        pill_btn_rect = Some(pill_resp.rect);
                         if pill_resp.has_focus() {
                             focus_hit = true;
                         }
                         if pill_resp.clicked() {
-                            egui::Popup::toggle_id(ui.ctx(), status_popup_id);
+                            open_status_menu = if status_menu_open {
+                                None
+                            } else {
+                                Some(id_salt.to_string())
+                            };
                         }
-
-                        egui::Popup::menu(&pill_resp)
-                            .id(status_popup_id)
-                            .show(|ui| {
-                                ui.set_min_width(150.0);
-                                for st in WatchStatus::ALL {
-                                    let selected = status == st;
-                                    if ui.selectable_label(selected, st.as_str()).clicked() {
-                                        action = Some(PosterCardAction::SetStatus(st));
-                                    }
-                                }
-                            });
                     } else if is_active {
                         let add_btn = egui::Button::new(
                             RichText::new("+ Add to Library")
                                 .size(11.5)
-                                .color(if add_menu_open {
+                                .color(if status_menu_open {
                                     Color32::WHITE
                                 } else {
                                     Color32::from_rgb(0xCB, 0xD5, 0xE1)
                                 }),
                         )
-                        .fill(if add_menu_open {
+                        .fill(if status_menu_open {
                             Color32::from_rgb(0x28, 0x31, 0x42)
                         } else {
                             Color32::from_rgb(0x20, 0x26, 0x32)
                         })
                         .stroke(Stroke::new(
                             1.0,
-                            if add_menu_open {
+                            if status_menu_open {
                                 theme::BORDER_HOVER
                             } else {
-                                Color32::from_rgb(0x32, 0x3B, 0x4C)
+                                theme::GOLD_BORDER_SUBTLE
                             },
                         ))
                         .corner_radius(CornerRadius::same(8))
@@ -510,16 +575,16 @@ pub fn draw_discover_poster_card(
                         let add_resp = ui
                             .add(add_btn)
                             .on_hover_cursor(CursorIcon::PointingHand);
-                        add_btn_rect = Some(add_resp.rect);
+                        pill_btn_rect = Some(add_resp.rect);
                         if add_resp.has_focus() {
                             focus_hit = true;
                         }
                         if add_resp.clicked() {
-                            if add_menu_open {
-                                open_add_menu = None;
+                            open_status_menu = if status_menu_open {
+                                None
                             } else {
-                                open_add_menu = Some(id_salt.to_string());
-                            }
+                                Some(id_salt.to_string())
+                            };
                         }
                     } else {
                         // Clean empty dark footer space at rest while reserving uniform 28.0px slot height
@@ -529,27 +594,31 @@ pub fn draw_discover_poster_card(
         });
     });
 
-    if let Some(anchor_rect) = add_btn_rect
-        && let Some(chosen_status) = render_add_status_menu_popup(
+    if let Some(anchor_rect) = pill_btn_rect
+        && let Some(choice) = render_status_picker_popup(
             ui.ctx(),
-            &format!("poster_add_status_popup_{id_salt}"),
+            &format!("poster_status_popup_{id_salt}"),
             anchor_rect,
-            &mut open_add_menu,
+            &mut open_status_menu,
             id_salt,
+            saved_status,
         )
     {
-        action = Some(PosterCardAction::SetStatus(chosen_status));
+        action = Some(match choice {
+            StatusPickerChoice::SetStatus(st) => PosterCardAction::SetStatus(st),
+            StatusPickerChoice::RemoveFromLibrary => PosterCardAction::RemoveFromLibrary,
+        });
     }
-    let add_menu_still_open = open_add_menu.as_deref() == Some(id_salt);
+    let status_menu_still_open = open_status_menu.as_deref() == Some(id_salt);
     ui.ctx()
-        .data_mut(|d| d.insert_temp(add_menu_state_id, open_add_menu));
+        .data_mut(|d| d.insert_temp(status_menu_state_id, open_status_menu));
 
     let card_rect = Rect::from_min_size(
         frame_resp.response.rect.min,
         vec2(card_width, frame_resp.response.rect.height()),
     );
     let pointer_in_card = ui.rect_contains_pointer(card_rect);
-    let this_active = pointer_in_card || focus_hit || popup_open || add_menu_still_open;
+    let this_active = pointer_in_card || focus_hit || status_menu_still_open;
 
     if this_active {
         *hovered_card_id = Some(item_key);
@@ -565,6 +634,14 @@ pub fn draw_discover_poster_card(
             theme::BORDER_CARD
         },
     );
+    if this_active {
+        ui.painter().rect_stroke(
+            card_rect,
+            CornerRadius::same(DISCOVER_CARD_RADIUS),
+            Stroke::new(2.0, Color32::from_rgba_unmultiplied(0xE8, 0xB0, 0x4B, 28)),
+            StrokeKind::Outside,
+        );
+    }
     ui.painter().rect_stroke(
         card_rect,
         CornerRadius::same(DISCOVER_CARD_RADIUS),
@@ -617,6 +694,13 @@ pub fn draw_poster_card(
 
     let card_id = ui.make_persistent_id(format!("poster_card_{id_salt}"));
     let was_hovered = ui.data(|d| d.get_temp::<bool>(card_id).unwrap_or(false));
+
+    let lib_menu_state_id = egui::Id::unique("library_status_menu_open");
+    let mut open_lib_menu = ui
+        .ctx()
+        .data(|d| d.get_temp::<Option<String>>(lib_menu_state_id).unwrap_or(None));
+    let lib_menu_open = open_lib_menu.as_deref() == Some(id_salt);
+    let mut lib_status_btn_rect: Option<Rect> = None;
 
     // Paint the border inside the frame rect after layout so card width stays exactly CARD_WIDTH.
     let frame = egui::Frame::new()
@@ -840,24 +924,35 @@ pub fn draw_poster_card(
                 },
             );
 
-            egui::ComboBox::from_id_salt(format!("lib_status_{id_salt}"))
-                .width(INNER_WIDTH)
-                .truncate()
-                .selected_text(
-                    RichText::new(entry.status.as_str())
-                        .size(12.0)
-                        .color(theme::status_accent(entry.status)),
-                )
-                .show_ui(ui, |ui| {
-                    for status in WatchStatus::ALL {
-                        if ui
-                            .selectable_label(entry.status == status, status.as_str())
-                            .clicked()
-                        {
-                            action = Some(PosterCardAction::SetStatus(status));
-                        }
-                    }
-                });
+            let (pill_fill, pill_border, pill_fg) = theme::status_pill_colors(entry.status);
+            let status_btn = egui::Button::new(
+                RichText::new(entry.status.as_str())
+                    .size(12.0)
+                    .strong()
+                    .color(pill_fg),
+            )
+            .fill(pill_fill)
+            .stroke(Stroke::new(
+                1.0,
+                if lib_menu_open {
+                    theme::BORDER_HOVER
+                } else {
+                    pill_border
+                },
+            ))
+            .corner_radius(CornerRadius::same(8))
+            .min_size(vec2(INNER_WIDTH, 24.0));
+            let status_resp = ui
+                .add(status_btn)
+                .on_hover_cursor(CursorIcon::PointingHand);
+            lib_status_btn_rect = Some(status_resp.rect);
+            if status_resp.clicked() {
+                open_lib_menu = if lib_menu_open {
+                    None
+                } else {
+                    Some(id_salt.to_string())
+                };
+            }
 
             let rm_btn = egui::Button::new(
                 RichText::new("Remove")
@@ -873,8 +968,28 @@ pub fn draw_poster_card(
         });
     });
 
+    if let Some(anchor_rect) = lib_status_btn_rect
+        && let Some(choice) = render_status_picker_popup(
+            ui.ctx(),
+            &format!("lib_status_popup_{id_salt}"),
+            anchor_rect,
+            &mut open_lib_menu,
+            id_salt,
+            Some(entry.status),
+        )
+    {
+        action = Some(match choice {
+            StatusPickerChoice::SetStatus(st) => PosterCardAction::SetStatus(st),
+            StatusPickerChoice::RemoveFromLibrary => PosterCardAction::RemoveFromLibrary,
+        });
+    }
+    let lib_menu_still_open = open_lib_menu.as_deref() == Some(id_salt);
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(lib_menu_state_id, open_lib_menu));
+
     let hovered_now = frame_resp.response.hovered()
-        || ui.rect_contains_pointer(frame_resp.response.rect);
+        || ui.rect_contains_pointer(frame_resp.response.rect)
+        || lib_menu_still_open;
     ui.data_mut(|d| d.insert_temp(card_id, hovered_now));
 
     let border_stroke = Stroke::new(
@@ -885,11 +1000,20 @@ pub fn draw_poster_card(
             theme::BORDER_SUBTLE
         },
     );
+    let lib_card_rect = Rect::from_min_size(
+        frame_resp.response.rect.min,
+        vec2(CARD_WIDTH, frame_resp.response.rect.height()),
+    );
+    if hovered_now {
+        ui.painter().rect_stroke(
+            lib_card_rect,
+            CornerRadius::same(DISCOVER_CARD_RADIUS),
+            Stroke::new(2.0, Color32::from_rgba_unmultiplied(0xE8, 0xB0, 0x4B, 28)),
+            StrokeKind::Outside,
+        );
+    }
     ui.painter().rect_stroke(
-        Rect::from_min_size(
-            frame_resp.response.rect.min,
-            vec2(CARD_WIDTH, frame_resp.response.rect.height()),
-        ),
+        lib_card_rect,
         CornerRadius::same(DISCOVER_CARD_RADIUS),
         border_stroke,
         StrokeKind::Inside,
@@ -1312,6 +1436,145 @@ mod tests {
         assert!(matches!(
             picked_action,
             Some(PosterCardAction::SetStatus(WatchStatus::Watching))
+        ));
+    }
+
+    #[test]
+    fn saved_discover_card_status_pill_opens_picker_and_switches_status() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut cache = test_image_cache();
+        let item = sample_media_item(404, "movie", false, "Saved Title");
+        let mut hovered_id: Option<String> = None;
+
+        // 1. Render saved card at rest with Watching status
+        let mut shapes = Vec::new();
+        for _ in 0..2 {
+            shapes = run_headless_frame(&ctx, vec2(1024.0, 680.0), |ui| {
+                draw_discover_poster_card(
+                    ui,
+                    "p_saved_test",
+                    180.0,
+                    &item,
+                    Some(WatchStatus::Watching),
+                    &mut hovered_id,
+                    &mut cache,
+                    &rt,
+                    &tx,
+                );
+            });
+        }
+        let texts = collect_text_rects(&shapes);
+        let pill_pos = texts
+            .iter()
+            .find(|(t, _)| t == "Watching")
+            .expect("missing saved Watching pill")
+            .1
+            .center();
+
+        // 2. Click saved status pill -> opens 6-status foreground popup + Remove from Library
+        for pressed in [true, false] {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 680.0))),
+                    events: vec![
+                        egui::Event::PointerMoved(pill_pos),
+                        egui::Event::PointerButton {
+                            pos: pill_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    draw_discover_poster_card(
+                        ui,
+                        "p_saved_test",
+                        180.0,
+                        &item,
+                        Some(WatchStatus::Watching),
+                        &mut hovered_id,
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+        }
+        // Settle frame so popup Area paints
+        shapes = run_headless_frame(&ctx, vec2(1024.0, 680.0), |ui| {
+            draw_discover_poster_card(
+                ui,
+                "p_saved_test",
+                180.0,
+                &item,
+                Some(WatchStatus::Watching),
+                &mut hovered_id,
+                &mut cache,
+                &rt,
+                &tx,
+            );
+        });
+
+        let menu_texts = collect_text_rects(&shapes);
+        for status in WatchStatus::ALL {
+            assert!(
+                menu_texts.iter().any(|(t, _)| t == status.as_str()),
+                "missing status '{}' in saved picker menu: {menu_texts:?}",
+                status.as_str()
+            );
+        }
+        assert!(menu_texts.iter().any(|(t, _)| t == "Remove from Library"));
+
+        // 3. Click "Completed" in popup -> emits SetStatus(Completed)
+        let completed_pos = menu_texts
+            .iter()
+            .find(|(t, _)| t == "Completed")
+            .unwrap()
+            .1
+            .center();
+        let mut picked_action: Option<PosterCardAction> = None;
+        for pressed in [true, false] {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 680.0))),
+                    events: vec![
+                        egui::Event::PointerMoved(completed_pos),
+                        egui::Event::PointerButton {
+                            pos: completed_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    if let Some(act) = draw_discover_poster_card(
+                        ui,
+                        "p_saved_test",
+                        180.0,
+                        &item,
+                        Some(WatchStatus::Watching),
+                        &mut hovered_id,
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    ) {
+                        picked_action = Some(act);
+                    }
+                },
+            );
+            out.textures_delta.clear();
+        }
+        assert!(matches!(
+            picked_action,
+            Some(PosterCardAction::SetStatus(WatchStatus::Completed))
         ));
     }
 

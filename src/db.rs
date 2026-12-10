@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS library (
     runtime INTEGER NOT NULL DEFAULT 0,
     total_seasons INTEGER NOT NULL DEFAULT 0,
     total_episodes INTEGER NOT NULL DEFAULT 0,
-    status TEXT NOT NULL DEFAULT 'Plan to Watch',
+    status TEXT NOT NULL DEFAULT 'Watch Later',
     personal_rating INTEGER NOT NULL DEFAULT 0,
     personal_notes TEXT NOT NULL DEFAULT '',
     current_season INTEGER NOT NULL DEFAULT 1,
@@ -307,6 +307,9 @@ impl Database {
             Some(mut cur) => {
                 merge_item_metadata_into_entry(&mut cur, item);
                 cur.status = status;
+                if status == WatchStatus::Completed {
+                    cur.paused_at_seconds = 0;
+                }
                 cur
             }
             None => item.to_library_entry(status),
@@ -1541,6 +1544,12 @@ fn run_migrations(conn: &Connection) -> Result<(), String> {
     )
     .map_err(|e| format!("Failed ensuring library_tombstones table: {e}"))?;
 
+    conn.execute(
+        "UPDATE library SET status = 'Watch Later' WHERE status = 'Plan to Watch'",
+        [],
+    )
+    .map_err(|e| format!("Failed migrating legacy Plan to Watch statuses: {e}"))?;
+
     Ok(())
 }
 
@@ -2256,7 +2265,7 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let item = sample_tv_item(555, 12);
         let mut entry = db
-            .upsert_from_media_item(&item, WatchStatus::PlanToWatch)
+            .upsert_from_media_item(&item, WatchStatus::WatchLater)
             .unwrap();
         entry.personal_rating = 9;
         entry.personal_notes = "Great soundtrack".to_string();
@@ -2290,7 +2299,7 @@ mod tests {
         assert_eq!(loaded.current_episode, 5);
         assert!(loaded.is_anime);
 
-        // Also test importing a raw JSON array directly (with integer is_anime)
+        // Also test importing a raw JSON array directly (with integer is_anime & legacy Plan to Watch)
         let raw_array = r#"[{
             "tmdb_id": 777,
             "media_type": "movie",
@@ -2298,13 +2307,22 @@ mod tests {
             "title": "Inception",
             "status": "Completed",
             "personal_rating": 10
+        }, {
+            "tmdb_id": 778,
+            "media_type": "movie",
+            "is_anime": 0,
+            "title": "Interstellar",
+            "status": "Plan to Watch",
+            "personal_rating": 0
         }]"#;
         let (imp2, skip2) = db2.import_json_str(raw_array).unwrap();
-        assert_eq!(imp2, 1);
+        assert_eq!(imp2, 2);
         assert_eq!(skip2, 0);
         let m = db2.get_by_tmdb(777, "movie").unwrap().unwrap();
         assert_eq!(m.title, "Inception");
         assert_eq!(m.status, WatchStatus::Completed);
+        let m2 = db2.get_by_tmdb(778, "movie").unwrap().unwrap();
+        assert_eq!(m2.status, WatchStatus::WatchLater);
 
         let _ = fs::remove_file(&export_path);
     }
@@ -2331,7 +2349,7 @@ mod tests {
                 runtime INTEGER NOT NULL DEFAULT 0,
                 total_seasons INTEGER NOT NULL DEFAULT 0,
                 total_episodes INTEGER NOT NULL DEFAULT 0,
-                status TEXT NOT NULL DEFAULT 'Plan to Watch',
+                status TEXT NOT NULL DEFAULT 'Watch Later',
                 personal_rating INTEGER NOT NULL DEFAULT 0,
                 personal_notes TEXT NOT NULL DEFAULT '',
                 current_season INTEGER NOT NULL DEFAULT 1,
@@ -2346,12 +2364,22 @@ mod tests {
             ) VALUES (
                 27205, 'movie', 'Inception', 8.4, 'Completed', 10,
                 'Legacy note', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z'
+            );
+            INSERT INTO library (
+                tmdb_id, media_type, title, tmdb_rating, status, personal_rating,
+                personal_notes, date_added, date_updated
+            ) VALUES (
+                157336, 'movie', 'Interstellar', 8.7, 'Plan to Watch', 0,
+                '', '2025-01-02T00:00:00Z', '2025-01-02T00:00:00Z'
             );",
         )
         .unwrap();
 
         run_migrations(&conn).unwrap();
         let db = Database { conn };
+
+        let migrated = db.get_by_tmdb(157336, "movie").unwrap().unwrap();
+        assert_eq!(migrated.status, WatchStatus::WatchLater);
 
         // Existing row preserved intact
         let legacy = db.get_by_tmdb(27205, "movie").unwrap().unwrap();
@@ -2560,7 +2588,7 @@ mod tests {
         idx.by_imdb
             .insert("tt0000001".to_string(), WatchStatus::Watching);
         idx.by_imdb
-            .insert("tt0000002".to_string(), WatchStatus::PlanToWatch);
+            .insert("tt0000002".to_string(), WatchStatus::WatchLater);
         idx.by_imdb
             .insert("tt0000003".to_string(), WatchStatus::WatchLater);
         idx.by_imdb
@@ -2646,7 +2674,7 @@ mod tests {
 
             // 3. Desktop has Dark Knight (tt0468569) at t_old -> will be deleted by mobile tombstone at t_mid
             let mut dk_local = sample_imdb_movie("tt0468569", "The Dark Knight", 9.0)
-                .to_library_entry(WatchStatus::PlanToWatch);
+                .to_library_entry(WatchStatus::WatchLater);
             dk_local.date_added = t_old.clone();
             dk_local.date_updated = t_old.clone();
             insert_entry_preserving_timestamps_in_tx(&tx, &dk_local).unwrap();
