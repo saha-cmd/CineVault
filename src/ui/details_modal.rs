@@ -1,8 +1,7 @@
-use crate::db::clamp_episode;
 use crate::image_cache::ImageCache;
 use crate::models::{
-    format_timestamp, parse_timestamp, AppEvent, LibraryEntry, MediaGenre, MediaItem,
-    WatchProvider, WatchStatus,
+    clamp_season_and_episode, format_timestamp, parse_timestamp, AppEvent, LibraryEntry,
+    MediaGenre, MediaItem, WatchProvider, WatchStatus,
 };
 pub use crate::trailer_player::supports_inline_trailer;
 use crate::trailer_player::{
@@ -108,12 +107,38 @@ impl DetailsViewState {
                 if merged.total_episodes == 0 {
                     merged.total_episodes = entry.total_episodes;
                 }
+                if merged.season_episode_counts.is_empty() && !entry.season_episode_counts.is_empty()
+                {
+                    merged.season_episode_counts = entry.season_episode_counts.clone();
+                }
+                if merged.season_episode_runtimes.is_empty()
+                    && !entry.season_episode_runtimes.is_empty()
+                {
+                    merged.season_episode_runtimes = entry.season_episode_runtimes.clone();
+                }
+                let (clamped_season, clamped_episode) = clamp_season_and_episode(
+                    entry.current_season,
+                    entry.current_episode,
+                    &merged.season_episode_counts,
+                    merged.total_seasons,
+                    merged.total_episodes,
+                );
                 let trailer_supported = supports_inline_trailer(&merged);
-                let paused = if entry.status == WatchStatus::Completed {
+                let mut paused = if entry.status == WatchStatus::Completed {
                     0
                 } else {
                     entry.paused_at_seconds.max(0)
                 };
+                let max_secs = if merged.is_episodic() {
+                    merged.episode_duration_seconds(clamped_season, clamped_episode)
+                } else if merged.runtime > 0 {
+                    merged.runtime * 60
+                } else {
+                    0
+                };
+                if max_secs > 0 && paused > max_secs {
+                    paused = max_secs;
+                }
                 Self {
                     item: merged,
                     in_library: true,
@@ -121,8 +146,8 @@ impl DetailsViewState {
                     details_error: None,
                     status: entry.status,
                     personal_rating: entry.personal_rating,
-                    current_season: entry.current_season.max(1),
-                    current_episode: entry.current_episode.max(0),
+                    current_season: clamped_season,
+                    current_episode: clamped_episode,
                     personal_notes: entry.personal_notes.clone(),
                     date_added: entry.date_added.clone(),
                     paused_at_seconds: paused,
@@ -179,13 +204,35 @@ impl DetailsViewState {
         !supports_inline_trailer(&self.item)
     }
 
+    pub fn selected_episode_duration_seconds(&self) -> i32 {
+        if self.item.is_episodic() {
+            self.item
+                .episode_duration_seconds(self.current_season, self.current_episode)
+        } else if self.item.runtime > 0 {
+            self.item.runtime * 60
+        } else {
+            0
+        }
+    }
+
     pub fn apply_loaded_details(&mut self, full: MediaItem, is_final: bool) {
         let prev_overview_empty = self.item.overview.trim().is_empty();
         self.item = full;
         self.is_loading_details = !is_final;
         self.details_error = None;
-        if self.item.total_episodes > 0 && self.current_episode > self.item.total_episodes {
-            self.current_episode = self.item.total_episodes;
+        let (clamped_s, clamped_ep) = clamp_season_and_episode(
+            self.current_season,
+            self.current_episode,
+            &self.item.season_episode_counts,
+            self.item.total_seasons,
+            self.item.total_episodes,
+        );
+        self.current_season = clamped_s;
+        self.current_episode = clamped_ep;
+        let max_secs = self.selected_episode_duration_seconds();
+        if max_secs > 0 && self.paused_at_seconds > max_secs {
+            self.paused_at_seconds = max_secs;
+            self.timestamp_input = format_timestamp(max_secs);
         }
         if self.is_trailer_suppressed() {
             self.item.trailer_url = None;
@@ -242,6 +289,13 @@ impl DetailsViewState {
     }
 
     pub fn to_library_entry(&self) -> LibraryEntry {
+        let (clamped_s, clamped_ep) = clamp_season_and_episode(
+            self.current_season,
+            self.current_episode,
+            &self.item.season_episode_counts,
+            self.item.total_seasons,
+            self.item.total_episodes,
+        );
         LibraryEntry {
             id: None,
             imdb_id: self.item.imdb_id.clone(),
@@ -262,15 +316,13 @@ impl DetailsViewState {
             runtime: self.item.runtime,
             total_seasons: self.item.total_seasons,
             total_episodes: self.item.total_episodes,
+            season_episode_counts: self.item.season_episode_counts.clone(),
+            season_episode_runtimes: self.item.season_episode_runtimes.clone(),
             status: self.status,
             personal_rating: self.personal_rating.clamp(0, 10),
             personal_notes: self.personal_notes.clone(),
-            current_season: self.current_season.max(1),
-            current_episode: if self.item.total_episodes > 0 {
-                self.current_episode.clamp(0, self.item.total_episodes)
-            } else {
-                self.current_episode.max(0)
-            },
+            current_season: clamped_s,
+            current_episode: clamped_ep,
             paused_at_seconds: if self.status == WatchStatus::Completed {
                 0
             } else {
@@ -2010,99 +2062,67 @@ fn draw_progress_stepper(
     *value = (*value).clamp(min_val, max_val);
     let mut changed = false;
 
-    let (capsule_rect, _) = ui.allocate_exact_size(vec2(82.0, 36.0), Sense::hover());
+    let (capsule_rect, _) = ui.allocate_exact_size(vec2(74.0, 28.0), Sense::hover());
     let bg = Color32::from_rgb(0x1A, 0x20, 0x2C);
     let border = Color32::from_rgb(0x2E, 0x37, 0x48);
     let hover_bg = Color32::from_rgb(0x25, 0x2F, 0x42);
 
     ui.painter()
-        .rect_filled(capsule_rect, CornerRadius::same(10), bg);
+        .rect_filled(capsule_rect, CornerRadius::same(6), bg);
     ui.painter().rect_stroke(
         capsule_rect,
-        CornerRadius::same(10),
+        CornerRadius::same(6),
         Stroke::new(1.0, border),
         StrokeKind::Inside,
     );
 
-    let divider_x = capsule_rect.right() - 26.0;
-    let mid_y = capsule_rect.center().y;
+    let left_div_x = capsule_rect.left() + 20.0;
+    let right_div_x = capsule_rect.right() - 20.0;
 
-    // 1. Value area
-    let val_rect = Rect::from_min_max(capsule_rect.min, Pos2::new(divider_x, capsule_rect.bottom()));
-    ui.painter().text(
-        val_rect.center(),
-        Align2::CENTER_CENTER,
-        value.to_string(),
-        egui::FontId::proportional(14.0),
-        Color32::from_rgb(0xF8, 0xFA, 0xFC),
+    // 1. Left decrement zone (‹)
+    let can_dec = *value > min_val;
+    let dec_rect = Rect::from_min_max(
+        capsule_rect.min,
+        Pos2::new(left_div_x, capsule_rect.bottom()),
     );
-
-    // 2. Top "+" button
-    let plus_rect = Rect::from_min_max(
-        Pos2::new(divider_x, capsule_rect.top()),
-        Pos2::new(capsule_rect.right(), mid_y),
-    );
-    let plus_resp = ui
-        .interact(plus_rect, id.with("inc"), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand);
-    if plus_resp.hovered() {
+    let dec_resp = ui.interact(dec_rect, id.with("dec"), Sense::click());
+    let dec_resp = if can_dec {
+        dec_resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        dec_resp
+    };
+    if can_dec && dec_resp.hovered() {
         ui.painter().rect_filled(
             Rect::from_min_max(
-                Pos2::new(divider_x + 1.0, capsule_rect.top() + 1.0),
-                Pos2::new(capsule_rect.right() - 1.0, mid_y),
+                Pos2::new(capsule_rect.left() + 1.0, capsule_rect.top() + 1.0),
+                Pos2::new(left_div_x, capsule_rect.bottom() - 1.0),
             ),
             CornerRadius {
-                nw: 0,
-                ne: 9,
-                sw: 0,
+                nw: 5,
+                ne: 0,
+                sw: 5,
                 se: 0,
             },
             hover_bg,
         );
     }
-    ui.painter().text(
-        plus_rect.center(),
-        Align2::CENTER_CENTER,
-        "+",
-        egui::FontId::proportional(13.0),
-        Color32::from_rgb(0xE2, 0xE8, 0xF0),
+    let left_color = if !can_dec {
+        Color32::from_rgb(0x47, 0x55, 0x69)
+    } else if dec_resp.hovered() {
+        theme::PRIMARY
+    } else {
+        Color32::from_rgb(0xCB, 0xD5, 0xE1)
+    };
+    let dc = dec_rect.center();
+    ui.painter().line_segment(
+        [Pos2::new(dc.x + 2.0, dc.y - 3.5), Pos2::new(dc.x - 1.5, dc.y)],
+        Stroke::new(1.35, left_color),
     );
-    if plus_resp.clicked() {
-        let next = (*value + 1).min(max_val);
-        if next != *value {
-            *value = next;
-            changed = true;
-        }
-    }
-
-    // 3. Bottom "−" button
-    let minus_rect = Rect::from_min_max(Pos2::new(divider_x, mid_y), capsule_rect.max);
-    let minus_resp = ui
-        .interact(minus_rect, id.with("dec"), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand);
-    if minus_resp.hovered() {
-        ui.painter().rect_filled(
-            Rect::from_min_max(
-                Pos2::new(divider_x + 1.0, mid_y + 1.0),
-                Pos2::new(capsule_rect.right() - 1.0, capsule_rect.bottom() - 1.0),
-            ),
-            CornerRadius {
-                nw: 0,
-                ne: 0,
-                sw: 0,
-                se: 9,
-            },
-            hover_bg,
-        );
-    }
-    ui.painter().text(
-        minus_rect.center(),
-        Align2::CENTER_CENTER,
-        "−",
-        egui::FontId::proportional(13.0),
-        Color32::from_rgb(0xE2, 0xE8, 0xF0),
+    ui.painter().line_segment(
+        [Pos2::new(dc.x - 1.5, dc.y), Pos2::new(dc.x + 2.0, dc.y + 3.5)],
+        Stroke::new(1.35, left_color),
     );
-    if minus_resp.clicked() {
+    if can_dec && dec_resp.clicked() {
         let next = (*value - 1).max(min_val);
         if next != *value {
             *value = next;
@@ -2110,18 +2130,92 @@ fn draw_progress_stepper(
         }
     }
 
-    // Hairline divider lines
+    // 2. Center number display
+    let val_rect = Rect::from_min_max(
+        Pos2::new(left_div_x, capsule_rect.top()),
+        Pos2::new(right_div_x, capsule_rect.bottom()),
+    );
+    let val_galley = egui::WidgetText::from(
+        RichText::new(value.to_string())
+            .size(13.5)
+            .strong()
+            .color(Color32::from_rgb(0xF8, 0xFA, 0xFC)),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::FontSelection::Default,
+    );
+    ui.painter().galley(
+        val_rect.center() - val_galley.size() * 0.5,
+        val_galley,
+        Color32::WHITE,
+    );
+
+    // 3. Right increment zone (›)
+    let can_inc = *value < max_val;
+    let inc_rect = Rect::from_min_max(
+        Pos2::new(right_div_x, capsule_rect.top()),
+        capsule_rect.max,
+    );
+    let inc_resp = ui.interact(inc_rect, id.with("inc"), Sense::click());
+    let inc_resp = if can_inc {
+        inc_resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        inc_resp
+    };
+    if can_inc && inc_resp.hovered() {
+        ui.painter().rect_filled(
+            Rect::from_min_max(
+                Pos2::new(right_div_x, capsule_rect.top() + 1.0),
+                Pos2::new(capsule_rect.right() - 1.0, capsule_rect.bottom() - 1.0),
+            ),
+            CornerRadius {
+                nw: 0,
+                ne: 5,
+                sw: 0,
+                se: 5,
+            },
+            hover_bg,
+        );
+    }
+    let right_color = if !can_inc {
+        Color32::from_rgb(0x47, 0x55, 0x69)
+    } else if inc_resp.hovered() {
+        theme::PRIMARY
+    } else {
+        Color32::from_rgb(0xCB, 0xD5, 0xE1)
+    };
+    let ic = inc_rect.center();
+    ui.painter().line_segment(
+        [Pos2::new(ic.x - 2.0, ic.y - 3.5), Pos2::new(ic.x + 1.5, ic.y)],
+        Stroke::new(1.35, right_color),
+    );
+    ui.painter().line_segment(
+        [Pos2::new(ic.x + 1.5, ic.y), Pos2::new(ic.x - 2.0, ic.y + 3.5)],
+        Stroke::new(1.35, right_color),
+    );
+    if can_inc && inc_resp.clicked() {
+        let next = (*value + 1).min(max_val);
+        if next != *value {
+            *value = next;
+            changed = true;
+        }
+    }
+
+    // Vertical hairline dividers
     ui.painter().line_segment(
         [
-            Pos2::new(divider_x, capsule_rect.top() + 1.0),
-            Pos2::new(divider_x, capsule_rect.bottom() - 1.0),
+            Pos2::new(left_div_x, capsule_rect.top() + 1.0),
+            Pos2::new(left_div_x, capsule_rect.bottom() - 1.0),
         ],
         Stroke::new(1.0, border),
     );
     ui.painter().line_segment(
         [
-            Pos2::new(divider_x, mid_y),
-            Pos2::new(capsule_rect.right() - 1.0, mid_y),
+            Pos2::new(right_div_x, capsule_rect.top() + 1.0),
+            Pos2::new(right_div_x, capsule_rect.bottom() - 1.0),
         ],
         Stroke::new(1.0, border),
     );
@@ -2243,20 +2337,19 @@ fn draw_watchlist_card(
 
             // Row 2 — Season / Episode Progress (episodic shows only)
             if state.item.is_episodic() {
-                let max_seasons = if state.item.total_seasons > 0 {
-                    state.item.total_seasons
-                } else {
-                    999
-                };
-                let max_ep = if state.item.total_episodes > 0 {
-                    state.item.total_episodes
-                } else {
-                    9999
-                };
-                state.current_episode =
-                    clamp_episode(state.current_episode, state.item.total_episodes);
+                let eff_seasons = state.item.effective_total_seasons();
+                let max_seasons = if eff_seasons > 0 { eff_seasons } else { 999 };
+                let (clamped_s, clamped_ep) = clamp_season_and_episode(
+                    state.current_season,
+                    state.current_episode,
+                    &state.item.season_episode_counts,
+                    state.item.total_seasons,
+                    state.item.total_episodes,
+                );
+                state.current_season = clamped_s;
+                state.current_episode = clamped_ep;
 
-                let compact_two_line = inner_w < 504.0;
+                let compact_two_line = inner_w < 560.0;
                 if compact_two_line {
                     ui.label(
                         RichText::new("Season / Episode Progress:")
@@ -2267,7 +2360,7 @@ fn draw_watchlist_card(
                 }
 
                 ui.allocate_ui_with_layout(
-                    vec2(inner_w, 36.0),
+                    vec2(inner_w, 28.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         ui.set_width(inner_w);
@@ -2279,52 +2372,93 @@ fn draw_watchlist_card(
                                     .size(14.0)
                                     .color(Color32::from_rgb(0xCB, 0xD5, 0xE1)),
                             );
-                            ui.add_space(12.0);
+                            ui.add_space(8.0);
                         }
 
                         ui.label(
                             RichText::new("S")
-                                .size(14.0)
+                                .size(13.5)
                                 .color(Color32::from_rgb(0x94, 0xA3, 0xB8)),
                         );
-                        ui.add_space(8.0);
-                        let (_, _season_changed) = draw_progress_stepper(
+                        ui.add_space(4.0);
+                        let (_, season_changed) = draw_progress_stepper(
                             ui,
                             ui.make_persistent_id("season_stepper"),
                             &mut state.current_season,
                             1,
                             max_seasons,
                         );
-                        ui.add_space(16.0);
+                        if eff_seasons > 0 {
+                            ui.add_space(5.0);
+                            ui.label(
+                                RichText::new(format!("/ {eff_seasons}"))
+                                    .size(12.5)
+                                    .color(Color32::from_rgb(0x94, 0xA3, 0xB8)),
+                            );
+                        }
+                        if season_changed {
+                            let new_season_max_ep =
+                                state.item.max_episodes_for_season(state.current_season);
+                            if new_season_max_ep > 0 && state.current_episode > new_season_max_ep {
+                                state.current_episode = new_season_max_ep;
+                            }
+                        }
+
+                        let season_max_ep = state.item.max_episodes_for_season(state.current_season);
+                        let max_ep = if season_max_ep > 0 {
+                            season_max_ep
+                        } else {
+                            9999
+                        };
+
+                        ui.add_space(12.0);
                         ui.label(
                             RichText::new("Ep")
-                                .size(14.0)
+                                .size(13.5)
                                 .color(Color32::from_rgb(0x94, 0xA3, 0xB8)),
                         );
-                        ui.add_space(8.0);
-                        let (_, _ep_changed) = draw_progress_stepper(
+                        ui.add_space(4.0);
+                        let (_, ep_changed) = draw_progress_stepper(
                             ui,
                             ui.make_persistent_id("episode_stepper"),
                             &mut state.current_episode,
                             0,
                             max_ep,
                         );
-                        ui.add_space(16.0);
+                        if season_changed || ep_changed {
+                            let new_total = state.selected_episode_duration_seconds();
+                            if new_total > 0 && state.paused_at_seconds > new_total {
+                                state.paused_at_seconds = new_total;
+                                state.timestamp_input = format_timestamp(new_total);
+                            }
+                        }
+                        if season_max_ep > 0 {
+                            ui.add_space(5.0);
+                            ui.label(
+                                RichText::new(format!("/ {season_max_ep}"))
+                                    .size(12.5)
+                                    .color(Color32::from_rgb(0x94, 0xA3, 0xB8)),
+                            );
+                        }
+                        ui.add_space(12.0);
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                            let at_cap = state.item.total_episodes > 0
-                                && state.current_episode >= state.item.total_episodes;
+                            let at_cap = season_max_ep > 0 && state.current_episode >= season_max_ep;
                             let plus_ep_hov_id = ui.make_persistent_id("details_plus_ep_hov");
                             let was_ep_hov =
                                 ui.data(|d| d.get_temp::<bool>(plus_ep_hov_id).unwrap_or(false));
                             ui.scope(|ui| {
-                                ui.spacing_mut().button_padding = vec2(12.0, 6.0);
+                                ui.spacing_mut().button_padding = vec2(10.0, 4.0);
                                 let ep_btn = egui::Button::new(
                                     RichText::new("+1 Ep")
-                                        .size(13.5)
+                                        .size(12.5)
                                         .strong()
-                                        .color(Color32::from_rgb(0xF1, 0xF5, 0xF9)),
+                                        .color(if at_cap {
+                                            Color32::from_rgb(0x64, 0x74, 0x8B)
+                                        } else {
+                                            Color32::from_rgb(0xF1, 0xF5, 0xF9)
+                                        }),
                                 )
                                 .fill(Color32::from_rgb(0x1A, 0x22, 0x32))
                                 .stroke(Stroke::new(
@@ -2335,8 +2469,8 @@ fn draw_watchlist_card(
                                         Color32::from_rgb(0x33, 0x41, 0x55)
                                     },
                                 ))
-                                .corner_radius(CornerRadius::same(10))
-                                .min_size(vec2(76.0, 36.0));
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(vec2(72.0, 28.0));
                                 let resp = ui
                                     .add_enabled(!at_cap, ep_btn)
                                     .on_hover_cursor(CursorIcon::PointingHand);
@@ -2344,14 +2478,19 @@ fn draw_watchlist_card(
                                     d.insert_temp(plus_ep_hov_id, resp.hovered());
                                 });
                                 if resp.clicked() {
-                                    state.current_episode = clamp_episode(
+                                    let (_, next_ep) = clamp_season_and_episode(
+                                        state.current_season,
                                         state.current_episode.saturating_add(1),
+                                        &state.item.season_episode_counts,
+                                        state.item.total_seasons,
                                         state.item.total_episodes,
                                     );
+                                    state.current_episode = next_ep;
                                     state.paused_at_seconds = 0;
                                     state.timestamp_input = "00:00".to_string();
-                                    if state.item.total_episodes > 0
-                                        && state.current_episode >= state.item.total_episodes
+                                    if (eff_seasons == 0 || state.current_season >= eff_seasons)
+                                        && season_max_ep > 0
+                                        && state.current_episode >= season_max_ep
                                     {
                                         state.status = WatchStatus::Completed;
                                     }
@@ -2370,11 +2509,7 @@ fn draw_watchlist_card(
 
             // Last Paused Timeline (shown whenever status == Watching)
             if state.status == WatchStatus::Watching {
-                let total_secs = if state.item.runtime > 0 {
-                    state.item.runtime * 60
-                } else {
-                    0
-                };
+                let total_secs = state.selected_episode_duration_seconds();
                 if total_secs > 0 && state.paused_at_seconds > total_secs {
                     state.paused_at_seconds = total_secs;
                     state.timestamp_input = format_timestamp(total_secs);
@@ -2947,6 +3082,8 @@ mod tests {
             runtime: 114,
             total_seasons: 0,
             total_episodes: 0,
+            season_episode_counts: Vec::new(),
+            season_episode_runtimes: Vec::new(),
             cast: vec![CastMember {
                 id: 1,
                 name: "Austin Abrams".to_string(),
@@ -4374,9 +4511,11 @@ mod tests {
         tv_state.item.media_type = "movie".to_string(); // even if media_type isn't "tv"
         tv_state.item.is_anime = false;
         tv_state.item.total_seasons = 2;
-        tv_state.item.total_episodes = 2;
+        tv_state.item.total_episodes = 5;
+        tv_state.item.season_episode_counts = vec![3, 2];
         tv_state.current_season = 1;
         tv_state.current_episode = 0;
+        tv_state.opened_at = std::time::Instant::now() - std::time::Duration::from_millis(250);
         assert!(tv_state.item.is_episodic());
 
         let mut tv_out = ctx.run_ui(
@@ -4446,18 +4585,18 @@ mod tests {
             .1;
         assert!(!tv_texts.iter().any(|(t, _)| t == "S1 Ep 0"));
 
-        // Verify actual Ep capsule rect (82x36) and +1 Ep button rect do not intersect & share vertical centerline
+        // Verify actual Ep capsule rect (74x28) and +1 Ep button rect do not intersect & share vertical centerline
         let mut capsule_rects: Vec<Rect> = filled_rects
             .iter()
             .filter(|(r, col)| {
                 *col == Color32::from_rgb(0x1A, 0x20, 0x2C)
-                    && (r.width() - 82.0).abs() < 1.5
-                    && (r.height() - 36.0).abs() < 1.5
+                    && (r.width() - 74.0).abs() < 1.5
+                    && (r.height() - 28.0).abs() < 1.5
             })
             .map(|(r, _)| *r)
             .collect();
         capsule_rects.sort_by(|a, b| a.left().partial_cmp(&b.left()).unwrap());
-        assert_eq!(capsule_rects.len(), 2, "expected S and Ep 82x36 capsules");
+        assert_eq!(capsule_rects.len(), 2, "expected S and Ep 74x28 capsules");
         let season_rect = capsule_rects[0];
         let ep_stepper_rect = capsule_rects[1];
 
@@ -4483,8 +4622,8 @@ mod tests {
             plus_one_ep_rect
         );
         assert!(
-            plus_one_ep_rect.left() - ep_stepper_rect.right() >= 12.0,
-            "expected >= 12px gap between Ep stepper {:?} and +1 Ep {:?}",
+            plus_one_ep_rect.left() - ep_stepper_rect.right() >= 14.0,
+            "expected >= 14px gap between Ep stepper {:?} and +1 Ep {:?}",
             ep_stepper_rect,
             plus_one_ep_rect
         );
@@ -4493,25 +4632,16 @@ mod tests {
         assert!((ep_lbl.center().y - plus_one_ep_rect.center().y).abs() <= 2.0);
         assert!((ep_stepper_rect.center().y - plus_one_ep_rect.center().y).abs() <= 2.0);
 
-        let plus_buttons: Vec<Rect> = {
-            let mut v: Vec<Rect> = tv_texts
-                .iter()
-                .filter(|(t, _)| t == "+")
-                .map(|(_, r)| *r)
-                .collect();
-            v.sort_by(|a, b| a.left().partial_cmp(&b.left()).unwrap());
-            v
-        };
-        assert_eq!(plus_buttons.len(), 2, "expected S and Ep '+' buttons");
-        let season_plus_pos = plus_buttons[0].center();
+        assert!(!tv_texts.iter().any(|(t, _)| t == "+" || t == "−"));
+        let season_inc_pos = Pos2::new(season_rect.right() - 10.0, season_rect.center().y);
         for pressed in [true, false] {
             let mut s_out = ctx.run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1000.0))),
                     events: vec![
-                        Event::PointerMoved(season_plus_pos),
+                        Event::PointerMoved(season_inc_pos),
                         Event::PointerButton {
-                            pos: season_plus_pos,
+                            pos: season_inc_pos,
                             button: egui::PointerButton::Primary,
                             pressed,
                             modifiers: Modifiers::NONE,
@@ -4587,6 +4717,174 @@ mod tests {
         assert_eq!(tv_state.current_episode, 2);
         assert_eq!(tv_state.status, WatchStatus::Completed);
         assert!(matches!(save_triggered, Some(DetailsViewAction::SaveEntry(_))));
+    }
+
+    #[test]
+    fn per_season_limits_clamp_season_episode_and_completion_strictly() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut cache = test_image_cache();
+
+        let mut state = sample_details_state();
+        state.in_library = true;
+        state.status = WatchStatus::Watching;
+        state.item.media_type = "tv".to_string();
+        state.item.is_anime = true;
+        state.item.total_seasons = 2;
+        state.item.total_episodes = 18;
+        state.item.season_episode_counts = vec![12, 6];
+        state.current_season = 1;
+        state.current_episode = 11;
+        state.opened_at = std::time::Instant::now() - std::time::Duration::from_millis(250);
+
+        let click_at = |state: &mut DetailsViewState,
+                        cache: &mut ImageCache,
+                        pos: Pos2|
+         -> Option<DetailsViewAction> {
+            let mut fired = None;
+            for pressed in [true, false] {
+                let mut out = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1000.0))),
+                        events: vec![
+                            Event::PointerMoved(pos),
+                            Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            let act = render_details_view(
+                                ui,
+                                None,
+                                state,
+                                "Discover",
+                                "US",
+                                true,
+                                cache,
+                                &rt,
+                                &tx,
+                            );
+                            if act.is_some() {
+                                fired = act;
+                            }
+                        });
+                    },
+                );
+                out.textures_delta.clear();
+            }
+            fired
+        };
+
+        let render_frame = |state: &mut DetailsViewState, cache: &mut ImageCache| {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1000.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        render_details_view(
+                            ui,
+                            None,
+                            state,
+                            "Discover",
+                            "US",
+                            true,
+                            cache,
+                            &rt,
+                            &tx,
+                        );
+                    });
+                },
+            );
+            let texts = collect_text_rects(&out.shapes);
+            fn walk_capsules(shape: &Shape, out: &mut Vec<Rect>) {
+                match shape {
+                    Shape::Vec(children) => {
+                        for ch in children {
+                            walk_capsules(ch, out);
+                        }
+                    }
+                    Shape::Rect(rs)
+                        if rs.fill == Color32::from_rgb(0x1A, 0x20, 0x2C)
+                            && (rs.rect.width() - 74.0).abs() < 1.5
+                            && (rs.rect.height() - 28.0).abs() < 1.5 =>
+                    {
+                        out.push(rs.rect);
+                    }
+                    _ => {}
+                }
+            }
+            let mut capsules = Vec::new();
+            for cs in &out.shapes {
+                walk_capsules(&cs.shape, &mut capsules);
+            }
+            capsules.sort_by(|a, b| a.left().partial_cmp(&b.left()).unwrap());
+            out.textures_delta.clear();
+            (texts, capsules)
+        };
+
+        let (texts, capsules) = render_frame(&mut state, &mut cache);
+        assert!(texts.iter().any(|(t, _)| t == "/ 2"));
+        assert!(texts.iter().any(|(t, _)| t == "/ 12"));
+        assert_eq!(capsules.len(), 2, "expected S and Ep 74x28 capsules");
+        let season_rect = capsules[0];
+        let ep_stepper_rect = capsules[1];
+
+        // Clicking +1 Ep at S1 Ep 11 reaches S1 Ep 12 without marking Completed (since S2 remains)
+        let plus_ep_pos = texts.iter().find(|(t, _)| t == "+1 Ep").unwrap().1.center();
+        click_at(&mut state, &mut cache, plus_ep_pos);
+        assert_eq!(state.current_season, 1);
+        assert_eq!(state.current_episode, 12);
+        assert_eq!(state.status, WatchStatus::Watching);
+
+        // Clicking Ep right-arrow at S1 Ep 12 cannot exceed Season 1's 12-episode cap
+        let season_inc = Pos2::new(season_rect.right() - 10.0, season_rect.center().y);
+        let season_dec = Pos2::new(season_rect.left() + 10.0, season_rect.center().y);
+        let ep_inc = Pos2::new(ep_stepper_rect.right() - 10.0, ep_stepper_rect.center().y);
+        let ep_dec = Pos2::new(ep_stepper_rect.left() + 10.0, ep_stepper_rect.center().y);
+        click_at(&mut state, &mut cache, ep_inc);
+        assert_eq!(state.current_episode, 12);
+
+        // Switching to Season 2 (max 6 eps) via right-arrow clamps Ep 12 -> 6 and cannot exceed Season 2
+        click_at(&mut state, &mut cache, season_inc);
+        assert_eq!(state.current_season, 2);
+        assert_eq!(state.current_episode, 6);
+        click_at(&mut state, &mut cache, season_inc);
+        assert_eq!(state.current_season, 2);
+
+        // Left-arrows decrement Ep (6 -> 5) and Season (2 -> 1), then right-arrow restores Season 2
+        click_at(&mut state, &mut cache, ep_dec);
+        assert_eq!(state.current_episode, 5);
+        click_at(&mut state, &mut cache, season_dec);
+        assert_eq!(state.current_season, 1);
+        click_at(&mut state, &mut cache, season_inc);
+        assert_eq!(state.current_season, 2);
+
+        // From S2 Ep 5, clicking +1 Ep reaches S2 Ep 6 and marks Completed
+        state.current_episode = 5;
+        state.status = WatchStatus::Watching;
+        let (texts_s2, _) = render_frame(&mut state, &mut cache);
+        assert!(texts_s2.iter().any(|(t, _)| t == "/ 6"));
+        let plus_ep_s2 = texts_s2
+            .iter()
+            .find(|(t, _)| t == "+1 Ep")
+            .unwrap()
+            .1
+            .center();
+        let save_act = click_at(&mut state, &mut cache, plus_ep_s2);
+        assert_eq!(state.current_season, 2);
+        assert_eq!(state.current_episode, 6);
+        assert_eq!(state.status, WatchStatus::Completed);
+        assert!(matches!(save_act, Some(DetailsViewAction::SaveEntry(_))));
     }
 
     #[test]
@@ -4777,6 +5075,58 @@ mod tests {
         assert_eq!(state.current_episode, 1);
         assert_eq!(state.paused_at_seconds, 0);
         assert_eq!(state.timestamp_input, "00:00");
+
+        // 4. Per-episode runtime updates "Last Paused At:" total timestamp dynamically as S / Ep change
+        let mut ep_state = sample_details_state();
+        ep_state.item.media_type = "tv".to_string();
+        ep_state.item.runtime = 60; // Coarse fallback must NOT replace exact episode IMDb runtimes
+        ep_state.item.total_seasons = 2;
+        ep_state.item.total_episodes = 3;
+        ep_state.item.season_episode_counts = vec![2, 1];
+        ep_state.item.season_episode_runtimes = vec![vec![2820, 3480], vec![4680]];
+        ep_state.status = WatchStatus::Watching;
+        ep_state.current_season = 1;
+        ep_state.current_episode = 1;
+        ep_state.opened_at = std::time::Instant::now() - std::time::Duration::from_millis(250);
+
+        let run_tv = |s: &mut DetailsViewState, c: &mut ImageCache| -> Vec<(String, Rect)> {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1000.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        render_details_view(ui, None, s, "Discover", "US", true, c, &rt, &tx);
+                    });
+                },
+            );
+            let texts = collect_text_rects(&out.shapes);
+            out.textures_delta.clear();
+            texts
+        };
+
+        // S1 Ep 1 -> 47:00
+        let t_s1e1 = run_tv(&mut ep_state, &mut cache);
+        assert!(t_s1e1.iter().any(|(t, _)| t == "00:00 / 47:00 (0%)"));
+
+        // S1 Ep 2 -> 58:00
+        ep_state.current_episode = 2;
+        let t_s1e2 = run_tv(&mut ep_state, &mut cache);
+        assert!(t_s1e2.iter().any(|(t, _)| t == "00:00 / 58:00 (0%)"));
+
+        // S2 Ep 1 -> 01:18:00 (78 min finale)
+        ep_state.current_season = 2;
+        ep_state.current_episode = 1;
+        let t_s2e1 = run_tv(&mut ep_state, &mut cache);
+        assert!(t_s2e1.iter().any(|(t, _)| t == "00:00 / 01:18:00 (0%)"));
+
+        // Unknown runtime -> shows only "00:00" without fake "/ 01:00:00"
+        ep_state.item.runtime = 0;
+        ep_state.item.season_episode_runtimes.clear();
+        let t_unknown = run_tv(&mut ep_state, &mut cache);
+        assert!(t_unknown.iter().any(|(t, _)| t == "00:00"));
+        assert!(!t_unknown.iter().any(|(t, _)| t.contains("01:00:00")));
     }
 
     #[test]

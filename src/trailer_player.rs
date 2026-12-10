@@ -1852,6 +1852,8 @@ mod tests {
             runtime: 24,
             total_seasons: 21,
             total_episodes: 500,
+            season_episode_counts: Vec::new(),
+            season_episode_runtimes: Vec::new(),
             cast: Vec::new(),
             trailer_url: Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string()),
             watch_providers: None,

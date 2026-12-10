@@ -3,7 +3,8 @@ use crate::db::{
     save_discover_cache_at_path,
 };
 use crate::imdb::{
-    fetch_jikan_anime_details, fetch_jikan_discover_by_genre, fetch_jikan_search,
+    fetch_anilist_banner, fetch_imdb_episode_runtimes, fetch_jikan_anime_details,
+    fetch_jikan_discover_by_genre, fetch_jikan_search, fetch_omdb_episode_runtimes,
     fetch_tvmaze_details, fetch_wikipedia_synopsis, round_one_decimal, ImdbClient,
 };
 use crate::models::{AppEvent, MediaCategory, MediaGenre, MediaItem, PaginatedResults};
@@ -497,12 +498,31 @@ impl MediaService {
             }
         }
 
+        // 2b. Official IMDb GraphQL per-episode runtimes for episodic Web Series & Anime
+        if current.is_episodic()
+            && !current.imdb_id.trim().is_empty()
+            && has_missing_episode_runtimes(&current)
+        {
+            if let Some((counts, runtimes)) = fetch_imdb_episode_runtimes(
+                self.imdb.http_client(),
+                &current.imdb_id,
+                current.effective_total_seasons(),
+            )
+            .await
+            {
+                merge_episode_runtimes(&mut current, &counts, &runtimes, true);
+                enriched_early = true;
+            }
+        }
+
         // 3. Keyless Jikan (Anime) or TVMaze (Web Series) lookup for overview, genres, runtime, episodes, cast
         if current.is_anime
             && (current.overview.trim().is_empty()
                 || current.genres.is_empty()
                 || current.runtime <= 0
-                || current.total_episodes <= 0)
+                || current.total_episodes <= 0
+                || current.season_episode_counts.is_empty()
+                || has_missing_episode_runtimes(&current))
         {
             if let Some(jikan_item) = fetch_jikan_anime_details(
                 self.imdb.http_client(),
@@ -514,18 +534,48 @@ impl MediaService {
                 fill_missing_imdb_details(&mut current, &jikan_item);
                 enriched_early = true;
             }
+            if has_missing_episode_runtimes(&current) && !current.imdb_id.trim().is_empty() {
+                if let Some(tvmaze_item) =
+                    fetch_tvmaze_details(self.imdb.http_client(), &current.imdb_id, &current.title)
+                        .await
+                {
+                    fill_missing_imdb_details(&mut current, &tvmaze_item);
+                    enriched_early = true;
+                }
+            }
         } else if !current.is_anime
             && current.media_type == "tv"
             && (current.overview.trim().is_empty()
                 || current.genres.is_empty()
                 || current.runtime <= 0
-                || current.cast.is_empty())
+                || current.cast.is_empty()
+                || current.season_episode_counts.is_empty()
+                || has_missing_episode_runtimes(&current))
         {
             if let Some(tvmaze_item) =
                 fetch_tvmaze_details(self.imdb.http_client(), &current.imdb_id, &current.title)
                     .await
             {
                 fill_missing_imdb_details(&mut current, &tvmaze_item);
+                enriched_early = true;
+            }
+        }
+
+        // 3b. OMDb per-season episode runtime fallback if OMDB_API_KEY is present and gaps remain
+        if current.is_episodic()
+            && !omdb_api_key.trim().is_empty()
+            && !current.imdb_id.trim().is_empty()
+            && has_missing_episode_runtimes(&current)
+        {
+            if let Some((counts, runtimes)) = fetch_omdb_episode_runtimes(
+                self.imdb.http_client(),
+                omdb_api_key,
+                &current.imdb_id,
+                current.effective_total_seasons(),
+            )
+            .await
+            {
+                merge_episode_runtimes(&mut current, &counts, &runtimes, false);
                 enriched_early = true;
             }
         }
@@ -580,6 +630,17 @@ impl MediaService {
                 if let Ok(tmdb_full) = self.tmdb.details(tmdb_key, &tmdb_type, tmdb_id, region).await
                 {
                     merge_tmdb_secondary_assets(&mut current, &tmdb_full);
+                    if tmdb_type == "tv" && has_missing_episode_runtimes(&current) {
+                        let (counts, runtimes) = self
+                            .tmdb
+                            .fetch_tv_season_episode_runtimes(
+                                tmdb_key,
+                                tmdb_id,
+                                current.effective_total_seasons(),
+                            )
+                            .await;
+                        merge_episode_runtimes(&mut current, &counts, &runtimes, false);
+                    }
                 }
             }
         }
@@ -672,6 +733,14 @@ impl MediaService {
                 if !trimmed.is_empty() {
                     current.overview = trimmed.to_string();
                 }
+            }
+        }
+
+        if current.is_anime && current.backdrop_path.trim().is_empty() {
+            if let Some(banner_url) =
+                fetch_anilist_banner(self.imdb.http_client(), &current.title).await
+            {
+                current.backdrop_path = banner_url;
             }
         }
 
@@ -791,6 +860,89 @@ pub fn hydrate_items_from_ratings_db(items: &mut [MediaItem], db_path: &Path) {
     }
 }
 
+/// Returns `true` when an episodic item lacks per-episode runtime data or still has zero gaps.
+pub fn has_missing_episode_runtimes(item: &MediaItem) -> bool {
+    if !item.is_episodic() {
+        return false;
+    }
+    if item.season_episode_runtimes.is_empty() {
+        return true;
+    }
+    let expected_seasons = item.season_episode_counts.len();
+    if expected_seasons > 0 && item.season_episode_runtimes.len() < expected_seasons {
+        return true;
+    }
+    for (s_idx, ep_secs) in item.season_episode_runtimes.iter().enumerate() {
+        let target_len = item
+            .season_episode_counts
+            .get(s_idx)
+            .copied()
+            .unwrap_or(ep_secs.len() as i32)
+            .max(0) as usize;
+        if target_len == 0 {
+            continue;
+        }
+        if ep_secs.len() < target_len || ep_secs[..target_len].iter().any(|&sec| sec <= 0) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Merges per-season episode counts and per-episode runtimes (seconds) without wiping existing positive values.
+pub fn merge_episode_runtimes(
+    target: &mut MediaItem,
+    counts: &[i32],
+    runtimes: &[Vec<i32>],
+    overwrite_existing: bool,
+) {
+    if !counts.is_empty() {
+        let should_replace_counts = target.season_episode_counts.is_empty()
+            || (overwrite_existing
+                && (counts.len() > target.season_episode_counts.len()
+                    || counts.iter().sum::<i32>() >= target.season_episode_counts.iter().sum::<i32>()));
+        if should_replace_counts {
+            target.season_episode_counts = counts.to_vec();
+            target.total_seasons = counts.len() as i32;
+            let sum: i32 = counts.iter().copied().sum();
+            if sum > 0 && (target.total_episodes <= 0 || overwrite_existing) {
+                target.total_episodes = sum;
+            }
+        }
+    }
+
+    if !runtimes.is_empty() {
+        if target.season_episode_runtimes.len() < runtimes.len() {
+            target
+                .season_episode_runtimes
+                .resize(runtimes.len(), Vec::new());
+        }
+        for (s_idx, src_eps) in runtimes.iter().enumerate() {
+            let dst_eps = &mut target.season_episode_runtimes[s_idx];
+            if dst_eps.len() < src_eps.len() {
+                dst_eps.resize(src_eps.len(), 0);
+            }
+            for (ep_idx, &secs) in src_eps.iter().enumerate() {
+                if secs > 0 && (overwrite_existing || dst_eps[ep_idx] <= 0) {
+                    dst_eps[ep_idx] = secs;
+                }
+            }
+        }
+
+        let mut sum: i64 = 0;
+        let mut count: i64 = 0;
+        for &sec in target.season_episode_runtimes.iter().flatten() {
+            if sec > 0 {
+                sum += sec as i64;
+                count += 1;
+            }
+        }
+        if count > 0 && (target.runtime <= 0 || overwrite_existing) {
+            target.runtime = ((sum / count + 30) / 60).max(1) as i32;
+        }
+    }
+}
+
 /// Apply primary IMDb / OMDb details cleanly onto `target`.
 pub fn merge_imdb_details(target: &mut MediaItem, imdb: &MediaItem) {
     if !imdb.imdb_id.is_empty() {
@@ -825,6 +977,19 @@ pub fn merge_imdb_details(target: &mut MediaItem, imdb: &MediaItem) {
     }
     if imdb.total_episodes > 0 {
         target.total_episodes = imdb.total_episodes;
+    }
+    if !imdb.season_episode_counts.is_empty() {
+        target.season_episode_counts = imdb.season_episode_counts.clone();
+        target.total_seasons = imdb.season_episode_counts.len() as i32;
+        if target.total_episodes <= 0 {
+            let sum: i32 = imdb.season_episode_counts.iter().copied().sum();
+            if sum > 0 {
+                target.total_episodes = sum;
+            }
+        }
+    }
+    if !imdb.season_episode_runtimes.is_empty() {
+        merge_episode_runtimes(target, &[], &imdb.season_episode_runtimes, true);
     }
     if !imdb.cast.is_empty() {
         target.cast = imdb.cast.clone();
@@ -871,6 +1036,19 @@ pub fn fill_missing_imdb_details(target: &mut MediaItem, fallback: &MediaItem) {
     }
     if target.total_episodes <= 0 && fallback.total_episodes > 0 {
         target.total_episodes = fallback.total_episodes;
+    }
+    if target.season_episode_counts.is_empty() && !fallback.season_episode_counts.is_empty() {
+        target.season_episode_counts = fallback.season_episode_counts.clone();
+        target.total_seasons = fallback.season_episode_counts.len() as i32;
+        if target.total_episodes <= 0 {
+            let sum: i32 = fallback.season_episode_counts.iter().copied().sum();
+            if sum > 0 {
+                target.total_episodes = sum;
+            }
+        }
+    }
+    if !fallback.season_episode_runtimes.is_empty() {
+        merge_episode_runtimes(target, &[], &fallback.season_episode_runtimes, false);
     }
     if target.cast.is_empty() && !fallback.cast.is_empty() {
         target.cast = fallback.cast.clone();
@@ -926,6 +1104,19 @@ pub fn merge_tmdb_secondary_assets(target: &mut MediaItem, tmdb: &MediaItem) {
     }
     if target.total_episodes == 0 && tmdb.total_episodes > 0 {
         target.total_episodes = tmdb.total_episodes;
+    }
+    if target.season_episode_counts.is_empty() && !tmdb.season_episode_counts.is_empty() {
+        target.season_episode_counts = tmdb.season_episode_counts.clone();
+        target.total_seasons = tmdb.season_episode_counts.len() as i32;
+        if target.total_episodes <= 0 {
+            let sum: i32 = tmdb.season_episode_counts.iter().copied().sum();
+            if sum > 0 {
+                target.total_episodes = sum;
+            }
+        }
+    }
+    if !tmdb.season_episode_runtimes.is_empty() {
+        merge_episode_runtimes(target, &[], &tmdb.season_episode_runtimes, false);
     }
 
     // Fill missing cast portraits/characters without replacing IMDb cast
@@ -990,6 +1181,8 @@ mod tests {
             runtime: 45,
             total_seasons: 5,
             total_episodes: 62,
+            season_episode_counts: Vec::new(),
+            season_episode_runtimes: Vec::new(),
             cast: vec![CastMember {
                 id: 0,
                 name: "Bryan Cranston".to_string(),
@@ -1021,6 +1214,8 @@ mod tests {
             runtime: 50,
             total_seasons: 6,
             total_episodes: 63,
+            season_episode_counts: Vec::new(),
+            season_episode_runtimes: Vec::new(),
             cast: vec![CastMember {
                 id: 17419,
                 name: "Bryan Cranston".to_string(),
@@ -1204,6 +1399,8 @@ mod tests {
             runtime: 142,
             total_seasons: 0,
             total_episodes: 0,
+            season_episode_counts: Vec::new(),
+            season_episode_runtimes: Vec::new(),
             cast: Vec::new(),
             trailer_url: None,
             watch_providers: None,
@@ -1264,6 +1461,8 @@ mod tests {
             runtime: 0,
             total_seasons: 0,
             total_episodes: 0,
+            season_episode_counts: Vec::new(),
+            season_episode_runtimes: Vec::new(),
             cast: Vec::new(),
             trailer_url: None,
             watch_providers: None,

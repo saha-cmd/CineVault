@@ -24,6 +24,7 @@ pub const FROST_ACTIVE_PILL_FILL: Color32 = Color32::from_rgba_premultiplied(38,
 pub const FROST_ACTIVE_PILL_STROKE: Color32 = Color32::from_rgba_premultiplied(133, 107, 57, 140);
 pub const KEYCAP_FILL: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18);
 pub const HERO_SECONDARY_FILL: Color32 = Color32::from_rgba_premultiplied(22, 27, 37, 200);
+#[allow(dead_code)]
 pub const HERO_SECONDARY_STROKE: Color32 = Color32::from_rgba_premultiplied(45, 45, 45, 45);
 pub const RATING_PILL_FILL: Color32 = Color32::from_rgba_premultiplied(13, 17, 24, 215);
 pub const RATING_PILL_STROKE: Color32 = Color32::from_rgba_premultiplied(50, 38, 16, 55);
@@ -46,6 +47,7 @@ pub const GOLD_RATING: Color32 = Color32::from_rgb(0xF5, 0xC4, 0x51);
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF8, 0xFA, 0xFC);
 pub const TEXT_NAV_INACTIVE: Color32 = Color32::from_rgb(0xE2, 0xE8, 0xF0);
 pub const TEXT_HERO_EYEBROW: Color32 = Color32::from_rgb(0xCB, 0xD5, 0xE1);
+#[allow(dead_code)]
 pub const TEXT_HERO_SYNOPSIS: Color32 = Color32::from_rgb(0xE2, 0xE8, 0xF0);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x9C, 0xA3, 0xAF);
 pub const TEXT_DANGER: Color32 = Color32::from_rgb(0xF8, 0x71, 0x71);

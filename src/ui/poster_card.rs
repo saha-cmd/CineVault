@@ -745,9 +745,16 @@ pub fn draw_poster_card(
                 );
 
                 if entry.status == WatchStatus::Watching && entry.paused_at_seconds > 0 {
-                    let bottom_offset = if entry.runtime > 0 { 3.0 } else { 0.0 };
-                    if entry.runtime > 0 {
-                        let total_secs = (entry.runtime * 60).max(1) as f32;
+                    let ep_total_secs = if entry.is_episodic() {
+                        entry.episode_duration_seconds(entry.current_season, entry.current_episode)
+                    } else if entry.runtime > 0 {
+                        entry.runtime * 60
+                    } else {
+                        0
+                    };
+                    let bottom_offset = if ep_total_secs > 0 { 3.0 } else { 0.0 };
+                    if ep_total_secs > 0 {
+                        let total_secs = ep_total_secs.max(1) as f32;
                         let frac = (entry.paused_at_seconds as f32 / total_secs).clamp(0.0, 1.0);
                         let bar_track = Rect::from_min_max(
                             Pos2::new(poster_rect.left(), poster_rect.bottom() - 3.0),
@@ -1049,6 +1056,8 @@ mod tests {
             runtime: 120,
             total_seasons: 2,
             total_episodes: 24,
+            season_episode_counts: Vec::new(),
+            season_episode_runtimes: Vec::new(),
             cast: Vec::new(),
             trailer_url: None,
             watch_providers: None,

@@ -393,6 +393,62 @@ impl TmdbClient {
             .filter(|s| s.starts_with("tt"))
             .map(str::to_string))
     }
+
+    pub async fn fetch_tv_season_episode_runtimes(
+        &self,
+        api_key: &str,
+        tmdb_id: i64,
+        season_count: i32,
+    ) -> (Vec<i32>, Vec<Vec<i32>>) {
+        if api_key.trim().is_empty() || tmdb_id <= 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let limit = if season_count > 0 {
+            season_count.min(25)
+        } else {
+            10
+        };
+        let mut records = Vec::new();
+        for s in 1..=limit {
+            let path = format!("/tv/{tmdb_id}/season/{s}");
+            match self.get_json(api_key, &path, &[]).await {
+                Ok(val) => {
+                    let eps = parse_tmdb_season_episodes_json(&val);
+                    if eps.is_empty() && season_count <= 0 {
+                        break;
+                    }
+                    for (ep_num, secs) in eps {
+                        records.push((s, ep_num, secs));
+                    }
+                }
+                Err(_) => {
+                    if season_count <= 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        crate::imdb::assemble_season_episode_data(&records)
+    }
+}
+
+pub fn parse_tmdb_season_episodes_json(val: &Value) -> Vec<(i32, i32)> {
+    let Some(arr) = val.get("episodes").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for ep in arr {
+        let ep_num = ep
+            .get("episode_number")
+            .and_then(Value::as_i64)
+            .unwrap_or(0) as i32;
+        if ep_num < 1 {
+            continue;
+        }
+        let mins = ep.get("runtime").and_then(Value::as_i64).unwrap_or(0).max(0) as i32;
+        out.push((ep_num, mins.saturating_mul(60)));
+    }
+    out
 }
 
 pub fn parse_paginated_list(
@@ -496,6 +552,8 @@ pub fn parse_summary_item(val: &Value, default_media_type: Option<&str>) -> Opti
         runtime: 0,
         total_seasons: 0,
         total_episodes: 0,
+        season_episode_counts: Vec::new(),
+        season_episode_runtimes: Vec::new(),
         cast: Vec::new(),
         trailer_url: None,
         watch_providers: None,
@@ -593,10 +651,29 @@ pub fn parse_details_value(val: &Value, media_type: &str, region: &str) -> Optio
             .unwrap_or(0) as i32
     };
 
-    let total_seasons = val
-        .get("number_of_seasons")
-        .and_then(Value::as_i64)
-        .unwrap_or(0) as i32;
+    let mut season_entries: Vec<(i32, i32)> = val
+        .get("seasons")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| {
+                    let num = s.get("season_number").and_then(Value::as_i64).unwrap_or(0) as i32;
+                    let count = s.get("episode_count").and_then(Value::as_i64).unwrap_or(0) as i32;
+                    (num >= 1 && count > 0).then_some((num, count))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    season_entries.sort_by_key(|(num, _)| *num);
+    let season_episode_counts: Vec<i32> = season_entries.into_iter().map(|(_, c)| c).collect();
+
+    let total_seasons = if !season_episode_counts.is_empty() {
+        season_episode_counts.len() as i32
+    } else {
+        val.get("number_of_seasons")
+            .and_then(Value::as_i64)
+            .unwrap_or(0) as i32
+    };
     let total_episodes = val
         .get("number_of_episodes")
         .and_then(Value::as_i64)
@@ -637,6 +714,8 @@ pub fn parse_details_value(val: &Value, media_type: &str, region: &str) -> Optio
         runtime,
         total_seasons,
         total_episodes,
+        season_episode_counts,
+        season_episode_runtimes: Vec::new(),
         cast,
         trailer_url,
         watch_providers,
@@ -978,5 +1057,40 @@ mod tests {
         assert_eq!(names, vec!["Netflix", "Amazon Prime Video", "JioCinema", "YouTube Free"]);
         assert!(wp.rent.is_empty());
         assert!(wp.buy.is_empty());
+    }
+
+    #[test]
+    fn parse_details_value_extracts_sorted_season_episode_counts() {
+        let payload = json!({
+            "id": 1396,
+            "name": "Breaking Bad",
+            "first_air_date": "2008-01-20",
+            "number_of_seasons": 5,
+            "number_of_episodes": 62,
+            "seasons": [
+                { "season_number": 0, "episode_count": 11 },
+                { "season_number": 2, "episode_count": 13 },
+                { "season_number": 1, "episode_count": 7 },
+                { "season_number": 5, "episode_count": 16 },
+                { "season_number": 3, "episode_count": 13 },
+                { "season_number": 4, "episode_count": 13 }
+            ]
+        });
+
+        let item = parse_details_value(&payload, "tv", "US").expect("valid tv details");
+        assert_eq!(item.season_episode_counts, vec![7, 13, 13, 13, 16]);
+        assert_eq!(item.total_seasons, 5);
+        assert_eq!(item.total_episodes, 62);
+
+        let season_json = json!({
+            "episodes": [
+                { "episode_number": 1, "runtime": 47 },
+                { "episode_number": 2, "runtime": 78 }
+            ]
+        });
+        assert_eq!(
+            parse_tmdb_season_episodes_json(&season_json),
+            vec![(1, 2820), (2, 4680)]
+        );
     }
 }

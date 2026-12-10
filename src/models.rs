@@ -405,6 +405,10 @@ pub struct MediaItem {
     #[serde(default)]
     pub total_episodes: i32,
     #[serde(default)]
+    pub season_episode_counts: Vec<i32>,
+    #[serde(default)]
+    pub season_episode_runtimes: Vec<Vec<i32>>,
+    #[serde(default)]
     pub cast: Vec<CastMember>,
     #[serde(default)]
     pub trailer_url: Option<String>,
@@ -432,6 +436,25 @@ impl MediaItem {
             || self.is_anime
             || self.total_seasons > 0
             || self.total_episodes > 0
+            || !self.season_episode_counts.is_empty()
+            || !self.season_episode_runtimes.is_empty()
+    }
+
+    pub fn effective_total_seasons(&self) -> i32 {
+        effective_total_seasons_impl(&self.season_episode_counts, self.total_seasons)
+    }
+
+    pub fn max_episodes_for_season(&self, season: i32) -> i32 {
+        max_episodes_for_season_impl(
+            &self.season_episode_counts,
+            self.total_seasons,
+            self.total_episodes,
+            season,
+        )
+    }
+
+    pub fn episode_duration_seconds(&self, season: i32, episode: i32) -> i32 {
+        episode_duration_seconds_impl(&self.season_episode_runtimes, self.runtime, season, episode)
     }
 
     /// Canonical identifier used to match items across Discover, Search, and Library.
@@ -473,6 +496,8 @@ impl MediaItem {
             runtime: self.runtime,
             total_seasons: self.total_seasons,
             total_episodes: self.total_episodes,
+            season_episode_counts: self.season_episode_counts.clone(),
+            season_episode_runtimes: self.season_episode_runtimes.clone(),
             status,
             personal_rating: 0,
             personal_notes: String::new(),
@@ -523,6 +548,10 @@ pub struct LibraryEntry {
     pub total_seasons: i32,
     #[serde(default)]
     pub total_episodes: i32,
+    #[serde(default)]
+    pub season_episode_counts: Vec<i32>,
+    #[serde(default)]
+    pub season_episode_runtimes: Vec<Vec<i32>>,
     #[serde(default, deserialize_with = "deserialize_status_lossy")]
     pub status: WatchStatus,
     #[serde(default)]
@@ -634,6 +663,25 @@ impl LibraryEntry {
             || self.is_anime
             || self.total_seasons > 0
             || self.total_episodes > 0
+            || !self.season_episode_counts.is_empty()
+            || !self.season_episode_runtimes.is_empty()
+    }
+
+    pub fn effective_total_seasons(&self) -> i32 {
+        effective_total_seasons_impl(&self.season_episode_counts, self.total_seasons)
+    }
+
+    pub fn max_episodes_for_season(&self, season: i32) -> i32 {
+        max_episodes_for_season_impl(
+            &self.season_episode_counts,
+            self.total_seasons,
+            self.total_episodes,
+            season,
+        )
+    }
+
+    pub fn episode_duration_seconds(&self, season: i32, episode: i32) -> i32 {
+        episode_duration_seconds_impl(&self.season_episode_runtimes, self.runtime, season, episode)
     }
 
     pub fn unique_key(&self) -> String {
@@ -668,6 +716,8 @@ impl LibraryEntry {
             runtime: self.runtime,
             total_seasons: self.total_seasons,
             total_episodes: self.total_episodes,
+            season_episode_counts: self.season_episode_counts.clone(),
+            season_episode_runtimes: self.season_episode_runtimes.clone(),
             cast: Vec::new(),
             trailer_url: None,
             watch_providers: None,
@@ -675,6 +725,99 @@ impl LibraryEntry {
             metacritic_score: None,
         }
     }
+}
+
+fn effective_total_seasons_impl(season_episode_counts: &[i32], fallback_total_seasons: i32) -> i32 {
+    if !season_episode_counts.is_empty() {
+        season_episode_counts.len() as i32
+    } else {
+        fallback_total_seasons.max(0)
+    }
+}
+
+fn episode_duration_seconds_impl(
+    season_episode_runtimes: &[Vec<i32>],
+    fallback_runtime_mins: i32,
+    season: i32,
+    episode: i32,
+) -> i32 {
+    if season >= 1 && (season as usize) <= season_episode_runtimes.len() {
+        let season_eps = &season_episode_runtimes[(season - 1) as usize];
+        let ep_idx = (episode.max(1) - 1) as usize;
+        if ep_idx < season_eps.len() && season_eps[ep_idx] > 0 {
+            return season_eps[ep_idx];
+        }
+        let mut sum: i64 = 0;
+        let mut count: i64 = 0;
+        for &secs in season_eps {
+            if secs > 0 {
+                sum += secs as i64;
+                count += 1;
+            }
+        }
+        if count > 0 {
+            return (sum / count) as i32;
+        }
+    }
+    if fallback_runtime_mins > 0 {
+        fallback_runtime_mins * 60
+    } else {
+        0
+    }
+}
+
+fn max_episodes_for_season_impl(
+    season_episode_counts: &[i32],
+    fallback_total_seasons: i32,
+    fallback_total_episodes: i32,
+    season: i32,
+) -> i32 {
+    if season >= 1 && (season as usize) <= season_episode_counts.len() {
+        season_episode_counts[(season - 1) as usize].max(0)
+    } else if effective_total_seasons_impl(season_episode_counts, fallback_total_seasons) <= 1
+        && fallback_total_episodes > 0
+    {
+        fallback_total_episodes
+    } else {
+        0
+    }
+}
+
+/// Strictly clamps `(season, episode)` against per-season episode counts when available,
+/// falling back to `fallback_total_seasons` / `fallback_total_episodes` when counts are absent.
+pub fn clamp_season_and_episode(
+    season: i32,
+    episode: i32,
+    season_episode_counts: &[i32],
+    fallback_total_seasons: i32,
+    fallback_total_episodes: i32,
+) -> (i32, i32) {
+    let max_s = if !season_episode_counts.is_empty() {
+        season_episode_counts.len() as i32
+    } else if fallback_total_seasons > 0 {
+        fallback_total_seasons
+    } else {
+        999
+    };
+    let clamped_s = season.clamp(1, max_s.max(1));
+    let max_ep = if (clamped_s as usize) <= season_episode_counts.len() {
+        season_episode_counts[(clamped_s - 1) as usize].max(0)
+    } else if max_s == 1 && fallback_total_episodes > 0 {
+        fallback_total_episodes
+    } else if season_episode_counts.is_empty()
+        && fallback_total_seasons <= 0
+        && fallback_total_episodes > 0
+    {
+        fallback_total_episodes
+    } else {
+        0
+    };
+    let clamped_ep = if max_ep > 0 {
+        episode.clamp(0, max_ep)
+    } else {
+        episode.max(0)
+    };
+    (clamped_s, clamped_ep)
 }
 
 pub fn canonical_media_key(imdb_id: &str, tmdb_id: i64, media_type: &str) -> String {
@@ -873,6 +1016,8 @@ mod tests {
             runtime: 0,
             total_seasons: 0,
             total_episodes: 0,
+            season_episode_counts: Vec::new(),
+            season_episode_runtimes: Vec::new(),
             cast: Vec::new(),
             trailer_url: None,
             watch_providers: None,
@@ -932,5 +1077,68 @@ mod tests {
 
         let parsed: WatchStatus = serde_json::from_str("\"Plan to Watch\"").unwrap();
         assert_eq!(parsed, WatchStatus::WatchLater);
+    }
+
+    #[test]
+    fn clamp_season_and_episode_enforces_per_season_limits_and_switching() {
+        let counts = vec![24, 12, 8];
+
+        // Caps season to 1..=counts.len() and episode to counts[season - 1]
+        assert_eq!(clamp_season_and_episode(0, 5, &counts, 3, 44), (1, 5));
+        assert_eq!(clamp_season_and_episode(5, 99, &counts, 3, 44), (3, 8));
+        assert_eq!(clamp_season_and_episode(1, 30, &counts, 3, 44), (1, 24));
+        assert_eq!(clamp_season_and_episode(2, 15, &counts, 3, 44), (2, 12));
+
+        // Switching from a longer season (S1 Ep 24) to a shorter season (S3, max 8) clamps Ep downward
+        assert_eq!(clamp_season_and_episode(3, 24, &counts, 3, 44), (3, 8));
+
+        // Single-season fallback uses fallback_total_episodes
+        assert_eq!(clamp_season_and_episode(2, 20, &[], 1, 13), (1, 13));
+
+        // Unknown multi-season breakdown does not apply total_episodes as per-season cap
+        assert_eq!(clamp_season_and_episode(2, 10, &[], 3, 30), (2, 10));
+
+        let mut item = dummy_item_with_genres(&["Action"], true);
+        item.season_episode_counts = counts.clone();
+        item.total_seasons = 3;
+        item.total_episodes = 44;
+        assert_eq!(item.effective_total_seasons(), 3);
+        assert_eq!(item.max_episodes_for_season(1), 24);
+        assert_eq!(item.max_episodes_for_season(2), 12);
+        assert_eq!(item.max_episodes_for_season(3), 8);
+        assert_eq!(item.max_episodes_for_season(4), 0);
+
+        let entry = item.to_library_entry(WatchStatus::Watching);
+        assert_eq!(entry.effective_total_seasons(), 3);
+        assert_eq!(entry.max_episodes_for_season(2), 12);
+        assert_eq!(entry.to_media_item().season_episode_counts, counts);
+    }
+
+    #[test]
+    fn episode_duration_seconds_returns_exact_per_episode_runtime_and_no_fake_1h() {
+        let mut item = dummy_item_with_genres(&["Drama"], false);
+        item.media_type = "tv".to_string();
+        item.runtime = 60; // Coarse series average must be overridden by exact episode runtimes
+        item.season_episode_counts = vec![3, 2];
+        item.season_episode_runtimes = vec![vec![2820, 3180, 0], vec![4680, 2940]];
+
+        // Ep 0 previews Episode 1; Ep 1, 2 return exact seconds; Ep 3 averages positive S1 durations
+        assert_eq!(item.episode_duration_seconds(1, 0), 2820);
+        assert_eq!(item.episode_duration_seconds(1, 1), 2820);
+        assert_eq!(item.episode_duration_seconds(1, 2), 3180);
+        assert_eq!(item.episode_duration_seconds(1, 3), 3000);
+        assert_eq!(item.episode_duration_seconds(2, 1), 4680);
+        assert_eq!(item.episode_duration_seconds(2, 2), 2940);
+
+        let entry = item.to_library_entry(WatchStatus::Watching);
+        assert_eq!(entry.episode_duration_seconds(1, 2), 3180);
+        assert_eq!(entry.episode_duration_seconds(2, 1), 4680);
+        assert_eq!(entry.to_media_item().season_episode_runtimes, item.season_episode_runtimes);
+
+        // When both season_episode_runtimes is empty and runtime == 0, returns 0 (never 3600s)
+        let mut unknown = dummy_item_with_genres(&["Drama"], false);
+        unknown.media_type = "tv".to_string();
+        unknown.runtime = 0;
+        assert_eq!(unknown.episode_duration_seconds(1, 1), 0);
     }
 }

@@ -2,9 +2,9 @@ use crate::db::{lookup_imdb_ratings_at_path, sync_imdb_ratings_from_gzip_reader}
 use crate::media_service::{format_reqwest_error, resilient_client_builder, send_with_retry};
 use crate::models::{CastMember, MediaCategory, MediaGenre, MediaItem, PaginatedResults};
 use crate::tmdb::install_rustls_provider;
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, USER_AGENT};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, USER_AGENT};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::time::Duration;
 
@@ -652,6 +652,8 @@ impl ImdbClient {
                 runtime: 0,
                 total_seasons: 0,
                 total_episodes: 0,
+                season_episode_counts: Vec::new(),
+                season_episode_runtimes: Vec::new(),
                 cast: Vec::new(),
                 trailer_url: None,
                 watch_providers: None,
@@ -986,6 +988,8 @@ pub fn parse_imdb_json_ld_html(html: &str, imdb_id: &str) -> Option<MediaItem> {
             runtime,
             total_seasons: 0,
             total_episodes: 0,
+            season_episode_counts: Vec::new(),
+            season_episode_runtimes: Vec::new(),
             cast,
             trailer_url: None,
             watch_providers: None,
@@ -1017,6 +1021,8 @@ fn empty_keyless_media_item(media_type: &str, is_anime: bool, source: &str) -> M
         runtime: 0,
         total_seasons: 0,
         total_episodes: 0,
+        season_episode_counts: Vec::new(),
+        season_episode_runtimes: Vec::new(),
         cast: Vec::new(),
         trailer_url: None,
         watch_providers: None,
@@ -1386,6 +1392,391 @@ pub fn parse_tvmaze_show_json(val: &Value) -> Option<MediaItem> {
     }
 }
 
+/// Groups 1-based `(season_num, ep_num, runtime_secs)` records into contiguous
+/// `(season_episode_counts, season_episode_runtimes)` per season.
+pub fn assemble_season_episode_data(records: &[(i32, i32, i32)]) -> (Vec<i32>, Vec<Vec<i32>>) {
+    let mut by_season: BTreeMap<i32, BTreeMap<i32, i32>> = BTreeMap::new();
+    let mut max_season = 0i32;
+    for &(s, ep, secs) in records {
+        if s < 1 || ep < 1 {
+            continue;
+        }
+        max_season = max_season.max(s);
+        let entry = by_season
+            .entry(s)
+            .or_default()
+            .entry(ep)
+            .or_insert(0);
+        if secs > *entry {
+            *entry = secs;
+        }
+    }
+    if max_season <= 0 {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut counts = Vec::with_capacity(max_season as usize);
+    let mut runtimes = Vec::with_capacity(max_season as usize);
+    for s in 1..=max_season {
+        if let Some(ep_map) = by_season.get(&s) {
+            let max_ep = ep_map.keys().copied().max().unwrap_or(0);
+            let mut ep_secs = vec![0i32; max_ep.max(0) as usize];
+            for (&ep, &secs) in ep_map {
+                if ep >= 1 && (ep as usize) <= ep_secs.len() {
+                    ep_secs[(ep - 1) as usize] = secs.max(0);
+                }
+            }
+            counts.push(max_ep.max(0));
+            runtimes.push(ep_secs);
+        } else {
+            counts.push(0);
+            runtimes.push(Vec::new());
+        }
+    }
+    (counts, runtimes)
+}
+
+/// Parses one season page from IMDb's GraphQL `episodes` response into `(season, episode, seconds)`.
+pub fn parse_imdb_episode_runtimes_page(val: &Value) -> Vec<(i32, i32, i32)> {
+    let Some(edges) = val
+        .get("data")
+        .and_then(|d| d.get("title"))
+        .and_then(|t| t.get("episodes"))
+        .and_then(|e| e.get("episodes"))
+        .and_then(|e| e.get("edges"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::with_capacity(edges.len());
+    for edge in edges {
+        let Some(node) = edge.get("node") else {
+            continue;
+        };
+        let ep_info = node.get("series").and_then(|s| s.get("episodeNumber"));
+        let s_num = ep_info
+            .and_then(|e| e.get("seasonNumber"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0) as i32;
+        let ep_num = ep_info
+            .and_then(|e| e.get("episodeNumber"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0) as i32;
+        let secs = node
+            .get("runtime")
+            .and_then(|r| r.get("seconds"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0) as i32;
+        if s_num >= 1 && ep_num >= 1 {
+            out.push((s_num, ep_num, secs.max(0)));
+        }
+    }
+    out
+}
+
+async fn fetch_imdb_graphql_season_page(
+    client: &reqwest::Client,
+    imdb_id: &str,
+    season: i32,
+) -> Option<Vec<(i32, i32, i32)>> {
+    const QUERY: &str = "query($id: ID!,$season: String!) { title(id: $id) { episodes { episodes(first: 250, filter: { season:$season }) { edges { node { series { episodeNumber { seasonNumber episodeNumber } } runtime { seconds } } } } } } }";
+    let body = serde_json::json!({
+        "query": QUERY,
+        "variables": {
+            "id": imdb_id,
+            "season": season.to_string()
+        }
+    });
+    let resp = client
+        .post("https://caching.graphql.imdb.com/")
+        .header(CONTENT_TYPE, "application/json")
+        .header(ACCEPT, "application/json")
+        .header("x-imdb-client-name", "imdb-web-next")
+        .header(USER_AGENT, KEYLESS_API_USER_AGENT)
+        .json(&body)
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: Value = resp.json().await.ok()?;
+    Some(parse_imdb_episode_runtimes_page(&val))
+}
+
+/// Fetches exact per-season, per-episode runtimes (seconds) from IMDb's GraphQL endpoint.
+pub async fn fetch_imdb_episode_runtimes(
+    client: &reqwest::Client,
+    imdb_id: &str,
+    max_seasons_hint: i32,
+) -> Option<(Vec<i32>, Vec<Vec<i32>>)> {
+    let clean_id = imdb_id.trim();
+    if !clean_id.starts_with("tt") {
+        return None;
+    }
+    let season_limit = if max_seasons_hint > 0 {
+        max_seasons_hint.min(25)
+    } else {
+        25
+    };
+
+    let mut all_records: Vec<(i32, i32, i32)> = Vec::new();
+    let s1 = fetch_imdb_graphql_season_page(client, clean_id, 1).await?;
+    if s1.is_empty() && max_seasons_hint <= 0 {
+        return None;
+    }
+    all_records.extend(s1);
+
+    if season_limit > 1 {
+        if max_seasons_hint > 0 {
+            for chunk_start in (2..=season_limit).step_by(4) {
+                let chunk_end = (chunk_start + 3).min(season_limit);
+                let mut set = tokio::task::JoinSet::new();
+                for s in chunk_start..=chunk_end {
+                    let c = client.clone();
+                    let id = clean_id.to_string();
+                    set.spawn(async move { fetch_imdb_graphql_season_page(&c, &id, s).await });
+                }
+                while let Some(res) = set.join_next().await {
+                    if let Ok(Some(rows)) = res {
+                        all_records.extend(rows);
+                    }
+                }
+            }
+        } else {
+            for s in 2..=season_limit {
+                match fetch_imdb_graphql_season_page(client, clean_id, s).await {
+                    Some(rows) if !rows.is_empty() => all_records.extend(rows),
+                    _ => break,
+                }
+            }
+        }
+    }
+
+    let (counts, runtimes) = assemble_season_episode_data(&all_records);
+    let has_any_positive = runtimes.iter().flatten().any(|&sec| sec > 0);
+    if counts.is_empty() || !has_any_positive {
+        None
+    } else {
+        Some((counts, runtimes))
+    }
+}
+
+/// Parses TVMaze `/shows/{id}/episodes` into `(season_episode_counts, season_episode_runtimes)`.
+pub fn parse_tvmaze_episodes_runtimes_json(episodes_val: &Value) -> (Vec<i32>, Vec<Vec<i32>>) {
+    let Some(arr) = episodes_val.as_array() else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut records = Vec::with_capacity(arr.len());
+    for ep in arr {
+        let s_num = ep.get("season").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let ep_num = ep.get("number").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let mins = ep.get("runtime").and_then(Value::as_i64).unwrap_or(0).max(0) as i32;
+        if s_num >= 1 && ep_num >= 1 {
+            records.push((s_num, ep_num, mins.saturating_mul(60)));
+        }
+    }
+    assemble_season_episode_data(&records)
+}
+
+/// Parses OMDb `Runtime` strings such as `"47 min"` or `"1 h 12 min"` into minutes.
+pub fn parse_omdb_runtime_minutes(raw: &str) -> i32 {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("N/A") {
+        return 0;
+    }
+    if trimmed.to_ascii_lowercase().contains('h') {
+        return parse_jikan_duration_minutes(trimmed);
+    }
+    trimmed
+        .split_whitespace()
+        .next()
+        .and_then(|n| n.parse::<i32>().ok())
+        .unwrap_or(0)
+        .max(0)
+}
+
+/// Parses OMDb `&Season={s}` response JSON into `(episode_number, runtime_seconds)` tuples.
+pub fn parse_omdb_season_episodes(val: &Value) -> Vec<(i32, i32)> {
+    let ok = val
+        .get("Response")
+        .and_then(Value::as_str)
+        .map(|s| s.eq_ignore_ascii_case("True"))
+        .unwrap_or(false);
+    if !ok {
+        return Vec::new();
+    }
+    let Some(arr) = val.get("Episodes").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for ep in arr {
+        let ep_num = ep
+            .get("Episode")
+            .and_then(Value::as_str)
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(0);
+        if ep_num < 1 {
+            continue;
+        }
+        let mins = ep
+            .get("Runtime")
+            .and_then(Value::as_str)
+            .map(parse_omdb_runtime_minutes)
+            .unwrap_or(0);
+        out.push((ep_num, mins.saturating_mul(60)));
+    }
+    out
+}
+
+/// Fetches per-episode runtimes via OMDb `&Season={s}` when an `OMDB_API_KEY` is configured.
+pub async fn fetch_omdb_episode_runtimes(
+    client: &reqwest::Client,
+    omdb_api_key: &str,
+    imdb_id: &str,
+    season_count: i32,
+) -> Option<(Vec<i32>, Vec<Vec<i32>>)> {
+    let key = omdb_api_key.trim();
+    let clean_id = imdb_id.trim();
+    if key.is_empty() || !clean_id.starts_with("tt") {
+        return None;
+    }
+    let limit = if season_count > 0 {
+        season_count.min(25)
+    } else {
+        10
+    };
+    let mut records = Vec::new();
+    for s in 1..=limit {
+        let resp = send_with_retry(|| {
+            client
+                .get(OMDB_BASE_URL)
+                .query(&[("apikey", key), ("i", clean_id), ("Season", &s.to_string())])
+        })
+        .await
+        .ok()?;
+        if !resp.status().is_success() {
+            break;
+        }
+        let Ok(val) = resp.json::<Value>().await else {
+            break;
+        };
+        let eps = parse_omdb_season_episodes(&val);
+        if eps.is_empty() {
+            if season_count <= 0 {
+                break;
+            }
+            continue;
+        }
+        for (ep_num, secs) in eps {
+            records.push((s, ep_num, secs));
+        }
+    }
+    let (counts, runtimes) = assemble_season_episode_data(&records);
+    let has_any = runtimes.iter().flatten().any(|&sec| sec > 0);
+    if counts.is_empty() || !has_any {
+        None
+    } else {
+        Some((counts, runtimes))
+    }
+}
+
+/// Parses TVMaze `/shows/{id}/seasons` (and optional `/shows/{id}/episodes` fallback)
+/// into an ordered `Vec<i32>` of episode counts per season (`[s1_eps, s2_eps, ...]`).
+pub fn parse_tvmaze_seasons_json(seasons_val: &Value, episodes_val: Option<&Value>) -> Vec<i32> {
+    let Some(seasons_arr) = seasons_val.as_array() else {
+        return Vec::new();
+    };
+    let mut episode_counts_by_num: HashMap<i64, i32> = HashMap::new();
+    if let Some(arr) = episodes_val.and_then(Value::as_array) {
+        for ep in arr {
+            let s_num = ep.get("season").and_then(Value::as_i64).unwrap_or(0);
+            if s_num >= 1 {
+                *episode_counts_by_num.entry(s_num).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut rows: Vec<(i64, i32)> = Vec::new();
+    for season in seasons_arr {
+        let num = season.get("number").and_then(Value::as_i64).unwrap_or(0);
+        if num < 1 {
+            continue;
+        }
+        let order = season
+            .get("episodeOrder")
+            .and_then(Value::as_i64)
+            .map(|n| n as i32)
+            .filter(|&n| n > 0)
+            .or_else(|| episode_counts_by_num.get(&num).copied().filter(|&n| n > 0))
+            .unwrap_or(0);
+        if order > 0 {
+            rows.push((num, order));
+        }
+    }
+    rows.sort_by_key(|(num, _)| *num);
+    rows.into_iter().map(|(_, count)| count).collect()
+}
+
+async fn populate_tvmaze_seasons(client: &reqwest::Client, show_id: i64, item: &mut MediaItem) {
+    if show_id <= 0 {
+        return;
+    }
+    let seasons_url = format!("https://api.tvmaze.com/shows/{show_id}/seasons");
+    let ep_url = format!("https://api.tvmaze.com/shows/{show_id}/episodes");
+    let c_ep = client.clone();
+    let ep_task = tokio::spawn(async move { send_keyless_json_get(&c_ep, &ep_url).await });
+    let seasons_opt = send_keyless_json_get(client, &seasons_url).await;
+    let episodes_opt = ep_task.await.ok().flatten();
+
+    let (ep_counts, mut ep_runtimes) = episodes_opt
+        .as_ref()
+        .map(parse_tvmaze_episodes_runtimes_json)
+        .unwrap_or_default();
+
+    let mut counts = seasons_opt
+        .as_ref()
+        .map(|s| parse_tvmaze_seasons_json(s, episodes_opt.as_ref()))
+        .unwrap_or_default();
+
+    if counts.is_empty() && !ep_counts.is_empty() {
+        counts = ep_counts;
+    } else if !counts.is_empty() && !ep_runtimes.is_empty() {
+        if ep_runtimes.len() < counts.len() {
+            ep_runtimes.resize(counts.len(), Vec::new());
+        }
+        for (idx, &target_len) in counts.iter().enumerate() {
+            let target_usize = target_len.max(0) as usize;
+            if ep_runtimes[idx].len() < target_usize {
+                ep_runtimes[idx].resize(target_usize, 0);
+            }
+        }
+    }
+
+    if !counts.is_empty() {
+        item.total_seasons = counts.len() as i32;
+        item.total_episodes = counts.iter().copied().sum();
+        item.season_episode_counts = counts;
+    }
+    if !ep_runtimes.is_empty() {
+        if item.runtime <= 0 {
+            let mut sum = 0i64;
+            let mut n = 0i64;
+            for &sec in ep_runtimes.iter().flatten() {
+                if sec > 0 {
+                    sum += sec as i64;
+                    n += 1;
+                }
+            }
+            if n > 0 {
+                item.runtime = ((sum / n + 30) / 60).max(1) as i32;
+            }
+        }
+        item.season_episode_runtimes = ep_runtimes;
+    }
+}
+
 /// Keyless TVMaze lookup for Web Series (`media_type == "tv"`).
 pub async fn fetch_tvmaze_details(
     client: &reqwest::Client,
@@ -1403,12 +1794,14 @@ pub async fn fetch_tvmaze_details(
             if show_id > 0 && lookup_val.get("_embedded").is_none() {
                 let embed_url = format!("https://api.tvmaze.com/shows/{show_id}?embed=cast");
                 if let Some(full_val) = send_keyless_json_get(client, &embed_url).await {
-                    if let Some(parsed) = parse_tvmaze_show_json(&full_val) {
+                    if let Some(mut parsed) = parse_tvmaze_show_json(&full_val) {
+                        populate_tvmaze_seasons(client, show_id, &mut parsed).await;
                         return Some(parsed);
                     }
                 }
             }
-            if let Some(parsed) = parse_tvmaze_show_json(&lookup_val) {
+            if let Some(mut parsed) = parse_tvmaze_show_json(&lookup_val) {
+                populate_tvmaze_seasons(client, show_id, &mut parsed).await;
                 return Some(parsed);
             }
         }
@@ -1421,11 +1814,53 @@ pub async fn fetch_tvmaze_details(
             encode_uri_component(clean_title)
         );
         if let Some(val) = send_keyless_json_get(client, &search_url).await {
-            return parse_tvmaze_show_json(&val);
+            let show_id = val.get("id").and_then(Value::as_i64).unwrap_or(0);
+            if let Some(mut parsed) = parse_tvmaze_show_json(&val) {
+                populate_tvmaze_seasons(client, show_id, &mut parsed).await;
+                return Some(parsed);
+            }
         }
     }
 
     None
+}
+
+/// Parses an AniList GraphQL `Media.bannerImage` payload into a clean HTTPS/HTTP URL.
+pub fn parse_anilist_banner_response(val: &Value) -> Option<String> {
+    let url = val
+        .get("data")
+        .and_then(|d| d.get("Media"))
+        .and_then(|m| m.get("bannerImage"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))?;
+    Some(url.to_string())
+}
+
+/// Keyless AniList GraphQL lookup fetching a widescreen `bannerImage` URL for trending anime.
+pub async fn fetch_anilist_banner(http: &reqwest::Client, title: &str) -> Option<String> {
+    let clean_title = title.trim();
+    if clean_title.is_empty() {
+        return None;
+    }
+    const QUERY: &str = "query ($search: String) { Media(search: $search, type: ANIME) { bannerImage } }";
+    let body = serde_json::json!({
+        "query": QUERY,
+        "variables": { "search": clean_title }
+    });
+    let resp = http
+        .post("https://graphql.anilist.co")
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: Value = resp.json().await.ok()?;
+    parse_anilist_banner_response(&val)
 }
 
 fn parse_jikan_anime_entry(entry: &Value) -> MediaItem {
@@ -1470,11 +1905,18 @@ fn parse_jikan_anime_entry(entry: &Value) -> MediaItem {
         .get("episodes")
         .and_then(Value::as_i64)
         .unwrap_or(0) as i32;
+    if item.media_type == "tv" && item.total_episodes > 0 {
+        item.total_seasons = 1;
+        item.season_episode_counts = vec![item.total_episodes];
+    }
     item.runtime = entry
         .get("duration")
         .and_then(Value::as_str)
         .map(parse_jikan_duration_minutes)
         .unwrap_or(0);
+    if item.media_type == "tv" && item.total_episodes > 0 && item.runtime > 0 {
+        item.season_episode_runtimes = vec![vec![item.runtime * 60; item.total_episodes as usize]];
+    }
     item.release_year = entry
         .get("year")
         .and_then(Value::as_i64)
@@ -1508,6 +1950,14 @@ pub fn parse_jikan_anime_search_response(
     target_title: &str,
     target_year: &str,
 ) -> Option<MediaItem> {
+    parse_jikan_anime_search_entry_with_id(val, target_title, target_year).map(|(_, item)| item)
+}
+
+fn parse_jikan_anime_search_entry_with_id(
+    val: &Value,
+    target_title: &str,
+    target_year: &str,
+) -> Option<(i64, MediaItem)> {
     let data = val.get("data")?.as_array()?;
     if data.is_empty() {
         return None;
@@ -1569,7 +2019,9 @@ pub fn parse_jikan_anime_search_response(
     }
 
     let (_, idx) = best_idx?;
-    let item = parse_jikan_anime_entry(&data[idx]);
+    let raw_entry = &data[idx];
+    let mal_id = raw_entry.get("mal_id").and_then(Value::as_i64).unwrap_or(0);
+    let item = parse_jikan_anime_entry(raw_entry);
 
     if item.overview.is_empty()
         && item.genres.is_empty()
@@ -1578,8 +2030,41 @@ pub fn parse_jikan_anime_search_response(
     {
         None
     } else {
-        Some(item)
+        Some((mal_id, item))
     }
+}
+
+/// Extracts `(prequel_mal_id, sequel_mal_id)` for `"anime"` entries from Jikan `/anime/{id}/relations`.
+pub fn parse_jikan_relations_sequel_prequel(val: &Value) -> (Option<i64>, Option<i64>) {
+    let Some(data) = val.get("data").and_then(Value::as_array) else {
+        return (None, None);
+    };
+    let mut prequel = None;
+    let mut sequel = None;
+    for rel in data {
+        let kind = rel.get("relation").and_then(Value::as_str).unwrap_or("").trim();
+        let target = if kind.eq_ignore_ascii_case("Prequel") {
+            &mut prequel
+        } else if kind.eq_ignore_ascii_case("Sequel") {
+            &mut sequel
+        } else {
+            continue;
+        };
+        if target.is_none() {
+            if let Some(entries) = rel.get("entry").and_then(Value::as_array) {
+                *target = entries.iter().find_map(|e| {
+                    let is_anime = e
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .map(|t| t.eq_ignore_ascii_case("anime"))
+                        .unwrap_or(false);
+                    let id = e.get("mal_id").and_then(Value::as_i64).unwrap_or(0);
+                    (is_anime && id > 0).then_some(id)
+                });
+            }
+        }
+    }
+    (prequel, sequel)
 }
 
 /// Parses Jikan v4 `/anime` paginated list response into `(items, total_pages)`.
@@ -1670,7 +2155,8 @@ pub async fn fetch_jikan_search(
     Ok(items)
 }
 
-/// Keyless Jikan (MyAnimeList) lookup for Anime (`is_anime == true`).
+/// Keyless Jikan (MyAnimeList) lookup for Anime (`is_anime == true`), walking sequel/prequel
+/// `TV` / `ONA` relations to build multi-season episode counts when available.
 pub async fn fetch_jikan_anime_details(
     client: &reqwest::Client,
     title: &str,
@@ -1685,7 +2171,104 @@ pub async fn fetch_jikan_anime_details(
         encode_uri_component(clean_title)
     );
     let val = send_keyless_json_get(client, &url).await?;
-    parse_jikan_anime_search_response(&val, clean_title, year)
+    let (mal_id, mut item) = parse_jikan_anime_search_entry_with_id(&val, clean_title, year)?;
+    if item.media_type != "tv" || mal_id <= 0 {
+        return Some(item);
+    }
+
+    let mut visited = HashSet::new();
+    visited.insert(mal_id);
+    let mut seasons: VecDeque<(i32, i32)> = VecDeque::new();
+    if item.total_episodes > 0 {
+        seasons.push_back((item.total_episodes, item.runtime));
+    }
+
+    let root_rel_url = format!("https://api.jikan.moe/v4/anime/{mal_id}/relations");
+    if let Some(root_rel) = send_keyless_json_get(client, &root_rel_url).await {
+        let (mut next_prequel, mut next_sequel) = parse_jikan_relations_sequel_prequel(&root_rel);
+        let mut hops = 0usize;
+
+        while let Some(preq_id) = next_prequel {
+            if hops >= 6 || !visited.insert(preq_id) {
+                break;
+            }
+            hops += 1;
+            let detail_url = format!("https://api.jikan.moe/v4/anime/{preq_id}");
+            let Some(detail_val) = send_keyless_json_get(client, &detail_url).await else {
+                break;
+            };
+            let Some(data) = detail_val.get("data") else {
+                break;
+            };
+            let entry_type = data.get("type").and_then(Value::as_str).unwrap_or("").trim();
+            let eps = data.get("episodes").and_then(Value::as_i64).unwrap_or(0) as i32;
+            let mins = data
+                .get("duration")
+                .and_then(Value::as_str)
+                .map(parse_jikan_duration_minutes)
+                .unwrap_or(0);
+            if matches!(entry_type.to_ascii_uppercase().as_str(), "TV" | "ONA") && eps > 0 {
+                let effective_mins = if mins > 0 { mins } else { item.runtime };
+                seasons.push_front((eps, effective_mins));
+            }
+            let rel_url = format!("https://api.jikan.moe/v4/anime/{preq_id}/relations");
+            next_prequel = send_keyless_json_get(client, &rel_url)
+                .await
+                .and_then(|v| parse_jikan_relations_sequel_prequel(&v).0);
+        }
+
+        while let Some(seq_id) = next_sequel {
+            if hops >= 6 || !visited.insert(seq_id) {
+                break;
+            }
+            hops += 1;
+            let detail_url = format!("https://api.jikan.moe/v4/anime/{seq_id}");
+            let Some(detail_val) = send_keyless_json_get(client, &detail_url).await else {
+                break;
+            };
+            let Some(data) = detail_val.get("data") else {
+                break;
+            };
+            let entry_type = data.get("type").and_then(Value::as_str).unwrap_or("").trim();
+            let eps = data.get("episodes").and_then(Value::as_i64).unwrap_or(0) as i32;
+            let mins = data
+                .get("duration")
+                .and_then(Value::as_str)
+                .map(parse_jikan_duration_minutes)
+                .unwrap_or(0);
+            if matches!(entry_type.to_ascii_uppercase().as_str(), "TV" | "ONA") && eps > 0 {
+                let effective_mins = if mins > 0 { mins } else { item.runtime };
+                seasons.push_back((eps, effective_mins));
+            }
+            let rel_url = format!("https://api.jikan.moe/v4/anime/{seq_id}/relations");
+            next_sequel = send_keyless_json_get(client, &rel_url)
+                .await
+                .and_then(|v| parse_jikan_relations_sequel_prequel(&v).1);
+        }
+    }
+
+    let season_pairs: Vec<(i32, i32)> = seasons.into_iter().collect();
+    if !season_pairs.is_empty() {
+        let counts: Vec<i32> = season_pairs.iter().map(|&(eps, _)| eps).collect();
+        let has_any_mins = season_pairs.iter().any(|&(_, mins)| mins > 0);
+        item.total_seasons = counts.len() as i32;
+        item.total_episodes = counts.iter().copied().sum();
+        item.season_episode_counts = counts;
+        if has_any_mins {
+            item.season_episode_runtimes = season_pairs
+                .iter()
+                .map(|&(eps, mins)| vec![mins.max(0).saturating_mul(60); eps.max(0) as usize])
+                .collect();
+        }
+    } else if item.total_episodes > 0 {
+        item.total_seasons = 1;
+        item.season_episode_counts = vec![item.total_episodes];
+        if item.runtime > 0 {
+            item.season_episode_runtimes =
+                vec![vec![item.runtime.saturating_mul(60); item.total_episodes as usize]];
+        }
+    }
+    Some(item)
 }
 
 pub fn pick_best_suggestion_imdb_id(
@@ -1938,6 +2521,8 @@ pub fn parse_suggestion_with_rank(val: &Value) -> Vec<(MediaItem, i64)> {
                 runtime: 0,
                 total_seasons: 0,
                 total_episodes: 0,
+                season_episode_counts: Vec::new(),
+                season_episode_runtimes: Vec::new(),
                 cast,
                 trailer_url: None,
                 watch_providers: None,
@@ -2061,6 +2646,8 @@ fn parse_omdb_search_response(val: &Value, page: u32) -> Result<PaginatedResults
             runtime: 0,
             total_seasons: 0,
             total_episodes: 0,
+            season_episode_counts: Vec::new(),
+            season_episode_runtimes: Vec::new(),
             cast: Vec::new(),
             trailer_url: None,
             watch_providers: None,
@@ -2106,11 +2693,7 @@ pub fn parse_omdb_detail_response(val: &Value) -> Option<MediaItem> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect();
-    let runtime = omdb_str(val, "Runtime")
-        .split_whitespace()
-        .next()
-        .and_then(|n| n.parse::<i32>().ok())
-        .unwrap_or(0);
+    let runtime = parse_omdb_runtime_minutes(&omdb_str(val, "Runtime"));
     let total_seasons = omdb_str(val, "totalSeasons").parse::<i32>().unwrap_or(0);
     let poster_path = resize_imdb_poster_url(&omdb_str(val, "Poster"));
     let cast = parse_starring_csv(&omdb_str(val, "Actors"));
@@ -2160,6 +2743,8 @@ pub fn parse_omdb_detail_response(val: &Value) -> Option<MediaItem> {
         runtime,
         total_seasons,
         total_episodes: 0,
+        season_episode_counts: Vec::new(),
+        season_episode_runtimes: Vec::new(),
         cast,
         trailer_url: None,
         watch_providers: None,
@@ -2530,6 +3115,120 @@ mod tests {
         assert_eq!(
             parse_wikipedia_extract_response(&wiki_extract).as_deref(),
             Some("Interstellar is a 2014 epic science fiction film co-written, directed, and produced by Christopher Nolan.")
+        );
+
+        let anilist_ok = serde_json::json!({
+            "data": {
+                "Media": {
+                    "bannerImage": "https://s4.anilist.co/file/anilistcdn/media/anime/banner/21-wf37VakJmZqs.jpg"
+                }
+            }
+        });
+        assert_eq!(
+            parse_anilist_banner_response(&anilist_ok).as_deref(),
+            Some("https://s4.anilist.co/file/anilistcdn/media/anime/banner/21-wf37VakJmZqs.jpg")
+        );
+        let anilist_null = serde_json::json!({ "data": { "Media": { "bannerImage": null } } });
+        assert!(parse_anilist_banner_response(&anilist_null).is_none());
+
+        let tvmaze_seasons = serde_json::json!([
+            { "id": 1, "number": 1, "episodeOrder": 10 },
+            { "id": 2, "number": 2, "episodeOrder": null },
+            { "id": 3, "number": 3, "episodeOrder": 8 }
+        ]);
+        let tvmaze_episodes = serde_json::json!([
+            { "id": 101, "season": 2, "number": 1 },
+            { "id": 102, "season": 2, "number": 2 },
+            { "id": 103, "season": 2, "number": 3 }
+        ]);
+        assert_eq!(
+            parse_tvmaze_seasons_json(&tvmaze_seasons, Some(&tvmaze_episodes)),
+            vec![10, 3, 8]
+        );
+
+        let jikan_rel = serde_json::json!({
+            "data": [
+                { "relation": "Side story", "entry": [{ "mal_id": 999, "type": "anime" }] },
+                { "relation": "Prequel", "entry": [{ "mal_id": 100, "type": "anime" }] },
+                { "relation": "Sequel", "entry": [{ "mal_id": 200, "type": "anime" }] }
+            ]
+        });
+        assert_eq!(
+            parse_jikan_relations_sequel_prequel(&jikan_rel),
+            (Some(100), Some(200))
+        );
+    }
+
+    #[test]
+    fn parse_imdb_graphql_and_tvmaze_episode_runtimes_across_multiple_seasons() {
+        let s1_payload = json!({
+            "data": {
+                "title": {
+                    "episodes": {
+                        "episodes": {
+                            "edges": [
+                                {
+                                    "node": {
+                                        "series": { "episodeNumber": { "seasonNumber": 1, "episodeNumber": 1 } },
+                                        "runtime": { "seconds": 2820 }
+                                    }
+                                },
+                                {
+                                    "node": {
+                                        "series": { "episodeNumber": { "seasonNumber": 1, "episodeNumber": 2 } },
+                                        "runtime": { "seconds": 3480 }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let s2_payload = json!({
+            "data": {
+                "title": {
+                    "episodes": {
+                        "episodes": {
+                            "edges": [
+                                {
+                                    "node": {
+                                        "series": { "episodeNumber": { "seasonNumber": 2, "episodeNumber": 1 } },
+                                        "runtime": { "seconds": 4680 }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut records = parse_imdb_episode_runtimes_page(&s1_payload);
+        records.extend(parse_imdb_episode_runtimes_page(&s2_payload));
+        let (counts, runtimes) = assemble_season_episode_data(&records);
+        assert_eq!(counts, vec![2, 1]);
+        assert_eq!(runtimes, vec![vec![2820, 3480], vec![4680]]);
+
+        let tvmaze_eps = json!([
+            { "id": 1, "season": 1, "number": 1, "runtime": 43 },
+            { "id": 2, "season": 1, "number": 2, "runtime": 52 },
+            { "id": 3, "season": 2, "number": 1, "runtime": 65 }
+        ]);
+        let (tv_counts, tv_runtimes) = parse_tvmaze_episodes_runtimes_json(&tvmaze_eps);
+        assert_eq!(tv_counts, vec![2, 1]);
+        assert_eq!(tv_runtimes, vec![vec![2580, 3120], vec![3900]]);
+
+        let omdb_season = json!({
+            "Response": "True",
+            "Episodes": [
+                { "Episode": "1", "Runtime": "47 min" },
+                { "Episode": "2", "Runtime": "78 min" }
+            ]
+        });
+        assert_eq!(
+            parse_omdb_season_episodes(&omdb_season),
+            vec![(1, 2820), (2, 4680)]
         );
     }
 }

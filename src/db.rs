@@ -1,7 +1,7 @@
 pub use crate::models::DeletedLibraryItem;
 use crate::models::{
-    canonical_media_key, infer_data_source, parse_genres_value, LibraryEntry, LibrarySort,
-    MediaCategory, MediaGenre, MediaItem, WatchStatus,
+    canonical_media_key, clamp_season_and_episode, infer_data_source, parse_genres_value,
+    LibraryEntry, LibrarySort, MediaCategory, MediaGenre, MediaItem, WatchStatus,
 };
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use flate2::read::GzDecoder;
@@ -36,6 +36,8 @@ CREATE TABLE IF NOT EXISTS library (
     runtime INTEGER NOT NULL DEFAULT 0,
     total_seasons INTEGER NOT NULL DEFAULT 0,
     total_episodes INTEGER NOT NULL DEFAULT 0,
+    season_episode_counts TEXT NOT NULL DEFAULT '[]',
+    season_episode_runtimes TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL DEFAULT 'Watch Later',
     personal_rating INTEGER NOT NULL DEFAULT 0,
     personal_notes TEXT NOT NULL DEFAULT '',
@@ -78,7 +80,7 @@ const SELECT_COLUMNS: &str = "
     imdb_id, imdb_rating, genres,
     runtime, total_seasons, total_episodes, status, personal_rating,
     personal_notes, current_season, current_episode, date_added, date_updated,
-    paused_at_seconds
+    paused_at_seconds, season_episode_counts, season_episode_runtimes
 ";
 
 #[derive(Debug, Default, Clone)]
@@ -384,9 +386,55 @@ impl Database {
         let date_updated = now;
         let genres_json =
             serde_json::to_string(&entry.genres).unwrap_or_else(|_| "[]".to_string());
+        let merged_season_counts = if !entry.season_episode_counts.is_empty() {
+            entry.season_episode_counts.clone()
+        } else {
+            existing
+                .as_ref()
+                .map(|e| e.season_episode_counts.clone())
+                .unwrap_or_default()
+        };
+        let season_counts_json =
+            serde_json::to_string(&merged_season_counts).unwrap_or_else(|_| "[]".to_string());
+        let merged_season_runtimes = if !entry.season_episode_runtimes.is_empty() {
+            entry.season_episode_runtimes.clone()
+        } else {
+            existing
+                .as_ref()
+                .map(|e| e.season_episode_runtimes.clone())
+                .unwrap_or_default()
+        };
+        let season_runtimes_json =
+            serde_json::to_string(&merged_season_runtimes).unwrap_or_else(|_| "[]".to_string());
+        let merged_total_seasons = if !merged_season_counts.is_empty() {
+            merged_season_counts.len() as i32
+        } else if entry.total_seasons > 0 {
+            entry.total_seasons
+        } else {
+            existing.as_ref().map(|e| e.total_seasons).unwrap_or(0)
+        };
+        let merged_total_episodes = if entry.total_episodes > 0 {
+            entry.total_episodes
+        } else if !merged_season_counts.is_empty() {
+            merged_season_counts.iter().copied().sum()
+        } else {
+            existing.as_ref().map(|e| e.total_episodes).unwrap_or(0)
+        };
         let clamped_rating = entry.personal_rating.clamp(0, 10);
-        let clamped_season = entry.current_season.max(1);
-        let clamped_episode = clamp_episode(entry.current_episode, entry.total_episodes);
+        let (clamped_season, clamped_episode) = if !merged_season_counts.is_empty() {
+            clamp_season_and_episode(
+                entry.current_season,
+                entry.current_episode,
+                &merged_season_counts,
+                merged_total_seasons,
+                merged_total_episodes,
+            )
+        } else {
+            (
+                entry.current_season.max(1),
+                clamp_episode(entry.current_episode, merged_total_episodes),
+            )
+        };
         let clamped_paused = if entry.status == WatchStatus::Completed {
             0
         } else {
@@ -428,8 +476,10 @@ impl Database {
                             current_season = ?21,
                             current_episode = ?22,
                             date_updated = ?23,
-                            paused_at_seconds = ?24
-                        WHERE id = ?25",
+                            paused_at_seconds = ?24,
+                            season_episode_counts = ?25,
+                            season_episode_runtimes = ?26
+                        WHERE id = ?27",
                         params![
                             stored_tmdb_id,
                             entry.media_type,
@@ -446,8 +496,8 @@ impl Database {
                             merged_imdb_rating,
                             genres_json,
                             entry.runtime,
-                            entry.total_seasons,
-                            entry.total_episodes,
+                            merged_total_seasons,
+                            merged_total_episodes,
                             entry.status.as_str(),
                             clamped_rating,
                             entry.personal_notes,
@@ -455,6 +505,8 @@ impl Database {
                             clamped_episode,
                             date_updated,
                             clamped_paused,
+                            season_counts_json,
+                            season_runtimes_json,
                             row_id,
                         ],
                     )
@@ -480,13 +532,15 @@ impl Database {
                     overview, release_year, poster_path, backdrop_path, tmdb_rating,
                     imdb_id, imdb_rating, genres, runtime, total_seasons, total_episodes,
                     status, personal_rating, personal_notes, current_season,
-                    current_episode, date_added, date_updated, paused_at_seconds
+                    current_episode, date_added, date_updated, paused_at_seconds,
+                    season_episode_counts, season_episode_runtimes
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6,
                     ?7, ?8, ?9, ?10, ?11,
                     ?12, ?13, ?14, ?15, ?16, ?17,
                     ?18, ?19, ?20, ?21,
-                    ?22, ?23, ?24, ?25
+                    ?22, ?23, ?24, ?25,
+                    ?26, ?27
                 )",
                 params![
                     stored_tmdb_id,
@@ -504,8 +558,8 @@ impl Database {
                     merged_imdb_rating,
                     genres_json,
                     entry.runtime,
-                    entry.total_seasons,
-                    entry.total_episodes,
+                    merged_total_seasons,
+                    merged_total_episodes,
                     entry.status.as_str(),
                     clamped_rating,
                     entry.personal_notes,
@@ -514,6 +568,8 @@ impl Database {
                     date_added,
                     date_updated,
                     clamped_paused,
+                    season_counts_json,
+                    season_runtimes_json,
                 ],
             )
             .map_err(|e| format!("Failed to save library entry: {e}"))?;
@@ -596,16 +652,35 @@ impl Database {
         let Some(row_id) = entry.id else {
             return Ok(None);
         };
-        let next_ep = clamp_episode(entry.current_episode.saturating_add(1), entry.total_episodes);
+        let (new_season, new_ep) = clamp_season_and_episode(
+            entry.current_season,
+            entry.current_episode.saturating_add(1),
+            &entry.season_episode_counts,
+            entry.total_seasons,
+            entry.total_episodes,
+        );
+        let eff_seasons = entry.effective_total_seasons();
+        let season_max_ep = entry.max_episodes_for_season(new_season);
+        let should_complete = eff_seasons > 0
+            && new_season >= eff_seasons
+            && season_max_ep > 0
+            && new_ep >= season_max_ep;
+        let next_status = if should_complete {
+            WatchStatus::Completed
+        } else {
+            entry.status
+        };
         let now = utc_now_iso();
         self.conn
             .execute(
                 "UPDATE library SET
-                    current_episode = ?1,
-                    paused_at_seconds = CASE WHEN ?1 > current_episode THEN 0 ELSE paused_at_seconds END,
-                    date_updated = ?2
-                 WHERE id = ?3",
-                params![next_ep, now, row_id],
+                    current_season = ?1,
+                    current_episode = ?2,
+                    status = ?3,
+                    paused_at_seconds = CASE WHEN ?2 > current_episode OR ?3 = 'Completed' THEN 0 ELSE paused_at_seconds END,
+                    date_updated = ?4
+                 WHERE id = ?5",
+                params![new_season, new_ep, next_status.as_str(), now, row_id],
             )
             .map_err(|e| format!("Failed to increment episode: {e}"))?;
         self.get_by_id(row_id)
@@ -1024,9 +1099,25 @@ impl Database {
 
             let genres_json =
                 serde_json::to_string(&entry.genres).unwrap_or_else(|_| "[]".to_string());
+            let season_counts_json = serde_json::to_string(&entry.season_episode_counts)
+                .unwrap_or_else(|_| "[]".to_string());
+            let season_runtimes_json = serde_json::to_string(&entry.season_episode_runtimes)
+                .unwrap_or_else(|_| "[]".to_string());
             let clamped_rating = entry.personal_rating.clamp(0, 10);
-            let clamped_season = entry.current_season.max(1);
-            let clamped_episode = clamp_episode(entry.current_episode, entry.total_episodes);
+            let (clamped_season, clamped_episode) = if !entry.season_episode_counts.is_empty() {
+                clamp_season_and_episode(
+                    entry.current_season,
+                    entry.current_episode,
+                    &entry.season_episode_counts,
+                    entry.total_seasons,
+                    entry.total_episodes,
+                )
+            } else {
+                (
+                    entry.current_season.max(1),
+                    clamp_episode(entry.current_episode, entry.total_episodes),
+                )
+            };
             let clamped_paused = if entry.status == WatchStatus::Completed {
                 0
             } else {
@@ -1087,8 +1178,10 @@ impl Database {
                         current_season = ?21,
                         current_episode = ?22,
                         date_updated = ?23,
-                        paused_at_seconds = ?24
-                    WHERE id = ?25",
+                        paused_at_seconds = ?24,
+                        season_episode_counts = CASE WHEN ?25 != '[]' THEN ?25 ELSE season_episode_counts END,
+                        season_episode_runtimes = CASE WHEN ?26 != '[]' THEN ?26 ELSE season_episode_runtimes END
+                    WHERE id = ?27",
                     params![
                         stored_tmdb_id,
                         entry.media_type,
@@ -1114,6 +1207,8 @@ impl Database {
                         clamped_episode,
                         date_updated,
                         clamped_paused,
+                        season_counts_json,
+                        season_runtimes_json,
                         row_id,
                     ],
                 )
@@ -1125,13 +1220,15 @@ impl Database {
                         overview, release_year, poster_path, backdrop_path, tmdb_rating,
                         imdb_id, imdb_rating, genres, runtime, total_seasons, total_episodes,
                         status, personal_rating, personal_notes, current_season,
-                        current_episode, date_added, date_updated, paused_at_seconds
+                        current_episode, date_added, date_updated, paused_at_seconds,
+                        season_episode_counts, season_episode_runtimes
                     ) VALUES (
                         ?1, ?2, ?3, ?4, ?5, ?6,
                         ?7, ?8, ?9, ?10, ?11,
                         ?12, ?13, ?14, ?15, ?16, ?17,
                         ?18, ?19, ?20, ?21,
-                        ?22, ?23, ?24, ?25
+                        ?22, ?23, ?24, ?25,
+                        ?26, ?27
                     )",
                     params![
                         stored_tmdb_id,
@@ -1159,6 +1256,8 @@ impl Database {
                         date_added,
                         date_updated,
                         clamped_paused,
+                        season_counts_json,
+                        season_runtimes_json,
                     ],
                 )
                 .map_err(|e| format!("Failed importing entry '{}': {e}", entry.title))?;
@@ -1526,6 +1625,30 @@ fn run_migrations(conn: &Connection) -> Result<(), String> {
         }
     }
 
+    if !existing_cols.contains("season_episode_counts") {
+        if let Err(e) = conn.execute(
+            "ALTER TABLE library ADD COLUMN season_episode_counts TEXT NOT NULL DEFAULT '[]'",
+            [],
+        ) {
+            let msg = e.to_string().to_ascii_lowercase();
+            if !msg.contains("duplicate column") {
+                return Err(format!("Failed adding season_episode_counts column: {e}"));
+            }
+        }
+    }
+
+    if !existing_cols.contains("season_episode_runtimes") {
+        if let Err(e) = conn.execute(
+            "ALTER TABLE library ADD COLUMN season_episode_runtimes TEXT NOT NULL DEFAULT '[]'",
+            [],
+        ) {
+            let msg = e.to_string().to_ascii_lowercase();
+            if !msg.contains("duplicate column") {
+                return Err(format!("Failed adding season_episode_runtimes column: {e}"));
+            }
+        }
+    }
+
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_library_imdb_id ON library(imdb_id)",
         [],
@@ -1880,6 +2003,12 @@ fn merge_remote_winner(local: &LibraryEntry, remote: &LibraryEntry) -> LibraryEn
     if merged.total_episodes <= 0 && local.total_episodes > 0 {
         merged.total_episodes = local.total_episodes;
     }
+    if merged.season_episode_counts.is_empty() && !local.season_episode_counts.is_empty() {
+        merged.season_episode_counts = local.season_episode_counts.clone();
+    }
+    if merged.season_episode_runtimes.is_empty() && !local.season_episode_runtimes.is_empty() {
+        merged.season_episode_runtimes = local.season_episode_runtimes.clone();
+    }
     if !local.date_added.trim().is_empty() {
         merged.date_added = local.date_added.clone();
     }
@@ -1891,9 +2020,25 @@ fn insert_entry_preserving_timestamps_in_tx(
     entry: &LibraryEntry,
 ) -> Result<(), String> {
     let genres_json = serde_json::to_string(&entry.genres).unwrap_or_else(|_| "[]".to_string());
+    let season_counts_json =
+        serde_json::to_string(&entry.season_episode_counts).unwrap_or_else(|_| "[]".to_string());
+    let season_runtimes_json =
+        serde_json::to_string(&entry.season_episode_runtimes).unwrap_or_else(|_| "[]".to_string());
     let clamped_rating = entry.personal_rating.clamp(0, 10);
-    let clamped_season = entry.current_season.max(1);
-    let clamped_episode = clamp_episode(entry.current_episode, entry.total_episodes);
+    let (clamped_season, clamped_episode) = if !entry.season_episode_counts.is_empty() {
+        clamp_season_and_episode(
+            entry.current_season,
+            entry.current_episode,
+            &entry.season_episode_counts,
+            entry.total_seasons,
+            entry.total_episodes,
+        )
+    } else {
+        (
+            entry.current_season.max(1),
+            clamp_episode(entry.current_episode, entry.total_episodes),
+        )
+    };
     let clamped_paused = if entry.status == WatchStatus::Completed {
         0
     } else {
@@ -1907,13 +2052,15 @@ fn insert_entry_preserving_timestamps_in_tx(
             overview, release_year, poster_path, backdrop_path, tmdb_rating,
             imdb_id, imdb_rating, genres, runtime, total_seasons, total_episodes,
             status, personal_rating, personal_notes, current_season,
-            current_episode, date_added, date_updated, paused_at_seconds
+            current_episode, date_added, date_updated, paused_at_seconds,
+            season_episode_counts, season_episode_runtimes
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10, ?11,
             ?12, ?13, ?14, ?15, ?16, ?17,
             ?18, ?19, ?20, ?21,
-            ?22, ?23, ?24, ?25
+            ?22, ?23, ?24, ?25,
+            ?26, ?27
         )",
         params![
             stored_tmdb_id,
@@ -1941,6 +2088,8 @@ fn insert_entry_preserving_timestamps_in_tx(
             entry.date_added,
             entry.date_updated,
             clamped_paused,
+            season_counts_json,
+            season_runtimes_json,
         ],
     )
     .map_err(|e| format!("Failed inserting synced entry '{}': {e}", entry.title))?;
@@ -1953,9 +2102,25 @@ fn update_entry_preserving_timestamps_in_tx(
     entry: &LibraryEntry,
 ) -> Result<(), String> {
     let genres_json = serde_json::to_string(&entry.genres).unwrap_or_else(|_| "[]".to_string());
+    let season_counts_json =
+        serde_json::to_string(&entry.season_episode_counts).unwrap_or_else(|_| "[]".to_string());
+    let season_runtimes_json =
+        serde_json::to_string(&entry.season_episode_runtimes).unwrap_or_else(|_| "[]".to_string());
     let clamped_rating = entry.personal_rating.clamp(0, 10);
-    let clamped_season = entry.current_season.max(1);
-    let clamped_episode = clamp_episode(entry.current_episode, entry.total_episodes);
+    let (clamped_season, clamped_episode) = if !entry.season_episode_counts.is_empty() {
+        clamp_season_and_episode(
+            entry.current_season,
+            entry.current_episode,
+            &entry.season_episode_counts,
+            entry.total_seasons,
+            entry.total_episodes,
+        )
+    } else {
+        (
+            entry.current_season.max(1),
+            clamp_episode(entry.current_episode, entry.total_episodes),
+        )
+    };
     let clamped_paused = if entry.status == WatchStatus::Completed {
         0
     } else {
@@ -1989,8 +2154,10 @@ fn update_entry_preserving_timestamps_in_tx(
             current_episode = ?22,
             date_added = ?23,
             date_updated = ?24,
-            paused_at_seconds = ?25
-        WHERE id = ?26",
+            paused_at_seconds = ?25,
+            season_episode_counts = ?26,
+            season_episode_runtimes = ?27
+        WHERE id = ?28",
         params![
             stored_tmdb_id,
             entry.media_type,
@@ -2017,6 +2184,8 @@ fn update_entry_preserving_timestamps_in_tx(
             entry.date_added,
             entry.date_updated,
             clamped_paused,
+            season_counts_json,
+            season_runtimes_json,
             row_id,
         ],
     )
@@ -2098,6 +2267,19 @@ fn merge_item_metadata_into_entry(cur: &mut LibraryEntry, item: &MediaItem) {
     if item.total_episodes > 0 {
         cur.total_episodes = item.total_episodes;
     }
+    if !item.season_episode_counts.is_empty() {
+        cur.season_episode_counts = item.season_episode_counts.clone();
+        cur.total_seasons = item.season_episode_counts.len() as i32;
+        if cur.total_episodes <= 0 {
+            let sum: i32 = item.season_episode_counts.iter().copied().sum();
+            if sum > 0 {
+                cur.total_episodes = sum;
+            }
+        }
+    }
+    if !item.season_episode_runtimes.is_empty() {
+        cur.season_episode_runtimes = item.season_episode_runtimes.clone();
+    }
 }
 
 fn row_to_entry(row: &Row<'_>) -> rusqlite::Result<LibraryEntry> {
@@ -2111,6 +2293,11 @@ fn row_to_entry(row: &Row<'_>) -> rusqlite::Result<LibraryEntry> {
         .map(|v| parse_genres_value(&v))
         .unwrap_or_default();
     let status_str: String = row.get(18)?;
+    let season_counts_raw: String = row.get(26).unwrap_or_else(|_| "[]".to_string());
+    let season_episode_counts: Vec<i32> = serde_json::from_str(&season_counts_raw).unwrap_or_default();
+    let season_runtimes_raw: String = row.get(27).unwrap_or_else(|_| "[]".to_string());
+    let season_episode_runtimes: Vec<Vec<i32>> =
+        serde_json::from_str(&season_runtimes_raw).unwrap_or_default();
     let data_source = infer_data_source(&imdb_id, tmdb_id);
 
     Ok(LibraryEntry {
@@ -2133,6 +2320,8 @@ fn row_to_entry(row: &Row<'_>) -> rusqlite::Result<LibraryEntry> {
         runtime: row.get(15)?,
         total_seasons: row.get(16)?,
         total_episodes: row.get(17)?,
+        season_episode_counts,
+        season_episode_runtimes,
         status: WatchStatus::from_str_lossy(&status_str),
         personal_rating: row.get(19)?,
         personal_notes: row.get(20)?,
@@ -2168,6 +2357,8 @@ mod tests {
             runtime: 24,
             total_seasons: 1,
             total_episodes,
+            season_episode_counts: Vec::new(),
+            season_episode_runtimes: Vec::new(),
             cast: Vec::new(),
             trailer_url: None,
             watch_providers: None,
@@ -2196,6 +2387,8 @@ mod tests {
             runtime: 142,
             total_seasons: 0,
             total_episodes: 0,
+            season_episode_counts: Vec::new(),
+            season_episode_runtimes: Vec::new(),
             cast: Vec::new(),
             trailer_url: None,
             watch_providers: None,
@@ -2258,6 +2451,49 @@ mod tests {
             .unwrap();
         let u1 = db.increment_episode(101, "tv").unwrap().unwrap();
         assert_eq!(u1.current_episode, 1);
+
+        // Multi-season show with season_episode_counts = [10, 8]:
+        // Completing S1 Ep 10 clamps at 10 and keeps status Watching (does NOT mark Completed).
+        // Completing S2 Ep 8 clamps at 8 and transitions status to Completed.
+        let mut multi = sample_tv_item(102, 18);
+        multi.total_seasons = 2;
+        multi.season_episode_counts = vec![10, 8];
+        multi.season_episode_runtimes = vec![vec![2700; 10], vec![3120; 8]];
+        let mut multi_entry = db
+            .upsert_from_media_item(&multi, WatchStatus::Watching)
+            .unwrap();
+        assert_eq!(multi_entry.season_episode_counts, vec![10, 8]);
+        assert_eq!(multi_entry.episode_duration_seconds(1, 2), 2700);
+        assert_eq!(multi_entry.episode_duration_seconds(2, 1), 3120);
+        multi_entry.current_season = 1;
+        multi_entry.current_episode = 9;
+        db.upsert_entry(&multi_entry).unwrap();
+
+        let s1_fin = db.increment_episode(102, "tv").unwrap().unwrap();
+        assert_eq!(s1_fin.current_season, 1);
+        assert_eq!(s1_fin.current_episode, 10);
+        assert_eq!(s1_fin.status, WatchStatus::Watching);
+
+        // Next +1 Ep stays clamped at S1 Ep 10
+        let s1_clamped = db.increment_episode(102, "tv").unwrap().unwrap();
+        assert_eq!(s1_clamped.current_episode, 10);
+        assert_eq!(s1_clamped.status, WatchStatus::Watching);
+
+        // Incoming update with empty season_episode_counts/runtimes preserves stored data
+        let mut empty_counts_update = s1_clamped.clone();
+        empty_counts_update.season_episode_counts = Vec::new();
+        empty_counts_update.season_episode_runtimes = Vec::new();
+        empty_counts_update.current_season = 2;
+        empty_counts_update.current_episode = 7;
+        let saved_s2 = db.upsert_entry(&empty_counts_update).unwrap();
+        assert_eq!(saved_s2.season_episode_counts, vec![10, 8]);
+        assert_eq!(saved_s2.episode_duration_seconds(2, 7), 3120);
+
+        // Completing S2 Ep 8 transitions to Completed
+        let s2_fin = db.increment_episode(102, "tv").unwrap().unwrap();
+        assert_eq!(s2_fin.current_season, 2);
+        assert_eq!(s2_fin.current_episode, 8);
+        assert_eq!(s2_fin.status, WatchStatus::Completed);
     }
 
     #[test]
@@ -2615,6 +2851,8 @@ mod tests {
             runtime: 0,
             total_seasons: 0,
             total_episodes: 0,
+            season_episode_counts: Vec::new(),
+            season_episode_runtimes: Vec::new(),
             cast: Vec::new(),
             trailer_url: None,
             watch_providers: None,

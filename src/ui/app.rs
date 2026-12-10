@@ -988,10 +988,22 @@ impl CineVaultApp {
                 Ok(Some(updated)) => {
                     self.refresh_library();
                     self.schedule_google_drive_sync(ctx);
-                    self.set_toast(
-                        format!("{} · Episode {}", updated.title, updated.current_episode),
-                        false,
-                    );
+                    let season_max = updated.max_episodes_for_season(updated.current_season);
+                    let msg = if season_max > 0 {
+                        format!(
+                            "{} · S{} Ep {}/{}",
+                            updated.title,
+                            updated.current_season,
+                            updated.current_episode,
+                            season_max
+                        )
+                    } else {
+                        format!(
+                            "{} · S{} Ep {}",
+                            updated.title, updated.current_season, updated.current_episode
+                        )
+                    };
+                    self.set_toast(msg, false);
                 }
                 Ok(None) => {}
                 Err(e) => self.set_toast(e, true),
@@ -1076,12 +1088,10 @@ impl CineVaultApp {
         if visible.is_empty() {
             return;
         }
-        let any_missing_backdrop = visible.iter().any(|it| it.backdrop_path.trim().is_empty());
         let idx = self.hero_index.min(visible.len().saturating_sub(1));
-        let mut target_indices = vec![idx];
-        if visible.len() > 1 && any_missing_backdrop {
-            target_indices.push((idx + 1) % visible.len());
-        }
+        let target_indices: Vec<usize> = (0..visible.len())
+            .map(|offset| (idx + offset) % visible.len())
+            .collect();
 
         let tmdb_key = self.config.tmdb_api_key.clone();
         let omdb_key = self.config.omdb_api_key.clone();
@@ -3026,6 +3036,8 @@ mod tests {
             runtime: 45,
             total_seasons: 2,
             total_episodes: 10,
+            season_episode_counts: Vec::new(),
+            season_episode_runtimes: Vec::new(),
             cast: Vec::new(),
             trailer_url: None,
             watch_providers: None,
@@ -3269,6 +3281,58 @@ mod tests {
         assert!(!app.drive_connected);
         assert!(!app.config.google_tokens_path.exists());
         assert_eq!(app.db.as_ref().unwrap().counts_by_status().unwrap().0, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maybe_enrich_spotlight_hero_queues_all_top_five_missing_backdrops() {
+        let (mut app, dir) = test_app("spotlight_top5_enrich");
+        let ctx = egui::Context::default();
+        app.media_service = Some(MediaService::new().unwrap());
+        app.active_tab = ActiveTab::Discover;
+        app.hero_index = 2;
+
+        // Item 0: complete (has both overview & backdrop) -> should NOT be queued
+        let mut item0 = sample_series("tt9100001", "Complete Slide 0");
+        item0.backdrop_path = "/bd0.jpg".to_string();
+
+        // Item 1: completed in library -> excluded from spotlight visible.take(5)
+        let item1_completed = sample_series("tt9100002", "Completed Library Item");
+        app.handle_set_discover_status(&ctx, &item1_completed, WatchStatus::Completed);
+
+        // Items 2..=5: non-completed spotlight items missing backdrop_path -> ALL should be queued
+        let item2 = sample_series("tt9100003", "Spotlight Slide 1");
+        let item3 = sample_series("tt9100004", "Spotlight Slide 2");
+        let item4 = sample_series("tt9100005", "Spotlight Slide 3");
+        let item5 = sample_series("tt9100006", "Spotlight Slide 4");
+
+        // Item 6: 6th non-completed item (beyond top 5) -> should NOT be queued
+        let item6_beyond = sample_series("tt9100007", "Beyond Top 5");
+
+        app.discover_items = vec![
+            item0.clone(),
+            item1_completed.clone(),
+            item2.clone(),
+            item3.clone(),
+            item4.clone(),
+            item5.clone(),
+            item6_beyond.clone(),
+        ];
+
+        app.maybe_enrich_spotlight_hero(&ctx);
+
+        assert!(!app.spotlight_enriched_keys.contains(&item0.unique_key()));
+        assert!(!app
+            .spotlight_enriched_keys
+            .contains(&item1_completed.unique_key()));
+        assert!(app.spotlight_enriched_keys.contains(&item2.unique_key()));
+        assert!(app.spotlight_enriched_keys.contains(&item3.unique_key()));
+        assert!(app.spotlight_enriched_keys.contains(&item4.unique_key()));
+        assert!(app.spotlight_enriched_keys.contains(&item5.unique_key()));
+        assert!(!app
+            .spotlight_enriched_keys
+            .contains(&item6_beyond.unique_key()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
