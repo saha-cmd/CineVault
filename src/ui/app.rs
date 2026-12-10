@@ -1517,7 +1517,7 @@ impl CineVaultApp {
                                             .fill(Color32::TRANSPARENT)
                                             .stroke(Stroke::NONE)
                                             .corner_radius(CornerRadius::same(14))
-                                            .inner_margin(Margin::symmetric(pill_pad_x, 3))
+                                            .inner_margin(Margin::symmetric(pill_pad_x, 4))
                                             .show(ui, |ui| {
                                                 ui.add(
                                                     egui::Label::new(rt)
@@ -1526,8 +1526,16 @@ impl CineVaultApp {
                                                 )
                                             });
                                         let pill_rect = inner_resp.response.rect;
-                                        let highlight_rect =
-                                            pill_rect.shrink2(egui::vec2(0.0, 2.5));
+                                        let text_rect = inner_resp.inner.rect;
+                                        let cap_w = (text_rect.width() + 28.0)
+                                            .min(pill_rect.width());
+                                        let cap_h = (text_rect.height() + 12.0).clamp(28.0, 34.0);
+                                        let highlight_rect = egui::Rect::from_center_size(
+                                            text_rect.center(),
+                                            egui::vec2(cap_w, cap_h),
+                                        );
+                                        let cap_radius =
+                                            CornerRadius::same((cap_h * 0.5).round() as u8);
                                         let resp = inner_resp
                                             .inner
                                             .on_hover_cursor(CursorIcon::PointingHand);
@@ -1539,12 +1547,12 @@ impl CineVaultApp {
                                                 egui::Shape::Vec(vec![
                                                     egui::Shape::rect_filled(
                                                         highlight_rect,
-                                                        CornerRadius::same(14),
+                                                        cap_radius,
                                                         theme::FROST_ACTIVE_PILL_FILL,
                                                     ),
                                                     egui::Shape::rect_stroke(
                                                         highlight_rect,
-                                                        CornerRadius::same(14),
+                                                        cap_radius,
                                                         Stroke::new(1.0, theme::FROST_ACTIVE_PILL_STROKE),
                                                         egui::StrokeKind::Inside,
                                                     ),
@@ -1555,7 +1563,7 @@ impl CineVaultApp {
                                                 pill_bg_slot,
                                                 egui::Shape::rect_filled(
                                                     highlight_rect,
-                                                    CornerRadius::same(14),
+                                                    cap_radius,
                                                     Color32::from_rgba_unmultiplied(255, 255, 255, 16),
                                                 ),
                                             );
