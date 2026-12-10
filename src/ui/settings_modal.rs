@@ -13,6 +13,17 @@ pub struct SettingsModalState {
     pub api_key_input: String,
     pub show_api_key: bool,
     pub selected_region: String,
+    pub google_client_id_input: String,
+    pub show_google_client_id: bool,
+    pub google_client_secret_input: String,
+    pub show_google_client_secret: bool,
+    pub google_drive_auto_sync: bool,
+    pub drive_connected: bool,
+    pub drive_connecting: bool,
+    pub drive_syncing: bool,
+    pub drive_last_synced: Option<String>,
+    pub drive_account_email: Option<String>,
+    pub drive_error: Option<String>,
     pub cache_file_count: usize,
     pub cache_bytes: u64,
     pub error_message: Option<String>,
@@ -27,6 +38,17 @@ impl SettingsModalState {
             api_key_input: config.tmdb_api_key.clone(),
             show_api_key: false,
             selected_region: config.region.clone(),
+            google_client_id_input: config.google_client_id.clone(),
+            show_google_client_id: false,
+            google_client_secret_input: config.google_client_secret.clone(),
+            show_google_client_secret: false,
+            google_drive_auto_sync: config.google_drive_auto_sync,
+            drive_connected: config.google_tokens_path.exists(),
+            drive_connecting: false,
+            drive_syncing: false,
+            drive_last_synced: None,
+            drive_account_email: None,
+            drive_error: None,
             cache_file_count,
             cache_bytes,
             error_message: None,
@@ -41,7 +63,17 @@ pub enum SettingsModalAction {
         omdb_api_key: String,
         region: String,
         developer_mode: bool,
+        google_client_id: String,
+        google_client_secret: String,
+        google_drive_auto_sync: bool,
     },
+    ConnectGoogleDrive {
+        google_client_id: String,
+        google_client_secret: String,
+        google_drive_auto_sync: bool,
+    },
+    SyncGoogleDriveNow,
+    DisconnectGoogleDrive,
     ExportJson,
     ImportJson,
     ClearImageCache,
@@ -201,6 +233,11 @@ pub fn render_settings_modal(
                                     }
                                 });
                         });
+
+                    ui.add_space(12.0);
+
+                    // Section 0b-drive: Google Drive Cross-Device Sync
+                    render_google_drive_card(ui, state, &mut action);
 
                     ui.add_space(12.0);
 
@@ -520,6 +557,9 @@ pub fn render_settings_modal(
                             omdb_api_key: state.omdb_key_input.clone(),
                             region: state.selected_region.clone(),
                             developer_mode: state.developer_mode,
+                            google_client_id: state.google_client_id_input.clone(),
+                            google_client_secret: state.google_client_secret_input.clone(),
+                            google_drive_auto_sync: state.google_drive_auto_sync,
                         });
                     }
 
@@ -534,6 +574,260 @@ pub fn render_settings_modal(
         });
 
     action
+}
+
+fn draw_toggle_switch(ui: &mut egui::Ui, value: &mut bool) {
+    let (track_rect, toggle_resp) = ui.allocate_exact_size(vec2(44.0, 24.0), Sense::click());
+    let toggle_resp = toggle_resp.on_hover_cursor(CursorIcon::PointingHand);
+    if toggle_resp.clicked() {
+        *value = !*value;
+    }
+
+    let (track_fill, track_stroke) = if *value {
+        (theme::PRIMARY, Stroke::NONE)
+    } else {
+        (
+            Color32::from_rgb(0x23, 0x2B, 0x38),
+            Stroke::new(1.0, Color32::from_rgb(0x33, 0x41, 0x55)),
+        )
+    };
+    ui.painter().rect(
+        track_rect,
+        CornerRadius::same(12),
+        track_fill,
+        track_stroke,
+        StrokeKind::Inside,
+    );
+
+    let thumb_x = if *value {
+        track_rect.right() - 12.0
+    } else {
+        track_rect.left() + 12.0
+    };
+    ui.painter().circle_filled(
+        Pos2::new(thumb_x, track_rect.center().y),
+        8.5,
+        Color32::WHITE,
+    );
+}
+
+fn render_google_drive_card(
+    ui: &mut egui::Ui,
+    state: &mut SettingsModalState,
+    action: &mut Option<SettingsModalAction>,
+) {
+    egui::Frame::new()
+        .fill(theme::BG_CARD)
+        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Google Drive Cross-Device Sync")
+                        .size(14.0)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (bg, fg, lbl) = if state.drive_connected {
+                        (
+                            Color32::from_rgb(0x13, 0x4E, 0x4A),
+                            theme::TEXT_SUCCESS,
+                            "Connected",
+                        )
+                    } else {
+                        (
+                            Color32::from_rgb(0x23, 0x2B, 0x38),
+                            theme::TEXT_MUTED,
+                            "Not Connected",
+                        )
+                    };
+                    theme::draw_badge(ui, lbl, bg, fg);
+                });
+            });
+
+            ui.add_space(4.0);
+            let status_line = if state.drive_connected {
+                let acct = state
+                    .drive_account_email
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty());
+                let synced = state
+                    .drive_last_synced
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty());
+                match (acct, synced) {
+                    (Some(email), Some(ts)) => {
+                        format!("Signed in as {email} · Last synced: {ts}")
+                    }
+                    (Some(email), None) => format!("Signed in as {email} · Ready to sync"),
+                    (None, Some(ts)) => format!("Last synced: {ts}"),
+                    (None, None) => {
+                        "Syncs CineVault/cinevault_library.json across devices.".to_string()
+                    }
+                }
+            } else {
+                "Sync your personal watchlist JSON (CineVault/cinevault_library.json) across desktop and mobile via Google Drive.".to_string()
+            };
+            ui.add(
+                egui::Label::new(
+                    RichText::new(status_line)
+                        .size(11.5)
+                        .color(theme::TEXT_MUTED),
+                )
+                .wrap(),
+            );
+            ui.add_space(8.0);
+
+            ui.label(
+                RichText::new("Google OAuth Client ID")
+                    .size(12.5)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let toggle_w = 64.0;
+                let input_w = (ui.available_width() - toggle_w - 8.0).max(140.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.google_client_id_input)
+                        .password(!state.show_google_client_id)
+                        .desired_width(input_w)
+                        .hint_text("Desktop OAuth Client ID (.apps.googleusercontent.com)"),
+                );
+                let toggle_label = if state.show_google_client_id {
+                    "Hide"
+                } else {
+                    "Show"
+                };
+                if ui
+                    .add_sized(vec2(toggle_w, 26.0), egui::Button::new(toggle_label))
+                    .clicked()
+                {
+                    state.show_google_client_id = !state.show_google_client_id;
+                }
+            });
+
+            ui.add_space(8.0);
+
+            ui.label(
+                RichText::new("Google OAuth Client Secret")
+                    .size(12.5)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let toggle_w = 64.0;
+                let input_w = (ui.available_width() - toggle_w - 8.0).max(140.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.google_client_secret_input)
+                        .password(!state.show_google_client_secret)
+                        .desired_width(input_w)
+                        .hint_text("Desktop OAuth Client Secret"),
+                );
+                let toggle_label = if state.show_google_client_secret {
+                    "Hide"
+                } else {
+                    "Show"
+                };
+                if ui
+                    .add_sized(vec2(toggle_w, 26.0), egui::Button::new(toggle_label))
+                    .clicked()
+                {
+                    state.show_google_client_secret = !state.show_google_client_secret;
+                }
+            });
+
+            ui.add_space(10.0);
+
+            let row_w = ui.available_width();
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_max_width((row_w - 58.0).max(160.0));
+                    ui.label(
+                        RichText::new("Auto-Sync on Changes")
+                            .size(12.5)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new("Automatically sync on startup and after library updates")
+                            .size(11.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    draw_toggle_switch(ui, &mut state.google_drive_auto_sync);
+                });
+            });
+
+            ui.add_space(10.0);
+
+            ui.horizontal_wrapped(|ui| {
+                if state.drive_connected {
+                    if state.drive_syncing {
+                        ui.spinner();
+                        ui.add_enabled(false, egui::Button::new("Syncing..."));
+                    } else {
+                        let sync_btn = egui::Button::new(
+                            RichText::new("Sync Now").strong().color(Color32::WHITE),
+                        )
+                        .fill(theme::PRIMARY)
+                        .min_size(vec2(104.0, 28.0));
+                        if ui.add(sync_btn).clicked() {
+                            *action = Some(SettingsModalAction::SyncGoogleDriveNow);
+                        }
+                    }
+
+                    let disconnect_btn = egui::Button::new(
+                        RichText::new("Disconnect")
+                            .size(12.5)
+                            .color(theme::TEXT_DANGER),
+                    )
+                    .fill(Color32::from_rgb(0x29, 0x16, 0x1B))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(0x7F, 0x1D, 0x1D)))
+                    .min_size(vec2(96.0, 28.0));
+                    if ui
+                        .add_enabled(!state.drive_syncing, disconnect_btn)
+                        .clicked()
+                    {
+                        *action = Some(SettingsModalAction::DisconnectGoogleDrive);
+                    }
+                } else if state.drive_connecting {
+                    ui.spinner();
+                    ui.add_enabled(
+                        false,
+                        egui::Button::new("Waiting for Google Login..."),
+                    );
+                } else {
+                    let connect_btn = egui::Button::new(
+                        RichText::new("Connect Google Drive")
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(theme::PRIMARY)
+                    .min_size(vec2(168.0, 28.0));
+                    if ui.add(connect_btn).clicked() {
+                        *action = Some(SettingsModalAction::ConnectGoogleDrive {
+                            google_client_id: state.google_client_id_input.clone(),
+                            google_client_secret: state.google_client_secret_input.clone(),
+                            google_drive_auto_sync: state.google_drive_auto_sync,
+                        });
+                    }
+                }
+            });
+
+            if let Some(ref err) = state.drive_error {
+                ui.add_space(8.0);
+                ui.add(
+                    egui::Label::new(RichText::new(err).size(11.5).color(theme::TEXT_DANGER))
+                        .wrap(),
+                );
+            }
+        });
 }
 
 fn render_updates_card(
@@ -811,7 +1105,7 @@ mod tests {
         for _ in 0..2 {
             let mut off_out = ctx.run_ui(
                 RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 1200.0))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 1800.0))),
                     ..Default::default()
                 },
                 |_| {
@@ -851,7 +1145,7 @@ mod tests {
         for _ in 0..2 {
             let mut on_out = ctx.run_ui(
                 RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 1200.0))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 1800.0))),
                     ..Default::default()
                 },
                 |_| {
@@ -879,5 +1173,87 @@ mod tests {
         assert!(on_texts
             .iter()
             .any(|t| t == "Streaming Region (Where to Watch)"));
+    }
+
+    #[test]
+    fn google_drive_sync_card_renders_disconnected_and_connected_states() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let dir = std::env::temp_dir().join(format!(
+            "cinevault_settings_gd_ui_test_{}",
+            std::process::id()
+        ));
+        let cfg = AppConfig::load_from_dir(dir.clone());
+        let mut state = SettingsModalState::new(&cfg, 0, 0);
+
+        let mut disconnected_texts = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 1800.0))),
+                    ..Default::default()
+                },
+                |_| {
+                    render_settings_modal(
+                        &ctx,
+                        &mut state,
+                        &cfg,
+                        &UpdateStatus::Idle,
+                        None,
+                        true,
+                    );
+                },
+            );
+            disconnected_texts = collect_texts(&out.shapes);
+            out.textures_delta.clear();
+        }
+
+        assert!(disconnected_texts
+            .iter()
+            .any(|t| t == "Google Drive Cross-Device Sync"));
+        assert!(disconnected_texts.iter().any(|t| t == "Not Connected"));
+        assert!(disconnected_texts
+            .iter()
+            .any(|t| t == "Google OAuth Client ID"));
+        assert!(disconnected_texts
+            .iter()
+            .any(|t| t == "Google OAuth Client Secret"));
+        assert!(disconnected_texts
+            .iter()
+            .any(|t| t == "Auto-Sync on Changes"));
+        assert!(disconnected_texts
+            .iter()
+            .any(|t| t == "Connect Google Drive"));
+
+        state.drive_connected = true;
+        state.drive_account_email = Some("viewer@gmail.com".to_string());
+        state.drive_last_synced = Some("14:20".to_string());
+        let mut connected_texts = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 1800.0))),
+                    ..Default::default()
+                },
+                |_| {
+                    render_settings_modal(
+                        &ctx,
+                        &mut state,
+                        &cfg,
+                        &UpdateStatus::Idle,
+                        None,
+                        true,
+                    );
+                },
+            );
+            connected_texts = collect_texts(&out.shapes);
+            out.textures_delta.clear();
+        }
+
+        assert!(connected_texts.iter().any(|t| t == "Connected"));
+        assert!(connected_texts.iter().any(|t| t == "Sync Now"));
+        assert!(connected_texts.iter().any(|t| t == "Disconnect"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

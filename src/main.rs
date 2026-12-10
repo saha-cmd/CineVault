@@ -2,6 +2,7 @@
 
 mod config;
 mod db;
+mod google_drive;
 mod image_cache;
 mod imdb;
 mod media_service;

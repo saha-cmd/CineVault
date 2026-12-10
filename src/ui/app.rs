@@ -1,5 +1,6 @@
 use crate::config::AppConfig;
 use crate::db::{Database, LibraryStatusIndex};
+use crate::google_drive;
 use crate::image_cache::ImageCache;
 use crate::media_service::{hydrate_items_from_ratings_db, MediaService};
 use crate::models::{
@@ -99,6 +100,16 @@ pub struct CineVaultApp {
     update_status: UpdateStatus,
     last_update_check: Option<String>,
     is_portable: bool,
+
+    // Google Drive cloud sync
+    drive_connected: bool,
+    drive_connecting: bool,
+    drive_sync_in_progress: bool,
+    drive_sync_pending_rerun: bool,
+    drive_sync_debounce_deadline: Option<Instant>,
+    drive_last_synced: Option<String>,
+    drive_account_email: Option<String>,
+    drive_sync_error: Option<String>,
 }
 
 impl CineVaultApp {
@@ -137,6 +148,20 @@ impl CineVaultApp {
 
         let image_cache = ImageCache::new(config.image_cache_dir.clone())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+
+        let existing_drive_tokens = google_drive::load_tokens(&config.google_tokens_path)
+            .ok()
+            .flatten();
+        let drive_connected = existing_drive_tokens.is_some();
+        let drive_last_synced = existing_drive_tokens
+            .as_ref()
+            .map(|t| t.last_synced_at.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|s| format_sync_timestamp_for_ui(&s));
+        let drive_account_email = existing_drive_tokens
+            .as_ref()
+            .map(|t| t.account_email.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let mut app = Self {
             config,
@@ -186,6 +211,14 @@ impl CineVaultApp {
             update_status: UpdateStatus::Idle,
             last_update_check: None,
             is_portable: updater::is_portable_mode(),
+            drive_connected,
+            drive_connecting: false,
+            drive_sync_in_progress: false,
+            drive_sync_pending_rerun: false,
+            drive_sync_debounce_deadline: None,
+            drive_last_synced,
+            drive_account_email,
+            drive_sync_error: None,
         };
 
         app.refresh_library();
@@ -301,6 +334,137 @@ impl CineVaultApp {
             let _ = tx.send(AppEvent::UpdateDownloadFinished { result });
             ctx_clone.request_repaint();
         });
+    }
+
+    fn schedule_google_drive_sync(&mut self, ctx: &egui::Context) {
+        if !self.config.google_drive_auto_sync || !self.drive_connected {
+            return;
+        }
+        self.drive_sync_debounce_deadline = Some(Instant::now() + Duration::from_millis(3500));
+        ctx.request_repaint_after(Duration::from_millis(3550));
+    }
+
+    fn process_drive_sync_debounce(&mut self, ctx: &egui::Context) {
+        if let Some(deadline) = self.drive_sync_debounce_deadline {
+            let now = Instant::now();
+            if now >= deadline {
+                self.drive_sync_debounce_deadline = None;
+                if self.drive_sync_in_progress {
+                    self.drive_sync_pending_rerun = true;
+                } else {
+                    self.start_google_drive_sync(ctx, false);
+                }
+            } else {
+                let remaining = deadline.saturating_duration_since(now);
+                ctx.request_repaint_after(remaining.min(Duration::from_millis(500)));
+            }
+        }
+    }
+
+    fn start_google_drive_connect(
+        &mut self,
+        ctx: &egui::Context,
+        client_id: String,
+        client_secret: String,
+    ) {
+        if self.drive_connecting {
+            return;
+        }
+        self.drive_connecting = true;
+        self.drive_sync_error = None;
+        let tokens_path = self.config.google_tokens_path.clone();
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+
+        self.runtime.spawn(async move {
+            let result =
+                google_drive::connect_google_drive(&client_id, &client_secret, &tokens_path).await;
+            let _ = tx.send(AppEvent::GoogleDriveConnected { result });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn start_google_drive_sync(&mut self, ctx: &egui::Context, manual: bool) {
+        if self.drive_sync_in_progress {
+            if !manual {
+                self.drive_sync_pending_rerun = true;
+            }
+            return;
+        }
+        if !self.drive_connected || !self.config.google_tokens_path.exists() {
+            self.drive_connected = false;
+            if manual {
+                self.set_toast("Connect Google Drive in Settings first.", true);
+            }
+            return;
+        }
+
+        self.drive_sync_in_progress = true;
+        self.drive_sync_error = None;
+        let client_id = self.config.google_client_id.clone();
+        let client_secret = self.config.google_client_secret.clone();
+        let tokens_path = self.config.google_tokens_path.clone();
+        let db_path = self.config.db_path.clone();
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+
+        self.runtime.spawn(async move {
+            let result = google_drive::sync_library_with_drive(
+                &client_id,
+                &client_secret,
+                &tokens_path,
+                &db_path,
+            )
+            .await;
+            let _ = tx.send(AppEvent::GoogleDriveSynced { manual, result });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn disconnect_google_drive(&mut self) {
+        match google_drive::delete_tokens(&self.config.google_tokens_path) {
+            Ok(()) => {
+                self.drive_connected = false;
+                self.drive_connecting = false;
+                self.drive_sync_pending_rerun = false;
+                self.drive_sync_debounce_deadline = None;
+                self.drive_last_synced = None;
+                self.drive_account_email = None;
+                self.drive_sync_error = None;
+                self.set_toast("Disconnected from Google Drive.", false);
+            }
+            Err(err) => {
+                self.drive_sync_error = Some(err.clone());
+                self.set_toast(err, true);
+            }
+        }
+    }
+
+    fn sync_active_details_from_db(&mut self) {
+        let (Some(details), Some(db)) = (&mut self.active_details, &self.db) else {
+            return;
+        };
+        match db.get_by_identity(
+            &details.item.imdb_id,
+            details.item.tmdb_id,
+            &details.item.media_type,
+        ) {
+            Ok(Some(entry)) => {
+                details.in_library = true;
+                details.status = entry.status;
+                details.personal_rating = entry.personal_rating;
+                details.current_season = entry.current_season;
+                details.current_episode = entry.current_episode;
+                details.personal_notes = entry.personal_notes;
+                details.date_added = entry.date_added;
+                details.paused_at_seconds = entry.paused_at_seconds;
+                details.timestamp_input = format_timestamp(entry.paused_at_seconds);
+            }
+            Ok(None) => {
+                details.in_library = false;
+            }
+            Err(_) => {}
+        }
     }
 
     fn start_discover_or_search(&mut self, ctx: &egui::Context, page: u32, append: bool) {
@@ -659,6 +823,59 @@ impl CineVaultApp {
                         self.set_toast(format!("Update download failed: {err}"), true);
                     }
                 },
+                AppEvent::GoogleDriveConnected { result } => {
+                    self.drive_connecting = false;
+                    match result {
+                        Ok(tokens) => {
+                            self.drive_connected = true;
+                            self.drive_account_email = (!tokens.account_email.trim().is_empty())
+                                .then_some(tokens.account_email);
+                            self.drive_sync_error = None;
+                            self.set_toast("Connected to Google Drive. Syncing...", false);
+                            self.start_google_drive_sync(ctx, true);
+                        }
+                        Err(err) => {
+                            self.drive_sync_error = Some(err.clone());
+                            self.set_toast(format!("Google Drive connection failed: {err}"), true);
+                        }
+                    }
+                }
+                AppEvent::GoogleDriveSynced { manual, result } => {
+                    self.drive_sync_in_progress = false;
+                    match result {
+                        Ok(summary) => {
+                            self.drive_last_synced =
+                                Some(format_sync_timestamp_for_ui(&summary.synced_at));
+                            if !summary.account_email.trim().is_empty() {
+                                self.drive_account_email = Some(summary.account_email);
+                            }
+                            self.drive_sync_error = None;
+                            if summary.pulled_updates > 0 || summary.applied_deletes > 0 {
+                                self.refresh_library();
+                                self.sync_active_details_from_db();
+                                self.maybe_auto_top_up_discover(ctx);
+                            }
+                            if manual || summary.pulled_updates > 0 || summary.applied_deletes > 0 {
+                                self.set_toast("Google Drive synced", false);
+                            } else {
+                                self.set_toast("Google Drive synced", false);
+                            }
+                        }
+                        Err(err) => {
+                            self.drive_sync_error = Some(err.clone());
+                            if manual {
+                                self.set_toast(format!("Google Drive sync failed: {err}"), true);
+                            } else {
+                                self.set_toast(format!("Google Drive sync failed: {err}"), true);
+                            }
+                        }
+                    }
+
+                    if self.drive_sync_pending_rerun {
+                        self.drive_sync_pending_rerun = false;
+                        self.start_google_drive_sync(ctx, false);
+                    }
+                }
             }
         }
     }
@@ -730,6 +947,7 @@ impl CineVaultApp {
             Ok((imported, skipped)) => {
                 self.refresh_library();
                 self.maybe_auto_top_up_discover(ctx);
+                self.schedule_google_drive_sync(ctx);
                 if skipped > 0 {
                     self.set_toast(
                         format!("Imported {imported} titles ({skipped} skipped)."),
@@ -751,11 +969,18 @@ impl CineVaultApp {
         self.settings_modal = Some(SettingsModalState::new(&self.config, count, bytes));
     }
 
-    fn handle_increment_episode(&mut self, imdb_id: &str, tmdb_id: i64, media_type: &str) {
+    fn handle_increment_episode(
+        &mut self,
+        ctx: &egui::Context,
+        imdb_id: &str,
+        tmdb_id: i64,
+        media_type: &str,
+    ) {
         if let Some(ref db) = self.db {
             match db.increment_episode_by_identity(imdb_id, tmdb_id, media_type) {
                 Ok(Some(updated)) => {
                     self.refresh_library();
+                    self.schedule_google_drive_sync(ctx);
                     self.set_toast(
                         format!("{} · Episode {}", updated.title, updated.current_episode),
                         false,
@@ -778,6 +1003,7 @@ impl CineVaultApp {
                 Ok(_) => {
                     self.refresh_library();
                     self.maybe_auto_top_up_discover(ctx);
+                    self.schedule_google_drive_sync(ctx);
                     self.set_toast(
                         format!("Added '{}' as {}", item.title, status.as_str()),
                         false,
@@ -1066,15 +1292,20 @@ impl CineVaultApp {
                                 }
                                 let mut trigger_export = false;
                                 let mut trigger_import = false;
+                                let mut trigger_drive_sync = false;
                                 egui::Popup::menu(&data_resp)
                                     .id(data_popup_id)
                                     .show(|ui| {
-                                        ui.set_min_width(145.0);
+                                        ui.set_min_width(175.0);
                                         if ui.button("Export JSON").clicked() {
                                             trigger_export = true;
                                         }
                                         if ui.button("Import JSON").clicked() {
                                             trigger_import = true;
+                                        }
+                                        ui.separator();
+                                        if ui.button("Sync Google Drive Now").clicked() {
+                                            trigger_drive_sync = true;
                                         }
                                     });
                                 if trigger_export {
@@ -1088,6 +1319,17 @@ impl CineVaultApp {
                                         details.close_trailer();
                                     }
                                     self.trigger_import_json(ctx);
+                                }
+                                if trigger_drive_sync {
+                                    if self.drive_connected {
+                                        self.start_google_drive_sync(ctx, true);
+                                    } else {
+                                        self.set_toast(
+                                            "Connect Google Drive in Settings first.",
+                                            true,
+                                        );
+                                        self.open_settings_modal();
+                                    }
                                 }
 
                                 // Filter Funnel Icon Button (38x38, radius 10)
@@ -1578,10 +1820,14 @@ impl eframe::App for CineVaultApp {
             self.start_imdb_ratings_sync_if_needed(&ctx);
             self.start_discover_or_search(&ctx, 1, false);
             self.start_update_check(&ctx, true);
+            if self.drive_connected && self.config.google_drive_auto_sync {
+                self.start_google_drive_sync(&ctx, false);
+            }
         }
 
         self.drain_events(&ctx);
         self.process_debounce(&ctx);
+        self.process_drive_sync_debounce(&ctx);
 
         let is_trailer_fullscreen = self
             .active_details
@@ -1658,6 +1904,7 @@ impl eframe::App for CineVaultApp {
                                             details_state.date_added = saved.date_added;
                                             self.refresh_library();
                                             self.maybe_auto_top_up_discover(&ctx);
+                                            self.schedule_google_drive_sync(&ctx);
                                             self.set_toast(
                                                 format!("Saved '{}' to My Library.", saved.title),
                                                 false,
@@ -1679,6 +1926,7 @@ impl eframe::App for CineVaultApp {
                                             details_state.date_added = saved.date_added;
                                             self.refresh_library();
                                             self.maybe_auto_top_up_discover(&ctx);
+                                            self.schedule_google_drive_sync(&ctx);
                                             self.set_toast(
                                                 format!(
                                                     "Saved pause timestamp: {}",
@@ -1701,6 +1949,7 @@ impl eframe::App for CineVaultApp {
                                         Ok(_) => {
                                             self.refresh_library();
                                             self.maybe_auto_top_up_discover(&ctx);
+                                            self.schedule_google_drive_sync(&ctx);
                                             self.set_toast("Removed title from My Library.", false);
                                             keep_open = false;
                                         }
@@ -1825,7 +2074,12 @@ impl eframe::App for CineVaultApp {
                                     tmdb_id,
                                     media_type,
                                 } => {
-                                    self.handle_increment_episode(&imdb_id, tmdb_id, &media_type);
+                                    self.handle_increment_episode(
+                                        &ctx,
+                                        &imdb_id,
+                                        tmdb_id,
+                                        &media_type,
+                                    );
                                 }
                             }
                         }
@@ -1889,6 +2143,7 @@ impl eframe::App for CineVaultApp {
                                         ) {
                                             Ok(_) => {
                                                 self.refresh_library();
+                                                self.schedule_google_drive_sync(&ctx);
                                                 self.set_toast(
                                                     format!("Updated status to {}.", status.as_str()),
                                                     false,
@@ -1903,7 +2158,12 @@ impl eframe::App for CineVaultApp {
                                     tmdb_id,
                                     media_type,
                                 } => {
-                                    self.handle_increment_episode(&imdb_id, tmdb_id, &media_type);
+                                    self.handle_increment_episode(
+                                        &ctx,
+                                        &imdb_id,
+                                        tmdb_id,
+                                        &media_type,
+                                    );
                                 }
                                 LibraryUiAction::RemoveEntry {
                                     imdb_id,
@@ -1918,6 +2178,7 @@ impl eframe::App for CineVaultApp {
                                         ) {
                                             Ok(_) => {
                                                 self.refresh_library();
+                                                self.schedule_google_drive_sync(&ctx);
                                                 self.set_toast("Removed title from library.", false);
                                             }
                                             Err(e) => self.set_toast(e, true),
@@ -1975,6 +2236,13 @@ impl eframe::App for CineVaultApp {
 
         // Settings Modal
         if let Some(mut settings_state) = self.settings_modal.take() {
+            settings_state.drive_connected = self.drive_connected;
+            settings_state.drive_connecting = self.drive_connecting;
+            settings_state.drive_syncing = self.drive_sync_in_progress;
+            settings_state.drive_last_synced = self.drive_last_synced.clone();
+            settings_state.drive_account_email = self.drive_account_email.clone();
+            settings_state.drive_error = self.drive_sync_error.clone();
+
             let settings_action = render_settings_modal(
                 &ctx,
                 &mut settings_state,
@@ -2017,15 +2285,21 @@ impl eframe::App for CineVaultApp {
                         omdb_api_key,
                         region,
                         developer_mode,
+                        google_client_id,
+                        google_client_secret,
+                        google_drive_auto_sync,
                     } => {
                         let old_tmdb = self.config.tmdb_api_key.clone();
                         let old_omdb = self.config.omdb_api_key.clone();
                         let old_region = self.config.region.clone();
-                        match self.config.save_settings(
+                        match self.config.save_all_settings(
                             &tmdb_api_key,
                             &omdb_api_key,
                             &region,
                             developer_mode,
+                            &google_client_id,
+                            &google_client_secret,
+                            google_drive_auto_sync,
                         ) {
                             Ok(()) => {
                                 keep_open = false;
@@ -2048,6 +2322,40 @@ impl eframe::App for CineVaultApp {
                                 settings_state.error_message = Some(err);
                             }
                         }
+                    }
+                    SettingsModalAction::ConnectGoogleDrive {
+                        google_client_id,
+                        google_client_secret,
+                        google_drive_auto_sync,
+                    } => {
+                        if google_client_id.trim().is_empty() {
+                            self.drive_sync_error = Some(
+                                "Enter your Google OAuth Client ID before connecting.".to_string(),
+                            );
+                        } else {
+                            match self.config.save_google_drive_settings(
+                                &google_client_id,
+                                &google_client_secret,
+                                google_drive_auto_sync,
+                            ) {
+                                Ok(()) => {
+                                    self.start_google_drive_connect(
+                                        &ctx,
+                                        self.config.google_client_id.clone(),
+                                        self.config.google_client_secret.clone(),
+                                    );
+                                }
+                                Err(err) => {
+                                    self.drive_sync_error = Some(err);
+                                }
+                            }
+                        }
+                    }
+                    SettingsModalAction::SyncGoogleDriveNow => {
+                        self.start_google_drive_sync(&ctx, true);
+                    }
+                    SettingsModalAction::DisconnectGoogleDrive => {
+                        self.disconnect_google_drive();
                     }
                     SettingsModalAction::ExportJson => {
                         self.trigger_export_json();
@@ -2079,6 +2387,16 @@ impl eframe::App for CineVaultApp {
                 self.settings_modal = Some(settings_state);
             }
         }
+    }
+}
+
+fn format_sync_timestamp_for_ui(iso: &str) -> String {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(iso.trim()) {
+        dt.with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string()
+    } else {
+        iso.trim().to_string()
     }
 }
 
@@ -2148,6 +2466,14 @@ mod tests {
             hovered_card_id: None,
             genres_popover_open: false,
             spotlight_enriched_keys: HashSet::new(),
+            drive_connected: false,
+            drive_connecting: false,
+            drive_sync_in_progress: false,
+            drive_sync_pending_rerun: false,
+            drive_sync_debounce_deadline: None,
+            drive_last_synced: None,
+            drive_account_email: None,
+            drive_sync_error: None,
         };
         (app, dir)
     }
@@ -2330,7 +2656,7 @@ mod tests {
         assert_eq!(app.continue_watching_entries[0].current_episode, 0);
 
         // 2. Increment episode (+1 Ep)
-        app.handle_increment_episode(&item.imdb_id, item.tmdb_id, &item.media_type);
+        app.handle_increment_episode(&ctx, &item.imdb_id, item.tmdb_id, &item.media_type);
         assert_eq!(app.continue_watching_entries[0].current_episode, 1);
 
         // 3. Update status to PlanToWatch removes from Continue Watching
@@ -2360,6 +2686,85 @@ mod tests {
         app.refresh_library();
         assert_eq!(app.library_total_count, 1);
         assert_eq!(app.library_entries[0].current_episode, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn google_drive_debounce_sync_reload_and_disconnect_preserve_db() {
+        let (mut app, dir) = test_app("cinevault_app_gd_sync_test");
+        let ctx = egui::Context::default();
+        let item = sample_series("tt9000010", "Dark");
+
+        // Disconnected -> local mutations do not schedule sync
+        app.handle_set_discover_status(&ctx, &item, WatchStatus::Watching);
+        assert!(app.drive_sync_debounce_deadline.is_none());
+
+        // Connected + auto_sync true -> local mutation schedules ~3.5s debounce
+        let tokens = google_drive::GoogleDriveTokens {
+            access_token: "ya29.test".to_string(),
+            refresh_token: "1//rt".to_string(),
+            expires_at_epoch: 2_000_000_000,
+            account_email: "viewer@gmail.com".to_string(),
+            ..Default::default()
+        };
+        google_drive::save_tokens(&app.config.google_tokens_path, &tokens).unwrap();
+        app.drive_connected = true;
+        app.config.google_drive_auto_sync = true;
+
+        app.handle_increment_episode(&ctx, &item.imdb_id, item.tmdb_id, &item.media_type);
+        assert!(app.drive_sync_debounce_deadline.is_some());
+
+        // Auto-sync false -> does not schedule
+        app.drive_sync_debounce_deadline = None;
+        app.config.google_drive_auto_sync = false;
+        app.handle_increment_episode(&ctx, &item.imdb_id, item.tmdb_id, &item.media_type);
+        assert!(app.drive_sync_debounce_deadline.is_none());
+
+        // Remote sync event reloads library & sets "Google Drive synced" toast
+        let mut remote_entry = sample_series("tt9000011", "Silo").to_library_entry(WatchStatus::Watching);
+        remote_entry.date_added = "2026-12-10T00:00:00Z".to_string();
+        remote_entry.date_updated = "2026-12-10T01:00:00Z".to_string();
+        let remote_payload = serde_json::to_string(&crate::db::ExportEnvelope {
+            app: "CineVault".to_string(),
+            version: 2,
+            exported_at: "2026-12-10T01:00:00Z".to_string(),
+            count: 1,
+            items: vec![remote_entry],
+            deleted_items: Vec::new(),
+        })
+        .unwrap();
+        let (pulled, deleted, _) = app
+            .db
+            .as_mut()
+            .unwrap()
+            .merge_remote_sync(&remote_payload)
+            .unwrap();
+        assert_eq!((pulled, deleted), (1, 0));
+
+        app.drive_sync_in_progress = true;
+        let _ = app.tx.send(AppEvent::GoogleDriveSynced {
+            manual: false,
+            result: Ok(google_drive::DriveSyncSummary {
+                pulled_updates: pulled,
+                applied_deletes: deleted,
+                synced_at: "2026-12-10T01:00:05Z".to_string(),
+                account_email: "viewer@gmail.com".to_string(),
+            }),
+        });
+        app.drain_events(&ctx);
+        assert!(!app.drive_sync_in_progress);
+        assert_eq!(app.library_total_count, 2);
+        assert_eq!(
+            app.toast.as_ref().map(|t| t.message.as_str()),
+            Some("Google Drive synced")
+        );
+
+        // Disconnect removes tokens file without touching local DB entries
+        app.disconnect_google_drive();
+        assert!(!app.drive_connected);
+        assert!(!app.config.google_tokens_path.exists());
+        assert_eq!(app.db.as_ref().unwrap().counts_by_status().unwrap().0, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

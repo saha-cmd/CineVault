@@ -1,17 +1,20 @@
+pub use crate::models::DeletedLibraryItem;
 use crate::models::{
-    infer_data_source, parse_genres_value, LibraryEntry, LibrarySort, MediaCategory, MediaGenre,
-    MediaItem, WatchStatus,
+    canonical_media_key, infer_data_source, parse_genres_value, LibraryEntry, LibrarySort,
+    MediaCategory, MediaGenre, MediaItem, WatchStatus,
 };
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use flate2::read::GzDecoder;
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 const RATINGS_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+const TOMBSTONE_RETENTION_DAYS: i64 = 90;
 
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS library (
@@ -59,6 +62,14 @@ CREATE TABLE IF NOT EXISTS discover_cache (
     payload_json TEXT NOT NULL,
     updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS library_tombstones (
+    item_key TEXT PRIMARY KEY,
+    imdb_id TEXT NOT NULL DEFAULT '',
+    tmdb_id INTEGER NOT NULL DEFAULT 0,
+    media_type TEXT NOT NULL,
+    deleted_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tombstones_deleted_at ON library_tombstones(deleted_at);
 ";
 
 const SELECT_COLUMNS: &str = "
@@ -97,13 +108,28 @@ impl LibraryStatusIndex {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+fn default_app_name() -> String {
+    "CineVault".to_string()
+}
+
+fn default_envelope_version() -> u32 {
+    2
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportEnvelope {
+    #[serde(default = "default_app_name")]
     pub app: String,
+    #[serde(default = "default_envelope_version")]
     pub version: u32,
+    #[serde(default)]
     pub exported_at: String,
+    #[serde(default)]
     pub count: usize,
+    #[serde(default)]
     pub items: Vec<LibraryEntry>,
+    #[serde(default)]
+    pub deleted_items: Vec<DeletedLibraryItem>,
 }
 
 pub struct Database {
@@ -431,6 +457,13 @@ impl Database {
                     )
                     .map_err(|e| format!("Failed to update library entry: {e}"))?;
 
+                clear_matching_tombstones_on_conn(
+                    &self.conn,
+                    &merged_imdb,
+                    merged_tmdb_id,
+                    &entry.media_type,
+                )?;
+
                 return self
                     .get_by_id(row_id)?
                     .ok_or_else(|| "Updated entry could not be read back from database".to_string());
@@ -481,6 +514,13 @@ impl Database {
                 ],
             )
             .map_err(|e| format!("Failed to save library entry: {e}"))?;
+
+        clear_matching_tombstones_on_conn(
+            &self.conn,
+            &merged_imdb,
+            merged_tmdb_id,
+            &entry.media_type,
+        )?;
 
         self.get_by_identity(&merged_imdb, merged_tmdb_id, &entry.media_type)?
             .ok_or_else(|| "Saved entry could not be read back from database".to_string())
@@ -570,10 +610,20 @@ impl Database {
 
     #[allow(dead_code)]
     pub fn remove_entry(&self, tmdb_id: i64, media_type: &str) -> Result<bool, String> {
-        self.remove_entry_by_identity("", tmdb_id, media_type)
+        self.delete_entry("", tmdb_id, media_type)
     }
 
     pub fn remove_entry_by_identity(
+        &self,
+        imdb_id: &str,
+        tmdb_id: i64,
+        media_type: &str,
+    ) -> Result<bool, String> {
+        self.delete_entry(imdb_id, tmdb_id, media_type)
+    }
+
+    /// Delete a library entry and record a sync tombstone (pruning tombstones older than 90 days).
+    pub fn delete_entry(
         &self,
         imdb_id: &str,
         tmdb_id: i64,
@@ -589,6 +639,16 @@ impl Database {
             .conn
             .execute("DELETE FROM library WHERE id = ?1", params![row_id])
             .map_err(|e| format!("Failed to remove entry: {e}"))?;
+        if affected > 0 {
+            prune_old_tombstones_on_conn(&self.conn)?;
+            let tombstone = DeletedLibraryItem {
+                imdb_id: existing.imdb_id,
+                tmdb_id: existing.tmdb_id,
+                media_type: existing.media_type,
+                deleted_at: utc_now_iso(),
+            };
+            upsert_tombstone_on_conn(&self.conn, &tombstone)?;
+        }
         Ok(affected > 0)
     }
 
@@ -712,20 +772,187 @@ impl Database {
         Ok((total, counts))
     }
 
-    pub fn export_json(&self, path: &Path) -> Result<usize, String> {
+    pub fn export_v2_json_string(&self) -> Result<(usize, String), String> {
         let items = self.list_entries(None, "", LibrarySort::DateAdded)?;
         let count = items.len();
+        let deleted_items = load_active_tombstones_on_conn(&self.conn)?;
         let payload = ExportEnvelope {
             app: "CineVault".to_string(),
-            version: 1,
+            version: 2,
             exported_at: utc_now_iso(),
             count,
             items,
+            deleted_items,
         };
         let json = serde_json::to_string_pretty(&payload)
             .map_err(|e| format!("Failed to serialize library export: {e}"))?;
+        Ok((count, json))
+    }
+
+    pub fn export_json(&self, path: &Path) -> Result<usize, String> {
+        let (count, json) = self.export_v2_json_string()?;
         fs::write(path, json).map_err(|e| format!("Failed to write export file: {e}"))?;
         Ok(count)
+    }
+
+    /// Merge a remote `ExportEnvelope` JSON (v1, v2, raw array, or empty/new Drive file)
+    /// into local `cinevault.db`, honoring tombstones and newer `date_updated` timestamps.
+    /// Returns `(pulled_updates, applied_deletes, merged_v2_pretty_json)`.
+    pub fn merge_remote_sync(&mut self, remote_json: &str) -> Result<(usize, usize, String), String> {
+        let (remote_items, remote_deleted) = parse_remote_sync_payload(remote_json)?;
+
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("Failed to start sync merge transaction: {e}"))?;
+
+        let mut applied_deletes = 0usize;
+        let mut pulled_updates = 0usize;
+
+        // 1. Apply remote deleted_items if deleted_at is newer than local date_updated.
+        for del in remote_deleted {
+            let trimmed_imdb = del.imdb_id.trim().to_string();
+            let media_type = match del.media_type.trim().to_ascii_lowercase().as_str() {
+                "tv" => "tv".to_string(),
+                "movie" => "movie".to_string(),
+                _ => continue,
+            };
+            if trimmed_imdb.is_empty() && del.tmdb_id <= 0 {
+                continue;
+            }
+            let normalized_del = DeletedLibraryItem {
+                imdb_id: trimmed_imdb,
+                tmdb_id: del.tmdb_id.max(0),
+                media_type,
+                deleted_at: del.deleted_at,
+            };
+
+            if let Some(local) = find_entry_in_tx(
+                &tx,
+                &normalized_del.imdb_id,
+                normalized_del.tmdb_id,
+                &normalized_del.media_type,
+            )? {
+                if compare_iso_timestamps(&normalized_del.deleted_at, &local.date_updated)
+                    == Ordering::Greater
+                {
+                    if let Some(row_id) = local.id {
+                        tx.execute("DELETE FROM library WHERE id = ?1", params![row_id])
+                            .map_err(|e| format!("Failed deleting entry during sync: {e}"))?;
+                        applied_deletes += 1;
+                    }
+                    upsert_tombstone_on_conn(&tx, &normalized_del)?;
+                }
+            } else {
+                upsert_tombstone_on_conn(&tx, &normalized_del)?;
+            }
+        }
+
+        // 2. Merge remote items against local entries + local tombstones.
+        let mut local_tombstones = load_all_tombstones_on_conn(&tx)?;
+        let now = utc_now_iso();
+
+        for mut remote_entry in remote_items {
+            remote_entry.imdb_id = remote_entry.imdb_id.trim().to_string();
+            if (remote_entry.imdb_id.is_empty() && remote_entry.tmdb_id <= 0)
+                || remote_entry.title.trim().is_empty()
+            {
+                continue;
+            }
+            let Some(media_type) = normalize_media_type(&remote_entry.media_type) else {
+                continue;
+            };
+            remote_entry.media_type = media_type;
+
+            if remote_entry.date_added.trim().is_empty() {
+                remote_entry.date_added = if !remote_entry.date_updated.trim().is_empty() {
+                    remote_entry.date_updated.clone()
+                } else {
+                    now.clone()
+                };
+            }
+            if remote_entry.date_updated.trim().is_empty() {
+                remote_entry.date_updated = now.clone();
+            }
+
+            let by_imdb = if !remote_entry.imdb_id.is_empty() {
+                find_entry_by_imdb_in_tx(&tx, &remote_entry.imdb_id)?
+            } else {
+                None
+            };
+            let by_tmdb = if remote_entry.tmdb_id > 0 {
+                find_entry_by_tmdb_in_tx(&tx, remote_entry.tmdb_id, &remote_entry.media_type)?
+            } else {
+                None
+            };
+
+            let (existing, dup_id) = match (by_imdb, by_tmdb) {
+                (Some(a), Some(b)) if a.id != b.id => (Some(a), b.id),
+                (Some(a), _) => (Some(a), None),
+                (None, Some(b)) => (Some(b), None),
+                (None, None) => (None, None),
+            };
+
+            match existing {
+                None => {
+                    let blocked_by_tombstone = local_tombstones.iter().any(|t| {
+                        tombstone_matches_identity(
+                            t,
+                            &remote_entry.imdb_id,
+                            remote_entry.tmdb_id,
+                            &remote_entry.media_type,
+                        ) && compare_iso_timestamps(&t.deleted_at, &remote_entry.date_updated)
+                            != Ordering::Less
+                    });
+                    if blocked_by_tombstone {
+                        continue;
+                    }
+
+                    insert_entry_preserving_timestamps_in_tx(&tx, &remote_entry)?;
+                    clear_matching_tombstones_on_conn(
+                        &tx,
+                        &remote_entry.imdb_id,
+                        remote_entry.tmdb_id,
+                        &remote_entry.media_type,
+                    )?;
+                    local_tombstones.retain(|t| {
+                        !tombstone_matches_identity(
+                            t,
+                            &remote_entry.imdb_id,
+                            remote_entry.tmdb_id,
+                            &remote_entry.media_type,
+                        )
+                    });
+                    pulled_updates += 1;
+                }
+                Some(local) => {
+                    if should_remote_entry_win(&local, &remote_entry) {
+                        let merged = merge_remote_winner(&local, &remote_entry);
+                        if let Some(d_id) = dup_id {
+                            tx.execute("DELETE FROM library WHERE id = ?1", params![d_id])
+                                .map_err(|e| format!("Failed merging duplicate sync row: {e}"))?;
+                        }
+                        if let Some(row_id) = local.id {
+                            update_entry_preserving_timestamps_in_tx(&tx, row_id, &merged)?;
+                        }
+                        clear_matching_tombstones_on_conn(
+                            &tx,
+                            &merged.imdb_id,
+                            merged.tmdb_id,
+                            &merged.media_type,
+                        )?;
+                        pulled_updates += 1;
+                    }
+                }
+            }
+        }
+
+        prune_old_tombstones_on_conn(&tx)?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit sync merge transaction: {e}"))?;
+
+        let (_, merged_json) = self.export_v2_json_string()?;
+        Ok((pulled_updates, applied_deletes, merged_json))
     }
 
     pub fn import_json(&mut self, path: &Path) -> Result<(usize, usize), String> {
@@ -935,6 +1162,12 @@ impl Database {
             }
 
             imported += 1;
+            clear_matching_tombstones_on_conn(
+                &tx,
+                &entry.imdb_id,
+                entry.tmdb_id,
+                &entry.media_type,
+            )?;
         }
 
         tx.commit()
@@ -1296,6 +1529,489 @@ fn run_migrations(conn: &Connection) -> Result<(), String> {
     )
     .map_err(|e| format!("Failed creating idx_library_imdb_id: {e}"))?;
 
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS library_tombstones (
+            item_key TEXT PRIMARY KEY,
+            imdb_id TEXT NOT NULL DEFAULT '',
+            tmdb_id INTEGER NOT NULL DEFAULT 0,
+            media_type TEXT NOT NULL,
+            deleted_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_tombstones_deleted_at ON library_tombstones(deleted_at);",
+    )
+    .map_err(|e| format!("Failed ensuring library_tombstones table: {e}"))?;
+
+    Ok(())
+}
+
+fn normalize_media_type(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "tv" => Some("tv".to_string()),
+        "movie" => Some("movie".to_string()),
+        _ => None,
+    }
+}
+
+fn parse_iso_timestamp(raw: &str) -> Option<DateTime<Utc>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    DateTime::parse_from_rfc3339(trimmed)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn compare_iso_timestamps(a: &str, b: &str) -> Ordering {
+    match (parse_iso_timestamp(a), parse_iso_timestamp(b)) {
+        (Some(ta), Some(tb)) => ta.cmp(&tb),
+        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => Ordering::Less,
+        (None, None) => a.trim().cmp(b.trim()),
+    }
+}
+
+fn is_tombstone_expired(deleted_at: &str, now: DateTime<Utc>) -> bool {
+    let Some(dt) = parse_iso_timestamp(deleted_at) else {
+        return false;
+    };
+    now.signed_duration_since(dt) > ChronoDuration::days(TOMBSTONE_RETENTION_DAYS)
+}
+
+fn tombstone_matches_identity(
+    t: &DeletedLibraryItem,
+    imdb_id: &str,
+    tmdb_id: i64,
+    media_type: &str,
+) -> bool {
+    let t_imdb = t.imdb_id.trim();
+    let e_imdb = imdb_id.trim();
+    if !t_imdb.is_empty() && !e_imdb.is_empty() && t_imdb == e_imdb {
+        return true;
+    }
+    t.tmdb_id > 0 && tmdb_id > 0 && t.tmdb_id == tmdb_id && t.media_type == media_type
+}
+
+fn upsert_tombstone_on_conn(conn: &Connection, item: &DeletedLibraryItem) -> Result<(), String> {
+    let item_key = canonical_media_key(&item.imdb_id, item.tmdb_id, &item.media_type);
+    let existing_ts: Option<String> = conn
+        .query_row(
+            "SELECT deleted_at FROM library_tombstones WHERE item_key = ?1 LIMIT 1",
+            params![item_key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Failed checking existing tombstone: {e}"))?;
+
+    if let Some(prev) = existing_ts {
+        if compare_iso_timestamps(&prev, &item.deleted_at) != Ordering::Less {
+            return Ok(());
+        }
+    }
+
+    conn.execute(
+        "INSERT INTO library_tombstones (item_key, imdb_id, tmdb_id, media_type, deleted_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(item_key) DO UPDATE SET
+             imdb_id = CASE WHEN excluded.imdb_id != '' THEN excluded.imdb_id ELSE library_tombstones.imdb_id END,
+             tmdb_id = CASE WHEN excluded.tmdb_id > 0 THEN excluded.tmdb_id ELSE library_tombstones.tmdb_id END,
+             media_type = excluded.media_type,
+             deleted_at = excluded.deleted_at",
+        params![
+            item_key,
+            item.imdb_id.trim(),
+            item.tmdb_id.max(0),
+            item.media_type,
+            item.deleted_at
+        ],
+    )
+    .map_err(|e| format!("Failed saving tombstone: {e}"))?;
+    Ok(())
+}
+
+fn clear_matching_tombstones_on_conn(
+    conn: &Connection,
+    imdb_id: &str,
+    tmdb_id: i64,
+    media_type: &str,
+) -> Result<(), String> {
+    let trimmed_imdb = imdb_id.trim();
+    if !trimmed_imdb.is_empty() {
+        conn.execute(
+            "DELETE FROM library_tombstones WHERE imdb_id = ?1",
+            params![trimmed_imdb],
+        )
+        .map_err(|e| format!("Failed clearing tombstone by imdb_id: {e}"))?;
+    }
+    if tmdb_id > 0 {
+        conn.execute(
+            "DELETE FROM library_tombstones WHERE tmdb_id = ?1 AND media_type = ?2",
+            params![tmdb_id, media_type],
+        )
+        .map_err(|e| format!("Failed clearing tombstone by tmdb_id: {e}"))?;
+    }
+    Ok(())
+}
+
+fn load_all_tombstones_on_conn(conn: &Connection) -> Result<Vec<DeletedLibraryItem>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT imdb_id, tmdb_id, media_type, deleted_at
+             FROM library_tombstones
+             ORDER BY deleted_at DESC",
+        )
+        .map_err(|e| format!("Failed querying library_tombstones: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(DeletedLibraryItem {
+                imdb_id: row.get(0)?,
+                tmdb_id: row.get(1)?,
+                media_type: row.get(2)?,
+                deleted_at: row.get(3)?,
+            })
+        })
+        .map_err(|e| format!("Failed mapping library_tombstones: {e}"))?;
+
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| format!("Failed reading tombstone row: {e}"))?);
+    }
+    Ok(out)
+}
+
+fn load_active_tombstones_on_conn(conn: &Connection) -> Result<Vec<DeletedLibraryItem>, String> {
+    let now = Utc::now();
+    let all = load_all_tombstones_on_conn(conn)?;
+    Ok(all
+        .into_iter()
+        .filter(|t| !is_tombstone_expired(&t.deleted_at, now))
+        .collect())
+}
+
+fn prune_old_tombstones_on_conn(conn: &Connection) -> Result<(), String> {
+    let now = Utc::now();
+    let mut stmt = conn
+        .prepare("SELECT item_key, deleted_at FROM library_tombstones")
+        .map_err(|e| format!("Failed querying tombstones for prune: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .map_err(|e| format!("Failed mapping tombstones for prune: {e}"))?;
+
+    let mut expired_keys = Vec::new();
+    for r in rows {
+        let (key, deleted_at) = r.map_err(|e| format!("Failed reading tombstone prune row: {e}"))?;
+        if is_tombstone_expired(&deleted_at, now) {
+            expired_keys.push(key);
+        }
+    }
+    drop(stmt);
+
+    for key in expired_keys {
+        conn.execute(
+            "DELETE FROM library_tombstones WHERE item_key = ?1",
+            params![key],
+        )
+        .map_err(|e| format!("Failed pruning old tombstone: {e}"))?;
+    }
+    Ok(())
+}
+
+fn parse_remote_sync_payload(
+    remote_json: &str,
+) -> Result<(Vec<LibraryEntry>, Vec<DeletedLibraryItem>), String> {
+    let trimmed = remote_json.trim();
+    if trimmed.is_empty() || trimmed == "{}" || trimmed == "null" {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let value: serde_json::Value = serde_json::from_str(trimmed)
+        .map_err(|e| format!("Invalid JSON in remote sync payload: {e}"))?;
+
+    if let Some(arr) = value.as_array() {
+        let items = arr
+            .iter()
+            .filter_map(|v| serde_json::from_value::<LibraryEntry>(v.clone()).ok())
+            .collect();
+        return Ok((items, Vec::new()));
+    }
+
+    let Some(obj) = value.as_object() else {
+        return Err("Remote sync JSON must be an ExportEnvelope object or JSON array".to_string());
+    };
+
+    if obj.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let raw_items = obj
+        .get("items")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Remote sync JSON must contain an 'items' array".to_string())?;
+    let items = raw_items
+        .iter()
+        .filter_map(|v| serde_json::from_value::<LibraryEntry>(v.clone()).ok())
+        .collect();
+
+    let deleted_items = obj
+        .get("deleted_items")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| serde_json::from_value::<DeletedLibraryItem>(v.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok((items, deleted_items))
+}
+
+fn find_entry_by_imdb_in_tx(
+    tx: &Transaction<'_>,
+    imdb_id: &str,
+) -> Result<Option<LibraryEntry>, String> {
+    let trimmed = imdb_id.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let sql = format!("SELECT {SELECT_COLUMNS} FROM library WHERE imdb_id = ?1 LIMIT 1");
+    tx.query_row(&sql, params![trimmed], row_to_entry)
+        .optional()
+        .map_err(|e| format!("Failed querying library entry by IMDb in sync: {e}"))
+}
+
+fn find_entry_by_tmdb_in_tx(
+    tx: &Transaction<'_>,
+    tmdb_id: i64,
+    media_type: &str,
+) -> Result<Option<LibraryEntry>, String> {
+    if tmdb_id <= 0 {
+        return Ok(None);
+    }
+    let sql = format!(
+        "SELECT {SELECT_COLUMNS} FROM library WHERE tmdb_id = ?1 AND media_type = ?2 LIMIT 1"
+    );
+    tx.query_row(&sql, params![tmdb_id, media_type], row_to_entry)
+        .optional()
+        .map_err(|e| format!("Failed querying library entry by TMDB in sync: {e}"))
+}
+
+fn find_entry_in_tx(
+    tx: &Transaction<'_>,
+    imdb_id: &str,
+    tmdb_id: i64,
+    media_type: &str,
+) -> Result<Option<LibraryEntry>, String> {
+    if let Some(entry) = find_entry_by_imdb_in_tx(tx, imdb_id)? {
+        return Ok(Some(entry));
+    }
+    find_entry_by_tmdb_in_tx(tx, tmdb_id, media_type)
+}
+
+fn should_remote_entry_win(local: &LibraryEntry, remote: &LibraryEntry) -> bool {
+    match compare_iso_timestamps(&remote.date_updated, &local.date_updated) {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => {
+            let remote_prog = (
+                remote.current_season.max(1),
+                remote.current_episode.max(0),
+                remote.paused_at_seconds.max(0),
+            );
+            let local_prog = (
+                local.current_season.max(1),
+                local.current_episode.max(0),
+                local.paused_at_seconds.max(0),
+            );
+            remote_prog > local_prog
+        }
+    }
+}
+
+fn merge_remote_winner(local: &LibraryEntry, remote: &LibraryEntry) -> LibraryEntry {
+    let mut merged = remote.clone();
+    if merged.imdb_id.trim().is_empty() && !local.imdb_id.trim().is_empty() {
+        merged.imdb_id = local.imdb_id.clone();
+    }
+    if merged.tmdb_id <= 0 && local.tmdb_id > 0 {
+        merged.tmdb_id = local.tmdb_id;
+    }
+    if merged.original_title.trim().is_empty() && !local.original_title.trim().is_empty() {
+        merged.original_title = local.original_title.clone();
+    }
+    if merged.tagline.trim().is_empty() && !local.tagline.trim().is_empty() {
+        merged.tagline = local.tagline.clone();
+    }
+    if merged.overview.trim().is_empty() && !local.overview.trim().is_empty() {
+        merged.overview = local.overview.clone();
+    }
+    if merged.release_year.trim().is_empty() && !local.release_year.trim().is_empty() {
+        merged.release_year = local.release_year.clone();
+    }
+    if merged.poster_path.trim().is_empty() && !local.poster_path.trim().is_empty() {
+        merged.poster_path = local.poster_path.clone();
+    }
+    if merged.backdrop_path.trim().is_empty() && !local.backdrop_path.trim().is_empty() {
+        merged.backdrop_path = local.backdrop_path.clone();
+    }
+    if merged.imdb_rating <= 0.0 && local.imdb_rating > 0.0 {
+        merged.imdb_rating = local.imdb_rating;
+    }
+    if merged.tmdb_rating <= 0.0 && local.tmdb_rating > 0.0 {
+        merged.tmdb_rating = local.tmdb_rating;
+    }
+    if merged.genres.is_empty() && !local.genres.is_empty() {
+        merged.genres = local.genres.clone();
+    }
+    if merged.runtime <= 0 && local.runtime > 0 {
+        merged.runtime = local.runtime;
+    }
+    if merged.total_seasons <= 0 && local.total_seasons > 0 {
+        merged.total_seasons = local.total_seasons;
+    }
+    if merged.total_episodes <= 0 && local.total_episodes > 0 {
+        merged.total_episodes = local.total_episodes;
+    }
+    if !local.date_added.trim().is_empty() {
+        merged.date_added = local.date_added.clone();
+    }
+    merged
+}
+
+fn insert_entry_preserving_timestamps_in_tx(
+    tx: &Transaction<'_>,
+    entry: &LibraryEntry,
+) -> Result<(), String> {
+    let genres_json = serde_json::to_string(&entry.genres).unwrap_or_else(|_| "[]".to_string());
+    let clamped_rating = entry.personal_rating.clamp(0, 10);
+    let clamped_season = entry.current_season.max(1);
+    let clamped_episode = clamp_episode(entry.current_episode, entry.total_episodes);
+    let clamped_paused = if entry.status == WatchStatus::Completed {
+        0
+    } else {
+        entry.paused_at_seconds.max(0)
+    };
+    let stored_tmdb_id = db_tmdb_id(&entry.imdb_id, entry.tmdb_id);
+
+    tx.execute(
+        "INSERT INTO library (
+            tmdb_id, media_type, is_anime, title, original_title, tagline,
+            overview, release_year, poster_path, backdrop_path, tmdb_rating,
+            imdb_id, imdb_rating, genres, runtime, total_seasons, total_episodes,
+            status, personal_rating, personal_notes, current_season,
+            current_episode, date_added, date_updated, paused_at_seconds
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6,
+            ?7, ?8, ?9, ?10, ?11,
+            ?12, ?13, ?14, ?15, ?16, ?17,
+            ?18, ?19, ?20, ?21,
+            ?22, ?23, ?24, ?25
+        )",
+        params![
+            stored_tmdb_id,
+            entry.media_type,
+            if entry.is_anime { 1i64 } else { 0i64 },
+            entry.title,
+            entry.original_title,
+            entry.tagline,
+            entry.overview,
+            entry.release_year,
+            entry.poster_path,
+            entry.backdrop_path,
+            entry.tmdb_rating,
+            entry.imdb_id,
+            entry.imdb_rating,
+            genres_json,
+            entry.runtime,
+            entry.total_seasons,
+            entry.total_episodes,
+            entry.status.as_str(),
+            clamped_rating,
+            entry.personal_notes,
+            clamped_season,
+            clamped_episode,
+            entry.date_added,
+            entry.date_updated,
+            clamped_paused,
+        ],
+    )
+    .map_err(|e| format!("Failed inserting synced entry '{}': {e}", entry.title))?;
+    Ok(())
+}
+
+fn update_entry_preserving_timestamps_in_tx(
+    tx: &Transaction<'_>,
+    row_id: i64,
+    entry: &LibraryEntry,
+) -> Result<(), String> {
+    let genres_json = serde_json::to_string(&entry.genres).unwrap_or_else(|_| "[]".to_string());
+    let clamped_rating = entry.personal_rating.clamp(0, 10);
+    let clamped_season = entry.current_season.max(1);
+    let clamped_episode = clamp_episode(entry.current_episode, entry.total_episodes);
+    let clamped_paused = if entry.status == WatchStatus::Completed {
+        0
+    } else {
+        entry.paused_at_seconds.max(0)
+    };
+    let stored_tmdb_id = db_tmdb_id(&entry.imdb_id, entry.tmdb_id);
+
+    tx.execute(
+        "UPDATE library SET
+            tmdb_id = ?1,
+            media_type = ?2,
+            is_anime = ?3,
+            title = ?4,
+            original_title = ?5,
+            tagline = ?6,
+            overview = ?7,
+            release_year = ?8,
+            poster_path = ?9,
+            backdrop_path = ?10,
+            tmdb_rating = ?11,
+            imdb_id = ?12,
+            imdb_rating = ?13,
+            genres = ?14,
+            runtime = ?15,
+            total_seasons = ?16,
+            total_episodes = ?17,
+            status = ?18,
+            personal_rating = ?19,
+            personal_notes = ?20,
+            current_season = ?21,
+            current_episode = ?22,
+            date_added = ?23,
+            date_updated = ?24,
+            paused_at_seconds = ?25
+        WHERE id = ?26",
+        params![
+            stored_tmdb_id,
+            entry.media_type,
+            if entry.is_anime { 1i64 } else { 0i64 },
+            entry.title,
+            entry.original_title,
+            entry.tagline,
+            entry.overview,
+            entry.release_year,
+            entry.poster_path,
+            entry.backdrop_path,
+            entry.tmdb_rating,
+            entry.imdb_id,
+            entry.imdb_rating,
+            genres_json,
+            entry.runtime,
+            entry.total_seasons,
+            entry.total_episodes,
+            entry.status.as_str(),
+            clamped_rating,
+            entry.personal_notes,
+            clamped_season,
+            clamped_episode,
+            entry.date_added,
+            entry.date_updated,
+            clamped_paused,
+            row_id,
+        ],
+    )
+    .map_err(|e| format!("Failed updating synced entry '{}': {e}", entry.title))?;
     Ok(())
 }
 
@@ -1558,9 +2274,10 @@ mod tests {
         let raw_json = fs::read_to_string(&export_path).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
         assert_eq!(parsed["app"], "CineVault");
-        assert_eq!(parsed["version"], 1);
+        assert_eq!(parsed["version"], 2);
         assert_eq!(parsed["count"], 1);
         assert!(parsed["exported_at"].as_str().is_some());
+        assert!(parsed["deleted_items"].is_array());
 
         let mut db2 = Database::open_in_memory().unwrap();
         let (imported, skipped) = db2.import_json(&export_path).unwrap();
@@ -1895,5 +2612,232 @@ mod tests {
             assert!(!idx.is_completed(&make_item(non_completed_id, 0, "movie", false)));
         }
         assert!(!idx.is_completed(&make_item("", 1396, "movie", false)));
+    }
+
+    #[test]
+    fn merge_remote_sync_resolves_timestamps_ties_metadata_and_tombstones() {
+        let mut desktop_db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let t_old = (now - ChronoDuration::hours(5)).to_rfc3339_opts(SecondsFormat::Secs, true);
+        let t_mid = (now - ChronoDuration::hours(2)).to_rfc3339_opts(SecondsFormat::Secs, true);
+        let t_new = (now - ChronoDuration::hours(1)).to_rfc3339_opts(SecondsFormat::Secs, true);
+
+        // 1. Desktop has Frieren (TMDB 209867) at ep 3, t_old, WITH poster/backdrop/overview
+        let mut frieren_local = sample_tv_item(209867, 28).to_library_entry(WatchStatus::Watching);
+        frieren_local.current_episode = 3;
+        frieren_local.date_added = t_old.clone();
+        frieren_local.date_updated = t_old.clone();
+        desktop_db
+            .conn
+            .execute("DELETE FROM library", [])
+            .unwrap();
+        {
+            let tx = desktop_db.conn.transaction().unwrap();
+            insert_entry_preserving_timestamps_in_tx(&tx, &frieren_local).unwrap();
+
+            // 2. Desktop has Shawshank (tt0111161) updated recently at t_new (newer than mobile's t_old)
+            let mut shawshank_local =
+                sample_imdb_movie("tt0111161", "The Shawshank Redemption", 9.3)
+                    .to_library_entry(WatchStatus::Completed);
+            shawshank_local.personal_rating = 10;
+            shawshank_local.date_added = t_old.clone();
+            shawshank_local.date_updated = t_new.clone();
+            insert_entry_preserving_timestamps_in_tx(&tx, &shawshank_local).unwrap();
+
+            // 3. Desktop has Dark Knight (tt0468569) at t_old -> will be deleted by mobile tombstone at t_mid
+            let mut dk_local = sample_imdb_movie("tt0468569", "The Dark Knight", 9.0)
+                .to_library_entry(WatchStatus::PlanToWatch);
+            dk_local.date_added = t_old.clone();
+            dk_local.date_updated = t_old.clone();
+            insert_entry_preserving_timestamps_in_tx(&tx, &dk_local).unwrap();
+
+            // 4. Desktop has a tie-breaker item (TMDB 333) at t_mid, ep 4
+            let mut tie_local = sample_tv_item(333, 24).to_library_entry(WatchStatus::Watching);
+            tie_local.title = "Tie Show".to_string();
+            tie_local.current_episode = 4;
+            tie_local.date_added = t_old.clone();
+            tie_local.date_updated = t_mid.clone();
+            insert_entry_preserving_timestamps_in_tx(&tx, &tie_local).unwrap();
+
+            // 5. Desktop deleted Severance (tt9000001) at t_new -> blocks stale remote at t_old
+            let stale_tombstone = DeletedLibraryItem {
+                imdb_id: "tt9000001".to_string(),
+                tmdb_id: 0,
+                media_type: "tv".to_string(),
+                deleted_at: t_new.clone(),
+            };
+            upsert_tombstone_on_conn(&tx, &stale_tombstone).unwrap();
+
+            tx.commit().unwrap();
+        }
+
+        // Mobile remote envelope:
+        // - Frieren updated at t_new to ep 8, paused_at_seconds 615, but mobile omitted poster/backdrop/overview
+        // - Shawshank older at t_old (status Watching) -> desktop wins
+        // - Tie Show at exact same t_mid, but ep 7 -> mobile wins tie-breaker
+        // - Andor (tt9000002) new item from mobile
+        // - Severance (tt9000001) stale at t_old -> blocked by desktop's t_new tombstone
+        // - Deleted Dark Knight at t_mid (> desktop t_old) + Deleted Shawshank at t_mid (< desktop t_new, ignored!)
+        let mut frieren_remote = frieren_local.clone();
+        frieren_remote.current_episode = 8;
+        frieren_remote.paused_at_seconds = 615;
+        frieren_remote.poster_path.clear();
+        frieren_remote.backdrop_path.clear();
+        frieren_remote.overview.clear();
+        frieren_remote.date_updated = t_new.clone();
+
+        let mut shawshank_remote = sample_imdb_movie("tt0111161", "The Shawshank Redemption", 9.3)
+            .to_library_entry(WatchStatus::Watching);
+        shawshank_remote.personal_rating = 7;
+        shawshank_remote.date_updated = t_old.clone();
+
+        let mut tie_remote = sample_tv_item(333, 24).to_library_entry(WatchStatus::Watching);
+        tie_remote.title = "Tie Show".to_string();
+        tie_remote.current_episode = 7;
+        tie_remote.date_updated = t_mid.clone();
+
+        let mut andor_remote = sample_imdb_movie("tt9000002", "Andor", 8.4)
+            .to_library_entry(WatchStatus::Watching);
+        andor_remote.media_type = "tv".to_string();
+        andor_remote.date_added = t_mid.clone();
+        andor_remote.date_updated = t_mid.clone();
+
+        let mut severance_remote = sample_imdb_movie("tt9000001", "Severance", 8.7)
+            .to_library_entry(WatchStatus::Watching);
+        severance_remote.media_type = "tv".to_string();
+        severance_remote.date_updated = t_old.clone();
+
+        let remote_envelope = ExportEnvelope {
+            app: "CineVault".to_string(),
+            version: 2,
+            exported_at: t_new.clone(),
+            count: 5,
+            items: vec![
+                frieren_remote,
+                shawshank_remote,
+                tie_remote,
+                andor_remote,
+                severance_remote,
+            ],
+            deleted_items: vec![
+                DeletedLibraryItem {
+                    imdb_id: "tt0468569".to_string(),
+                    tmdb_id: 0,
+                    media_type: "movie".to_string(),
+                    deleted_at: t_mid.clone(),
+                },
+                DeletedLibraryItem {
+                    imdb_id: "tt0111161".to_string(),
+                    tmdb_id: 0,
+                    media_type: "movie".to_string(),
+                    deleted_at: t_mid,
+                },
+            ],
+        };
+        let remote_json = serde_json::to_string_pretty(&remote_envelope).unwrap();
+
+        let (pulled, deleted, merged_json) = desktop_db.merge_remote_sync(&remote_json).unwrap();
+        assert_eq!(pulled, 3); // Frieren + Tie Show + Andor
+        assert_eq!(deleted, 1); // Dark Knight
+
+        // Verify Frieren got mobile progress AND kept desktop metadata
+        let frieren_after = desktop_db.get_by_tmdb(209867, "tv").unwrap().unwrap();
+        assert_eq!(frieren_after.current_episode, 8);
+        assert_eq!(frieren_after.paused_at_seconds, 615);
+        assert_eq!(frieren_after.poster_path, "/poster.jpg");
+        assert_eq!(frieren_after.backdrop_path, "/backdrop.jpg");
+        assert_eq!(frieren_after.overview, "An elven mage reflects on mortality.");
+
+        // Verify Shawshank kept desktop's newer edit despite remote older item + older delete
+        let shawshank_after = desktop_db.get_by_imdb("tt0111161").unwrap().unwrap();
+        assert_eq!(shawshank_after.status, WatchStatus::Completed);
+        assert_eq!(shawshank_after.personal_rating, 10);
+
+        // Verify Tie Show picked higher episode count
+        let tie_after = desktop_db.get_by_tmdb(333, "tv").unwrap().unwrap();
+        assert_eq!(tie_after.current_episode, 7);
+
+        // Verify Andor was inserted and Dark Knight deleted and Severance stayed deleted
+        assert!(desktop_db.get_by_imdb("tt9000002").unwrap().is_some());
+        assert!(desktop_db.get_by_imdb("tt0468569").unwrap().is_none());
+        assert!(desktop_db.get_by_imdb("tt9000001").unwrap().is_none());
+
+        // Merged JSON is valid v2 envelope
+        let parsed_merged: ExportEnvelope = serde_json::from_str(&merged_json).unwrap();
+        assert_eq!(parsed_merged.version, 2);
+        assert_eq!(parsed_merged.items.len(), 4);
+        assert_eq!(parsed_merged.count, 4);
+        assert!(parsed_merged
+            .deleted_items
+            .iter()
+            .any(|d| d.imdb_id == "tt0468569"));
+    }
+
+    #[test]
+    fn delete_entry_records_and_prunes_90_day_tombstones_and_v1_compat() {
+        let mut db = Database::open_in_memory().unwrap();
+
+        // Insert a stale tombstone (100 days old) directly
+        let expired_ts =
+            (Utc::now() - ChronoDuration::days(100)).to_rfc3339_opts(SecondsFormat::Secs, true);
+        upsert_tombstone_on_conn(
+            &db.conn,
+            &DeletedLibraryItem {
+                imdb_id: "tt0000099".to_string(),
+                tmdb_id: 0,
+                media_type: "movie".to_string(),
+                deleted_at: expired_ts,
+            },
+        )
+        .unwrap();
+
+        // Add & delete a real entry -> records fresh tombstone and prunes >90d tombstone
+        let item = sample_imdb_movie("tt0111161", "Shawshank", 9.3);
+        db.upsert_from_media_item(&item, WatchStatus::Completed)
+            .unwrap();
+        assert!(db.delete_entry("tt0111161", 0, "movie").unwrap());
+
+        let tombstones = load_all_tombstones_on_conn(&db.conn).unwrap();
+        assert_eq!(tombstones.len(), 1);
+        assert_eq!(tombstones[0].imdb_id, "tt0111161");
+
+        // Empty remote JSON merges cleanly into v2
+        let (pulled_empty, deleted_empty, empty_merged) = db.merge_remote_sync("").unwrap();
+        assert_eq!((pulled_empty, deleted_empty), (0, 0));
+        let parsed_empty: ExportEnvelope = serde_json::from_str(&empty_merged).unwrap();
+        assert_eq!(parsed_empty.version, 2);
+        assert!(parsed_empty.items.is_empty());
+
+        // Version 1 JSON envelope imports and merges cleanly into version 2
+        let v1_json = r#"{
+            "app": "CineVault",
+            "version": 1,
+            "exported_at": "2026-12-01T00:00:00Z",
+            "count": 1,
+            "items": [
+                {
+                    "imdb_id": "tt0468569",
+                    "tmdb_id": 155,
+                    "media_type": "movie",
+                    "is_anime": false,
+                    "title": "The Dark Knight",
+                    "status": "Completed",
+                    "personal_rating": 10,
+                    "date_added": "2026-12-01T00:00:00Z",
+                    "date_updated": "2026-12-01T00:00:00Z"
+                }
+            ]
+        }"#;
+
+        let (pulled_v1, deleted_v1, v2_out) = db.merge_remote_sync(v1_json).unwrap();
+        assert_eq!((pulled_v1, deleted_v1), (1, 0));
+        let parsed_v2: ExportEnvelope = serde_json::from_str(&v2_out).unwrap();
+        assert_eq!(parsed_v2.version, 2);
+        assert_eq!(parsed_v2.items.len(), 1);
+        assert_eq!(parsed_v2.items[0].title, "The Dark Knight");
+
+        let mut db_import_v1 = Database::open_in_memory().unwrap();
+        let (imp_count, skip_count) = db_import_v1.import_json_str(v1_json).unwrap();
+        assert_eq!((imp_count, skip_count), (1, 0));
     }
 }

@@ -1,3 +1,4 @@
+use crate::google_drive::{DriveSyncSummary, GoogleDriveTokens};
 use crate::updater::ReleaseInfo;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
@@ -529,6 +530,16 @@ fn default_season() -> i32 {
     1
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeletedLibraryItem {
+    #[serde(default)]
+    pub imdb_id: String,
+    #[serde(default)]
+    pub tmdb_id: i64,
+    pub media_type: String,
+    pub deleted_at: String,
+}
+
 /// Formats non-negative seconds as `HH:MM:SS` (`>= 3600s`) or `MM:SS` (`< 3600s`).
 pub fn format_timestamp(total_seconds: i32) -> String {
     let secs = total_seconds.max(0);
@@ -792,6 +803,13 @@ pub enum AppEvent {
     },
     UpdateDownloadFinished {
         result: Result<(ReleaseInfo, PathBuf), String>,
+    },
+    GoogleDriveConnected {
+        result: Result<GoogleDriveTokens, String>,
+    },
+    GoogleDriveSynced {
+        manual: bool,
+        result: Result<DriveSyncSummary, String>,
     },
 }
 

@@ -8,6 +8,8 @@ client_secrets.json
 credentials.json
 google-services.json
 auth_state.json
+google_drive_tokens.json
+*google_drive*token*.json
 tokens/
 *.token
 *.jks

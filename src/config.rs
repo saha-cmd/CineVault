@@ -4,6 +4,9 @@ use std::path::{Path, PathBuf};
 
 pub const PLACEHOLDER_API_KEY: &str = "your_tmdb_api_key_here";
 pub const PLACEHOLDER_OMDB_KEY: &str = "your_omdb_api_key_here";
+pub const PLACEHOLDER_GOOGLE_CLIENT_ID: &str = "your_google_client_id_here";
+pub const PLACEHOLDER_GOOGLE_CLIENT_SECRET: &str = "your_google_client_secret_here";
+pub const GOOGLE_DRIVE_TOKENS_FILENAME: &str = "google_drive_tokens.json";
 pub const DEFAULT_REGION: &str = "US";
 
 pub const REGIONS: &[(&str, &str)] = &[
@@ -26,10 +29,14 @@ pub struct AppConfig {
     pub env_path: PathBuf,
     pub db_path: PathBuf,
     pub image_cache_dir: PathBuf,
+    pub google_tokens_path: PathBuf,
     pub tmdb_api_key: String,
     pub omdb_api_key: String,
     pub region: String,
     pub developer_mode: bool,
+    pub google_client_id: String,
+    pub google_client_secret: String,
+    pub google_drive_auto_sync: bool,
 }
 
 impl fmt::Debug for AppConfig {
@@ -44,15 +51,29 @@ impl fmt::Debug for AppConfig {
         } else {
             "<redacted>"
         };
+        let google_id_state = if self.google_client_id.is_empty() {
+            "<empty>"
+        } else {
+            "<redacted>"
+        };
+        let google_secret_state = if self.google_client_secret.is_empty() {
+            "<empty>"
+        } else {
+            "<redacted>"
+        };
         f.debug_struct("AppConfig")
             .field("base_dir", &self.base_dir)
             .field("env_path", &self.env_path)
             .field("db_path", &self.db_path)
             .field("image_cache_dir", &self.image_cache_dir)
+            .field("google_tokens_path", &self.google_tokens_path)
             .field("tmdb_api_key", &tmdb_state)
             .field("omdb_api_key", &omdb_state)
             .field("region", &self.region)
             .field("developer_mode", &self.developer_mode)
+            .field("google_client_id", &google_id_state)
+            .field("google_client_secret", &google_secret_state)
+            .field("google_drive_auto_sync", &self.google_drive_auto_sync)
             .finish()
     }
 }
@@ -69,16 +90,21 @@ impl AppConfig {
         let env_path = base_dir.join(".env");
         let db_path = base_dir.join("cinevault.db");
         let image_cache_dir = base_dir.join("cache").join("images");
+        let google_tokens_path = base_dir.join(GOOGLE_DRIVE_TOKENS_FILENAME);
 
         let mut cfg = Self {
             base_dir,
             env_path,
             db_path,
             image_cache_dir,
+            google_tokens_path,
             tmdb_api_key: String::new(),
             omdb_api_key: String::new(),
             region: DEFAULT_REGION.to_string(),
             developer_mode: false,
+            google_client_id: String::new(),
+            google_client_secret: String::new(),
+            google_drive_auto_sync: true,
         };
         cfg.reload_env();
         cfg
@@ -108,12 +134,15 @@ impl AppConfig {
         region_name(&self.region)
     }
 
-    /// Reload `TMDB_API_KEY`, `OMDB_API_KEY`, `TMDB_REGION`, and `DEVELOPER_MODE` from `.env` (ignoring placeholders).
+    /// Reload `TMDB_API_KEY`, `OMDB_API_KEY`, `TMDB_REGION`, `DEVELOPER_MODE`, and Google Drive OAuth settings from `.env` (ignoring placeholders).
     pub fn reload_env(&mut self) {
         let mut tmdb_key: Option<String> = None;
         let mut omdb_key: Option<String> = None;
         let mut region: Option<String> = None;
         let mut developer_mode: Option<bool> = None;
+        let mut google_client_id: Option<String> = None;
+        let mut google_client_secret: Option<String> = None;
+        let mut google_drive_auto_sync: Option<bool> = None;
 
         if self.env_path.exists() {
             if let Ok(iter) = dotenvy::from_path_iter(&self.env_path) {
@@ -123,6 +152,15 @@ impl AppConfig {
                         "OMDB_API_KEY" => omdb_key = normalize_api_key(&item.1),
                         "TMDB_REGION" => region = normalize_region(&item.1),
                         "DEVELOPER_MODE" => developer_mode = Some(parse_developer_mode(&item.1)),
+                        "GOOGLE_CLIENT_ID" => {
+                            google_client_id = normalize_google_credential(&item.1)
+                        }
+                        "GOOGLE_CLIENT_SECRET" => {
+                            google_client_secret = normalize_google_credential(&item.1)
+                        }
+                        "GOOGLE_DRIVE_AUTO_SYNC" => {
+                            google_drive_auto_sync = parse_optional_bool(&item.1)
+                        }
                         _ => {}
                     }
                 }
@@ -153,13 +191,35 @@ impl AppConfig {
             }
         }
 
+        if google_client_id.is_none() {
+            if let Ok(val) = std::env::var("GOOGLE_CLIENT_ID") {
+                google_client_id = normalize_google_credential(&val);
+            }
+        }
+
+        if google_client_secret.is_none() {
+            if let Ok(val) = std::env::var("GOOGLE_CLIENT_SECRET") {
+                google_client_secret = normalize_google_credential(&val);
+            }
+        }
+
+        if google_drive_auto_sync.is_none() {
+            if let Ok(val) = std::env::var("GOOGLE_DRIVE_AUTO_SYNC") {
+                google_drive_auto_sync = parse_optional_bool(&val);
+            }
+        }
+
         self.tmdb_api_key = tmdb_key.unwrap_or_default();
         self.omdb_api_key = omdb_key.unwrap_or_default();
         self.region = region.unwrap_or_else(|| DEFAULT_REGION.to_string());
         self.developer_mode = developer_mode.unwrap_or(false);
+        self.google_client_id = google_client_id.unwrap_or_default();
+        self.google_client_secret = google_client_secret.unwrap_or_default();
+        self.google_drive_auto_sync = google_drive_auto_sync.unwrap_or(true);
     }
 
-    /// Update `TMDB_API_KEY`, `OMDB_API_KEY`, `TMDB_REGION`, and `DEVELOPER_MODE` in `.env` without corrupting other lines.
+    /// Update `TMDB_API_KEY`, `OMDB_API_KEY`, `TMDB_REGION`, and `DEVELOPER_MODE` in `.env` while preserving Google Drive settings.
+    #[allow(dead_code)]
     pub fn save_settings(
         &mut self,
         new_tmdb_key: &str,
@@ -167,12 +227,43 @@ impl AppConfig {
         new_region: &str,
         developer_mode: bool,
     ) -> Result<(), String> {
+        let client_id = self.google_client_id.clone();
+        let client_secret = self.google_client_secret.clone();
+        let auto_sync = self.google_drive_auto_sync;
+        self.save_all_settings(
+            new_tmdb_key,
+            new_omdb_key,
+            new_region,
+            developer_mode,
+            &client_id,
+            &client_secret,
+            auto_sync,
+        )
+    }
+
+    /// Update all settings including Google Drive OAuth credentials and auto-sync preference in `.env`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_all_settings(
+        &mut self,
+        new_tmdb_key: &str,
+        new_omdb_key: &str,
+        new_region: &str,
+        developer_mode: bool,
+        new_google_client_id: &str,
+        new_google_client_secret: &str,
+        google_drive_auto_sync: bool,
+    ) -> Result<(), String> {
         let cleaned_tmdb = sanitize_env_value(new_tmdb_key);
         let cleaned_tmdb = normalize_api_key(&cleaned_tmdb).unwrap_or_default();
         let cleaned_omdb = sanitize_env_value(new_omdb_key);
         let cleaned_omdb = normalize_api_key(&cleaned_omdb).unwrap_or_default();
         let cleaned_region =
             normalize_region(new_region).unwrap_or_else(|| DEFAULT_REGION.to_string());
+        let cleaned_google_id = sanitize_env_value(new_google_client_id);
+        let cleaned_google_id = normalize_google_credential(&cleaned_google_id).unwrap_or_default();
+        let cleaned_google_secret = sanitize_env_value(new_google_client_secret);
+        let cleaned_google_secret =
+            normalize_google_credential(&cleaned_google_secret).unwrap_or_default();
 
         update_env_file(
             &self.env_path,
@@ -180,13 +271,41 @@ impl AppConfig {
             &cleaned_omdb,
             &cleaned_region,
             developer_mode,
+            &cleaned_google_id,
+            &cleaned_google_secret,
+            google_drive_auto_sync,
         )?;
 
         self.tmdb_api_key = cleaned_tmdb;
         self.omdb_api_key = cleaned_omdb;
         self.region = cleaned_region;
         self.developer_mode = developer_mode;
+        self.google_client_id = cleaned_google_id;
+        self.google_client_secret = cleaned_google_secret;
+        self.google_drive_auto_sync = google_drive_auto_sync;
         Ok(())
+    }
+
+    /// Persist Google Drive credentials & auto-sync flag into `.env` without modifying other settings.
+    pub fn save_google_drive_settings(
+        &mut self,
+        new_google_client_id: &str,
+        new_google_client_secret: &str,
+        google_drive_auto_sync: bool,
+    ) -> Result<(), String> {
+        let tmdb = self.tmdb_api_key.clone();
+        let omdb = self.omdb_api_key.clone();
+        let region = self.region.clone();
+        let dev = self.developer_mode;
+        self.save_all_settings(
+            &tmdb,
+            &omdb,
+            &region,
+            dev,
+            new_google_client_id,
+            new_google_client_secret,
+            google_drive_auto_sync,
+        )
     }
 }
 
@@ -195,6 +314,26 @@ pub fn parse_developer_mode(raw: &str) -> bool {
         raw.trim().to_ascii_lowercase().as_str(),
         "1" | "true" | "yes" | "on"
     )
+}
+
+pub fn parse_optional_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+pub fn normalize_google_credential(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case(PLACEHOLDER_GOOGLE_CLIENT_ID)
+        || trimmed.eq_ignore_ascii_case(PLACEHOLDER_GOOGLE_CLIENT_SECRET)
+    {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 pub fn normalize_api_key(raw: &str) -> Option<String> {
@@ -235,12 +374,16 @@ fn sanitize_env_value(raw: &str) -> String {
         .to_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_env_file(
     env_path: &Path,
     tmdb_key: &str,
     omdb_key: &str,
     region: &str,
     developer_mode: bool,
+    google_client_id: &str,
+    google_client_secret: &str,
+    google_drive_auto_sync: bool,
 ) -> Result<(), String> {
     if let Some(parent) = env_path.parent() {
         fs::create_dir_all(parent)
@@ -267,7 +410,15 @@ fn update_env_file(
     let mut found_omdb = false;
     let mut found_region = false;
     let mut found_dev_mode = false;
+    let mut found_google_id = false;
+    let mut found_google_secret = false;
+    let mut found_google_auto_sync = false;
     let dev_val = if developer_mode { "true" } else { "false" };
+    let auto_sync_val = if google_drive_auto_sync {
+        "true"
+    } else {
+        "false"
+    };
 
     for line in &mut lines {
         if let Some((prefix, key_name)) = parse_env_assignment_key(line) {
@@ -283,6 +434,15 @@ fn update_env_file(
             } else if key_name == "DEVELOPER_MODE" {
                 *line = format!("{prefix}DEVELOPER_MODE={dev_val}");
                 found_dev_mode = true;
+            } else if key_name == "GOOGLE_CLIENT_ID" {
+                *line = format!("{prefix}GOOGLE_CLIENT_ID={google_client_id}");
+                found_google_id = true;
+            } else if key_name == "GOOGLE_CLIENT_SECRET" {
+                *line = format!("{prefix}GOOGLE_CLIENT_SECRET={google_client_secret}");
+                found_google_secret = true;
+            } else if key_name == "GOOGLE_DRIVE_AUTO_SYNC" {
+                *line = format!("{prefix}GOOGLE_DRIVE_AUTO_SYNC={auto_sync_val}");
+                found_google_auto_sync = true;
             }
         }
     }
@@ -298,6 +458,15 @@ fn update_env_file(
     }
     if !found_dev_mode {
         lines.push(format!("DEVELOPER_MODE={dev_val}"));
+    }
+    if !found_google_id && !google_client_id.is_empty() {
+        lines.push(format!("GOOGLE_CLIENT_ID={google_client_id}"));
+    }
+    if !found_google_secret && !google_client_secret.is_empty() {
+        lines.push(format!("GOOGLE_CLIENT_SECRET={google_client_secret}"));
+    }
+    if !found_google_auto_sync {
+        lines.push(format!("GOOGLE_DRIVE_AUTO_SYNC={auto_sync_val}"));
     }
 
     let mut output = lines.join(line_ending);
@@ -645,5 +814,47 @@ mod tests {
         assert!(!resolved.is_installed);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn google_drive_config_defaults_and_env_round_trip() {
+        let dir = temp_test_dir("google_drive_cfg");
+        let env_path = dir.join(".env");
+        fs::write(
+            &env_path,
+            "GOOGLE_CLIENT_ID=your_google_client_id_here\nGOOGLE_CLIENT_SECRET=your_google_client_secret_here\n",
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig::load_from_dir(dir.clone());
+        assert_eq!(cfg.google_tokens_path, dir.join("google_drive_tokens.json"));
+        assert!(cfg.google_client_id.is_empty());
+        assert!(cfg.google_client_secret.is_empty());
+        assert!(cfg.google_drive_auto_sync);
+
+        cfg.save_all_settings(
+            "tmdb_1",
+            "omdb_1",
+            "US",
+            false,
+            "123-abc.apps.googleusercontent.com",
+            "secret_xyz",
+            false,
+        )
+        .unwrap();
+
+        let reloaded = AppConfig::load_from_dir(dir.clone());
+        assert_eq!(
+            reloaded.google_client_id,
+            "123-abc.apps.googleusercontent.com"
+        );
+        assert_eq!(reloaded.google_client_secret, "secret_xyz");
+        assert!(!reloaded.google_drive_auto_sync);
+
+        let dbg = format!("{reloaded:?}");
+        assert!(!dbg.contains("123-abc.apps.googleusercontent.com"));
+        assert!(!dbg.contains("secret_xyz"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
