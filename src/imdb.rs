@@ -1147,6 +1147,71 @@ pub fn parse_wikidata_entity_sitelink_and_desc(
     (sitelink_title, en_desc)
 }
 
+/// Parses Wikidata `P2047` (duration) claim into whole commercial-free minutes.
+pub fn parse_wikidata_episode_runtime_minutes(val: &Value, qid: &str) -> Option<i32> {
+    let claims = val
+        .get("entities")
+        .and_then(|e| e.get(qid))
+        .and_then(|q| q.get("claims"))
+        .and_then(|c| c.get("P2047"))
+        .and_then(Value::as_array)?;
+
+    for claim in claims {
+        let Some(dv) = claim
+            .get("mainsnak")
+            .and_then(|m| m.get("datavalue"))
+            .and_then(|d| d.get("value"))
+        else {
+            continue;
+        };
+        let amount_raw = dv
+            .get("amount")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let Ok(amount_f) = amount_raw.trim_start_matches('+').parse::<f64>() else {
+            continue;
+        };
+        if !amount_f.is_finite() || amount_f <= 0.0 {
+            continue;
+        }
+        let unit = dv.get("unit").and_then(Value::as_str).unwrap_or("");
+        let mins = if unit.ends_with("/Q11574") {
+            (amount_f / 60.0).round() as i32
+        } else if unit.ends_with("/Q11570") {
+            (amount_f * 60.0).round() as i32
+        } else {
+            amount_f.round() as i32
+        };
+        if (1..=600).contains(&mins) {
+            return Some(mins);
+        }
+    }
+    None
+}
+
+/// Keyless Wikidata `P2047` (duration) lookup via `haswbstatement:P345={imdb_id}`.
+pub async fn fetch_wikidata_episode_runtime_minutes(
+    client: &reqwest::Client,
+    imdb_id: &str,
+) -> Option<i32> {
+    let clean_imdb = imdb_id.trim();
+    if !clean_imdb.starts_with("tt") {
+        return None;
+    }
+    let stmt_query = encode_uri_component(&format!("haswbstatement:P345={clean_imdb}"));
+    let search_url = format!(
+        "https://www.wikidata.org/w/api.php?action=query&list=search&srsearch={stmt_query}&format=json"
+    );
+    let search_val = send_keyless_json_get(client, &search_url).await?;
+    let qid = parse_wikidata_qid(&search_val)?;
+    let entity_url = format!(
+        "https://www.wikidata.org/w/api.php?action=wbgetentities&ids={qid}&props=claims&format=json"
+    );
+    let entity_val = send_keyless_json_get(client, &entity_url).await?;
+    parse_wikidata_episode_runtime_minutes(&entity_val, &qid)
+}
+
 pub fn parse_wikipedia_search_title(val: &Value, target_title: &str) -> Option<String> {
     let results = val.get("query")?.get("search")?.as_array()?;
     let target_norm = normalize_title_for_match(target_title);
@@ -1475,14 +1540,165 @@ pub fn parse_imdb_episode_runtimes_page(val: &Value) -> Vec<(i32, i32, i32)> {
     out
 }
 
-async fn fetch_imdb_graphql_season_page(
+/// Extracts series-level `title.runtime.seconds` from an IMDb GraphQL payload.
+pub fn parse_imdb_graphql_series_runtime_seconds(val: &Value) -> i32 {
+    val.get("data")
+        .and_then(|d| d.get("title"))
+        .and_then(|t| t.get("runtime"))
+        .and_then(|r| r.get("seconds"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0) as i32
+}
+
+fn value_as_pos_i32(v: &Value) -> i32 {
+    if let Some(n) = v.as_i64() {
+        return n.max(0) as i32;
+    }
+    if let Some(s) = v.as_str() {
+        return s.trim().parse::<i32>().unwrap_or(0).max(0);
+    }
+    0
+}
+
+fn parse_compact_duration_minutes(raw: &str) -> i32 {
+    let by_words = parse_jikan_duration_minutes(raw);
+    if by_words > 0 {
+        return by_words;
+    }
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return 0;
+    }
+    if let Ok(n) = s.parse::<i32>() {
+        return n.max(0);
+    }
+    let mut total = 0i32;
+    let mut num_buf = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            num_buf.push(ch);
+        } else if !num_buf.is_empty() {
+            let n = num_buf.parse::<i32>().unwrap_or(0);
+            num_buf.clear();
+            match ch {
+                'h' => total = total.saturating_add(n.saturating_mul(60)),
+                'm' => total = total.saturating_add(n),
+                _ => {}
+            }
+        }
+    }
+    if !num_buf.is_empty() && total == 0 {
+        total = num_buf.parse::<i32>().unwrap_or(0);
+    }
+    total.max(0)
+}
+
+/// Parses IMDb's `/title/{id}/episodes/?season={s}` HTML `__NEXT_DATA__` JSON into `(season, episode, seconds)`.
+pub fn parse_imdb_episodes_next_data_html(html: &str, default_season: i32) -> Vec<(i32, i32, i32)> {
+    let Some(marker) = html.find("id=\"__NEXT_DATA__\"") else {
+        return Vec::new();
+    };
+    let after_marker = &html[marker..];
+    let Some(gt_idx) = after_marker.find('>') else {
+        return Vec::new();
+    };
+    let json_start = &after_marker[gt_idx + 1..];
+    let Some(end_idx) = json_start.find("</script>") else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(json_start[..end_idx].trim()) else {
+        return Vec::new();
+    };
+
+    let content_data = val
+        .get("props")
+        .and_then(|p| p.get("pageProps"))
+        .and_then(|p| p.get("contentData"));
+    let entity_runtime_secs = content_data
+        .and_then(|c| c.get("entityMetadata"))
+        .and_then(|m| m.get("runtime"))
+        .and_then(|r| r.get("seconds"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0) as i32;
+
+    let Some(items) = content_data
+        .and_then(|c| c.get("section"))
+        .and_then(|s| s.get("episodes"))
+        .and_then(|e| e.get("items"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let ep_num = item
+            .get("episode")
+            .or_else(|| item.get("episodeNumber"))
+            .map(value_as_pos_i32)
+            .unwrap_or(0);
+        if ep_num < 1 {
+            continue;
+        }
+        let s_num = item
+            .get("season")
+            .or_else(|| item.get("seasonNumber"))
+            .map(value_as_pos_i32)
+            .filter(|&s| s >= 1)
+            .unwrap_or(default_season.max(1));
+
+        let mut secs = 0i32;
+        if let Some(rt) = item.get("runtime") {
+            if let Some(s) = rt.get("seconds").and_then(Value::as_i64) {
+                secs = s.max(0) as i32;
+            } else if let Some(n) = rt.as_i64() {
+                secs = if n >= 300 {
+                    n as i32
+                } else if n > 0 {
+                    (n * 60) as i32
+                } else {
+                    0
+                };
+            } else if let Some(s) = rt.as_str() {
+                let mins = parse_compact_duration_minutes(s);
+                if mins > 0 {
+                    secs = mins.saturating_mul(60);
+                }
+            } else if let Some(plain) = rt
+                .get("displayableProperty")
+                .and_then(|d| d.get("value"))
+                .and_then(|v| v.get("plainText"))
+                .and_then(Value::as_str)
+            {
+                let mins = parse_compact_duration_minutes(plain);
+                if mins > 0 {
+                    secs = mins.saturating_mul(60);
+                }
+            }
+        }
+        if secs <= 0 {
+            if let Some(s) = item.get("runtimeSeconds").and_then(Value::as_i64) {
+                secs = s.max(0) as i32;
+            }
+        }
+        if secs <= 0 && entity_runtime_secs > 0 {
+            secs = entity_runtime_secs;
+        }
+        out.push((s_num, ep_num, secs.max(0)));
+    }
+    out
+}
+
+async fn send_imdb_graphql_season_query(
     client: &reqwest::Client,
+    query: &str,
     imdb_id: &str,
     season: i32,
-) -> Option<Vec<(i32, i32, i32)>> {
-    const QUERY: &str = "query($id: ID!,$season: String!) { title(id: $id) { episodes { episodes(first: 250, filter: { season:$season }) { edges { node { series { episodeNumber { seasonNumber episodeNumber } } runtime { seconds } } } } } } }";
+) -> Option<(Vec<(i32, i32, i32)>, i32, bool)> {
     let body = serde_json::json!({
-        "query": QUERY,
+        "query": query,
         "variables": {
             "id": imdb_id,
             "season": season.to_string()
@@ -1499,11 +1715,112 @@ async fn fetch_imdb_graphql_season_page(
         .send()
         .await
         .ok()?;
-    if !resp.status().is_success() {
+    let status = resp.status();
+    if !status.is_success() {
+        eprintln!("[CineVault][IMDb GraphQL] HTTP {status} for {imdb_id} season {season}");
         return None;
     }
     let val: Value = resp.json().await.ok()?;
-    Some(parse_imdb_episode_runtimes_page(&val))
+    let has_errors = val
+        .get("errors")
+        .and_then(Value::as_array)
+        .is_some_and(|errs| !errs.is_empty());
+    if has_errors {
+        eprintln!(
+            "[CineVault][IMDb GraphQL] errors for {imdb_id} season {season}: {}",
+            val.get("errors").unwrap_or(&Value::Null)
+        );
+    }
+    let series_secs = parse_imdb_graphql_series_runtime_seconds(&val);
+    let mut rows = parse_imdb_episode_runtimes_page(&val);
+    if series_secs > 0 {
+        for (_, _, secs) in &mut rows {
+            if *secs <= 0 {
+                *secs = series_secs;
+            }
+        }
+    }
+    Some((rows, series_secs, has_errors))
+}
+
+async fn fetch_imdb_episodes_next_data_page(
+    client: &reqwest::Client,
+    imdb_id: &str,
+    season: i32,
+) -> Option<Vec<(i32, i32, i32)>> {
+    let url = format!("https://www.imdb.com/title/{imdb_id}/episodes/?season={season}");
+    let resp = client
+        .get(&url)
+        .header(USER_AGENT, DESKTOP_USER_AGENT)
+        .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        .timeout(Duration::from_secs(7))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let html = resp.text().await.ok()?;
+    Some(parse_imdb_episodes_next_data_html(&html, season))
+}
+
+async fn fetch_imdb_graphql_season_page(
+    client: &reqwest::Client,
+    imdb_id: &str,
+    season: i32,
+) -> Option<Vec<(i32, i32, i32)>> {
+    const QUERY_INCLUDE_SEASONS: &str = "query($id: ID!, $season: String!) { title(id: $id) { runtime { seconds } episodes { episodes(first: 250, filter: { includeSeasons: [$season] }) { edges { node { series { episodeNumber { seasonNumber episodeNumber } } runtime { seconds } } } } } } }";
+    const QUERY_LEGACY_SEASON: &str = "query($id: ID!, $season: String!) { title(id: $id) { runtime { seconds } episodes { episodes(first: 250, filter: { season: $season }) { edges { node { series { episodeNumber { seasonNumber episodeNumber } } runtime { seconds } } } } } } }";
+
+    let mut fallback_rows: Vec<(i32, i32, i32)> = Vec::new();
+    let mut saw_positive = false;
+
+    if let Some((rows, _, has_errors)) =
+        send_imdb_graphql_season_query(client, QUERY_INCLUDE_SEASONS, imdb_id, season).await
+    {
+        if !rows.is_empty() && rows.iter().any(|&(_, _, s)| s > 0) {
+            return Some(rows);
+        }
+        if !rows.is_empty() {
+            fallback_rows = rows;
+        }
+        if has_errors || fallback_rows.is_empty() {
+            if let Some((legacy_rows, _, _)) =
+                send_imdb_graphql_season_query(client, QUERY_LEGACY_SEASON, imdb_id, season).await
+            {
+                if !legacy_rows.is_empty() && legacy_rows.iter().any(|&(_, _, s)| s > 0) {
+                    return Some(legacy_rows);
+                }
+                if fallback_rows.is_empty() && !legacy_rows.is_empty() {
+                    fallback_rows = legacy_rows;
+                }
+            }
+        }
+    } else if let Some((legacy_rows, _, _)) =
+        send_imdb_graphql_season_query(client, QUERY_LEGACY_SEASON, imdb_id, season).await
+    {
+        if !legacy_rows.is_empty() && legacy_rows.iter().any(|&(_, _, s)| s > 0) {
+            return Some(legacy_rows);
+        }
+        if !legacy_rows.is_empty() {
+            fallback_rows = legacy_rows;
+        }
+    }
+
+    if let Some(next_rows) = fetch_imdb_episodes_next_data_page(client, imdb_id, season).await {
+        if next_rows.iter().any(|&(_, _, s)| s > 0) {
+            saw_positive = true;
+        }
+        if saw_positive || (fallback_rows.is_empty() && !next_rows.is_empty()) {
+            return Some(next_rows);
+        }
+    }
+
+    if fallback_rows.is_empty() {
+        None
+    } else {
+        Some(fallback_rows)
+    }
 }
 
 /// Fetches exact per-season, per-episode runtimes (seconds) from IMDb's GraphQL endpoint.
@@ -1760,6 +2077,8 @@ async fn populate_tvmaze_seasons(client: &reqwest::Client, show_id: i64, item: &
         item.season_episode_counts = counts;
     }
     if !ep_runtimes.is_empty() {
+        // TVMaze returns broadcast time-slot lengths (60 or 30 min) for network TV (`network != null`).
+        // Keep them attached as a last resort; `media_service` prefers commercial-free IMDb/OMDb/TMDB/Jikan/Wikidata first.
         if item.runtime <= 0 {
             let mut sum = 0i64;
             let mut n = 0i64;
@@ -3229,6 +3548,61 @@ mod tests {
         assert_eq!(
             parse_omdb_season_episodes(&omdb_season),
             vec![(1, 2820), (2, 4680)]
+        );
+    }
+
+    #[test]
+    fn wikidata_p2047_and_imdb_next_data_episode_runtime_parsers_work() {
+        let wd_claims = json!({
+            "entities": {
+                "Q204228": {
+                    "claims": {
+                        "P2047": [{
+                            "mainsnak": {
+                                "datavalue": {
+                                    "value": {
+                                        "amount": "+43",
+                                        "unit": "http://www.wikidata.org/entity/Q7727"
+                                    }
+                                }
+                            }
+                        }]
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            parse_wikidata_episode_runtime_minutes(&wd_claims, "Q204228"),
+            Some(43)
+        );
+
+        let next_html = r#"<html><head><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"contentData":{"entityMetadata":{"runtime":{"seconds":2580}},"section":{"episodes":{"items":[{"season":"3","episode":"16","runtime":{"seconds":2580}},{"season":"3","episode":"17","runtime":"44m"}]}}}}}}</script></head></html>"#;
+        let parsed = parse_imdb_episodes_next_data_html(next_html, 3);
+        assert_eq!(parsed, vec![(3, 16, 2580), (3, 17, 2640)]);
+    }
+
+    #[test]
+    #[ignore = "requires live network access to IMDb/Wikidata"]
+    fn live_mentalist_s3e16_runtime() {
+        install_rustls_provider();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let s3e16_secs = rt.block_on(async {
+            let client = resilient_client_builder().build().unwrap();
+            let mut secs = fetch_imdb_episode_runtimes(&client, "tt1196946", 7)
+                .await
+                .and_then(|(_, runtimes)| runtimes.get(2).and_then(|s| s.get(15)).copied())
+                .unwrap_or(0);
+            if secs <= 0 || secs == 3600 {
+                if let Some(mins) = fetch_wikidata_episode_runtime_minutes(&client, "tt1196946").await {
+                    secs = mins * 60;
+                }
+            }
+            secs
+        });
+        println!("The Mentalist S3E16 resolved runtime: {}s ({}m)", s3e16_secs, s3e16_secs / 60);
+        assert!(
+            (2400..=2760).contains(&s3e16_secs),
+            "expected ~43 min (2400..=2760s), got {s3e16_secs}s"
         );
     }
 }

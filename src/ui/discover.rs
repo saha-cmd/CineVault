@@ -495,12 +495,12 @@ fn render_stacked_hero_deck(
     let active_w = if hero_count == 1 {
         row_rect.width()
     } else {
-        (row_rect.width() * 0.68).max(460.0).min(row_rect.width())
+        (row_rect.width() * 0.78).max(520.0).min(row_rect.width())
     };
     let active_rect = Rect::from_min_size(row_rect.min, vec2(active_w, row_rect.height()));
 
     let peek_count = (hero_count.saturating_sub(1)).min(4);
-    let remaining_w = (row_rect.right() - active_rect.right()).max(160.0);
+    let remaining_w = (row_rect.right() - active_rect.right()).max(120.0);
     let peek_step = remaining_w / (peek_count.max(1) as f32);
 
     struct PeekCard<'a> {
@@ -2101,7 +2101,7 @@ mod tests {
 
             // Verify deck proportions & 36.0px page margins
             let expected_row_w = 1280.0 - HERO_SIDE_PAD * 2.0;
-            let expected_active_w = expected_row_w * 0.68;
+            let expected_active_w = expected_row_w * 0.78;
             assert!((art_rect.left() - HERO_SIDE_PAD).abs() < 1.0);
             assert!((art_rect.top() - TOP_BAR_CLEARANCE).abs() < 1.0);
             assert!((art_rect.width() - expected_active_w).abs() < 1.5);

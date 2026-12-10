@@ -2258,7 +2258,12 @@ fn merge_item_metadata_into_entry(cur: &mut LibraryEntry, item: &MediaItem) {
     if !item.genres.is_empty() {
         cur.genres = item.genres.clone();
     }
-    if item.runtime > 0 {
+    if item.runtime > 0
+        && (cur.runtime <= 0
+            || !crate::media_service::is_uniform_broadcast_slot_runtimes(
+                &item.season_episode_runtimes,
+            ))
+    {
         cur.runtime = item.runtime;
     }
     if item.total_seasons > 0 {
@@ -2277,7 +2282,15 @@ fn merge_item_metadata_into_entry(cur: &mut LibraryEntry, item: &MediaItem) {
             }
         }
     }
-    if !item.season_episode_runtimes.is_empty() {
+    if !item.season_episode_runtimes.is_empty()
+        && (cur.season_episode_runtimes.is_empty()
+            || crate::media_service::is_uniform_broadcast_slot_runtimes(
+                &cur.season_episode_runtimes,
+            )
+            || !crate::media_service::is_uniform_broadcast_slot_runtimes(
+                &item.season_episode_runtimes,
+            ))
+    {
         cur.season_episode_runtimes = item.season_episode_runtimes.clone();
     }
 }
@@ -2657,6 +2670,58 @@ mod tests {
         assert_eq!(idx.by_imdb.get("tt1375666"), Some(&WatchStatus::Completed));
         assert_eq!(idx.by_imdb.get("tt0111161"), Some(&WatchStatus::Completed));
         assert_eq!(idx.by_imdb.get("tt0468569"), Some(&WatchStatus::Watching));
+    }
+
+    #[test]
+    fn backfill_metadata_replaces_stale_uniform_broadcast_slot_runtimes() {
+        let db = Database::open_in_memory().unwrap();
+        let stale = LibraryEntry {
+            id: None,
+            imdb_id: "tt1196946".to_string(),
+            tmdb_id: 0,
+            media_type: "tv".to_string(),
+            is_anime: false,
+            title: "The Mentalist".to_string(),
+            original_title: String::new(),
+            tagline: String::new(),
+            overview: String::new(),
+            release_year: "2008".to_string(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            tmdb_rating: 0.0,
+            imdb_rating: 8.2,
+            data_source: "IMDb".to_string(),
+            genres: vec!["Crime".to_string()],
+            runtime: 60,
+            total_seasons: 1,
+            total_episodes: 4,
+            season_episode_counts: vec![4],
+            season_episode_runtimes: vec![vec![3600, 3600, 3600, 3600]],
+            status: WatchStatus::Watching,
+            current_season: 1,
+            current_episode: 1,
+            paused_at_seconds: 120,
+            personal_rating: 0,
+            personal_notes: String::new(),
+            date_added: String::new(),
+            date_updated: String::new(),
+        };
+        db.upsert_entry(&stale).unwrap();
+
+        let mut fresh = stale.to_media_item();
+        fresh.runtime = 43;
+        fresh.season_episode_runtimes = vec![vec![2580, 2580, 2640, 2580]];
+
+        let updated = db
+            .backfill_metadata_if_present(&fresh)
+            .unwrap()
+            .expect("entry should be found and updated");
+        assert_eq!(updated.runtime, 43);
+        assert_eq!(
+            updated.season_episode_runtimes,
+            vec![vec![2580, 2580, 2640, 2580]]
+        );
+        assert_eq!(updated.paused_at_seconds, 120);
     }
 
     #[test]

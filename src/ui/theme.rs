@@ -17,8 +17,7 @@ pub const FROST_GLASS_FILL_HOVER: Color32 = Color32::from_rgba_premultiplied(10,
 pub const FROST_GLASS_STROKE: Color32 = Color32::from_rgba_premultiplied(42, 42, 42, 42);
 #[allow(dead_code)]
 pub const FROST_CTRL_STROKE: Color32 = Color32::from_rgba_premultiplied(40, 40, 40, 40);
-pub const FROST_RIM_TOP: Color32 = Color32::from_rgba_premultiplied(74, 74, 74, 74);
-pub const FROST_SHEEN_TOP: Color32 = Color32::from_rgba_premultiplied(22, 22, 22, 22);
+pub const FROST_SHEEN_TOP: Color32 = Color32::from_rgba_premultiplied(12, 12, 12, 12);
 pub const FROST_SHEEN_BOTTOM: Color32 = Color32::from_rgba_premultiplied(13, 10, 4, 14);
 pub const FROST_ACTIVE_PILL_FILL: Color32 = Color32::from_rgba_premultiplied(38, 29, 12, 42);
 pub const FROST_ACTIVE_PILL_STROKE: Color32 = Color32::from_rgba_premultiplied(133, 107, 57, 140);
@@ -73,7 +72,7 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.faint_bg_color = BG_CARD;
 
     visuals.window_corner_radius = CornerRadius::same(12);
-    visuals.window_stroke = Stroke::new(1.0, BORDER_SUBTLE);
+    visuals.window_stroke = Stroke::NONE;
     visuals.menu_corner_radius = CornerRadius::same(10);
 
     visuals.widgets.noninteractive.bg_fill = BG_CARD;
@@ -319,19 +318,6 @@ pub fn liquid_glass_shapes(
         egui::StrokeKind::Inside,
     ));
 
-    // 5. Delicate 1.0px horizontal specular rim line inset safely inside curved top edge
-    let rim_inset = r.max(1.0).min(rect.width() * 0.45);
-    let rim_y = rect.top() + 1.0;
-    if rect.right() - rim_inset > rect.left() + rim_inset {
-        shapes.push(egui::Shape::line_segment(
-            [
-                egui::Pos2::new(rect.left() + rim_inset, rim_y),
-                egui::Pos2::new(rect.right() - rim_inset, rim_y),
-            ],
-            Stroke::new(1.0, FROST_RIM_TOP),
-        ));
-    }
-
     shapes
 }
 
@@ -354,7 +340,31 @@ pub fn ease_out_cubic(t: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::ease_out_cubic;
+    use super::{apply_theme, ease_out_cubic, liquid_glass_shapes};
+
+    #[test]
+    fn liquid_glass_shapes_has_no_top_rim_line() {
+        let shapes = liquid_glass_shapes(
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 44.0)),
+            egui::CornerRadius::same(22),
+            false,
+            false,
+        );
+        assert!(
+            shapes
+                .iter()
+                .all(|shape| !matches!(shape, egui::Shape::LineSegment { .. })),
+            "liquid_glass_shapes should not emit any LineSegment top rim"
+        );
+    }
+
+    #[test]
+    fn apply_theme_clears_default_window_stroke() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let style = ctx.style_of(egui::Theme::Dark);
+        assert_eq!(style.visuals.window_stroke, egui::Stroke::NONE);
+    }
 
     #[test]
     fn ease_out_cubic_bounds_and_monotonic_curve() {

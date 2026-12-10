@@ -96,6 +96,7 @@ pub struct CineVaultApp {
     // Bottom status feedback
     toast: Option<StatusToast>,
     initial_load_started: bool,
+    post_maximize_strip_pending: bool,
     boot_started_at: Option<Instant>,
     boot_config: BootConfig,
 
@@ -211,6 +212,7 @@ impl CineVaultApp {
             settings_modal: None,
             toast: None,
             initial_load_started: false,
+            post_maximize_strip_pending: false,
             boot_started_at: Some(Instant::now()),
             boot_config: BootConfig::default(),
             update_status: UpdateStatus::Idle,
@@ -708,11 +710,13 @@ impl CineVaultApp {
                         match result {
                             Ok(full_item) => {
                                 details.apply_loaded_details(full_item.clone(), is_final);
-                                if details.in_library
-                                    && (is_final || !full_item.imdb_id.trim().is_empty())
+                                if is_final
+                                    || (details.in_library && !full_item.imdb_id.trim().is_empty())
                                 {
                                     if let Some(ref db) = self.db {
-                                        if db.backfill_metadata_if_present(&full_item).is_ok() {
+                                        if let Ok(Some(_)) =
+                                            db.backfill_metadata_if_present(&full_item)
+                                        {
                                             should_refresh_lib = true;
                                         }
                                     }
@@ -1437,7 +1441,7 @@ impl CineVaultApp {
             .show(ctx, |ui| {
                 let mut occupied_rects: Vec<Rect> = Vec::with_capacity(8);
 
-                egui::Frame::new()
+                egui::Frame::NONE
                     .fill(Color32::TRANSPARENT)
                     .stroke(Stroke::NONE)
                     .inner_margin(Margin::symmetric(pad_x as i8, 10))
@@ -1512,8 +1516,8 @@ impl CineVaultApp {
                                         let inner_resp = egui::Frame::new()
                                             .fill(Color32::TRANSPARENT)
                                             .stroke(Stroke::NONE)
-                                            .corner_radius(CornerRadius::same(17))
-                                            .inner_margin(Margin::symmetric(pill_pad_x, 5))
+                                            .corner_radius(CornerRadius::same(14))
+                                            .inner_margin(Margin::symmetric(pill_pad_x, 3))
                                             .show(ui, |ui| {
                                                 ui.add(
                                                     egui::Label::new(rt)
@@ -1522,6 +1526,8 @@ impl CineVaultApp {
                                                 )
                                             });
                                         let pill_rect = inner_resp.response.rect;
+                                        let highlight_rect =
+                                            pill_rect.shrink2(egui::vec2(0.0, 2.5));
                                         let resp = inner_resp
                                             .inner
                                             .on_hover_cursor(CursorIcon::PointingHand);
@@ -1532,13 +1538,13 @@ impl CineVaultApp {
                                                 pill_bg_slot,
                                                 egui::Shape::Vec(vec![
                                                     egui::Shape::rect_filled(
-                                                        pill_rect,
-                                                        CornerRadius::same(17),
+                                                        highlight_rect,
+                                                        CornerRadius::same(14),
                                                         theme::FROST_ACTIVE_PILL_FILL,
                                                     ),
                                                     egui::Shape::rect_stroke(
-                                                        pill_rect,
-                                                        CornerRadius::same(17),
+                                                        highlight_rect,
+                                                        CornerRadius::same(14),
                                                         Stroke::new(1.0, theme::FROST_ACTIVE_PILL_STROKE),
                                                         egui::StrokeKind::Inside,
                                                     ),
@@ -1548,8 +1554,8 @@ impl CineVaultApp {
                                             ui.painter().set(
                                                 pill_bg_slot,
                                                 egui::Shape::rect_filled(
-                                                    pill_rect,
-                                                    CornerRadius::same(17),
+                                                    highlight_rect,
+                                                    CornerRadius::same(14),
                                                     Color32::from_rgba_unmultiplied(255, 255, 255, 16),
                                                 ),
                                             );
@@ -2241,6 +2247,144 @@ impl CineVaultApp {
     }
 }
 
+#[cfg(target_os = "windows")]
+mod win32_frameless {
+    use std::ffi::{c_char, c_void};
+
+    const GWL_STYLE: i32 = -16;
+    const WS_CAPTION: isize = 0x00C0_0000;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    const SWP_NOOWNERZORDER: u32 = 0x0200;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const BG_WINDOW_COLORREF: u32 = 0x000F_0A08;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcessId() -> u32;
+        fn LoadLibraryA(lp_lib_file_name: *const c_char) -> isize;
+        fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *const c_void;
+        fn FreeLibrary(h_lib_module: isize) -> i32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(isize, isize) -> i32,
+            l_param: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn GetWindowLongPtrW(hwnd: isize, n_index: i32) -> isize;
+        fn SetWindowLongPtrW(hwnd: isize, n_index: i32, dw_new_long: isize) -> isize;
+        fn SetWindowPos(
+            hwnd: isize,
+            hwnd_insert_after: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
+    }
+
+    type DwmSetWindowAttributeFn = unsafe extern "system" fn(
+        hwnd: isize,
+        dw_attribute: u32,
+        pv_attribute: *const c_void,
+        cb_attribute: u32,
+    ) -> i32;
+
+    struct EnumState {
+        pid: u32,
+        hwnd: isize,
+    }
+
+    unsafe extern "system" fn enum_windows_cb(hwnd: isize, l_param: isize) -> i32 {
+        let state = unsafe { &mut *(l_param as *mut EnumState) };
+        let mut win_pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &raw mut win_pid) };
+        if win_pid == state.pid && unsafe { IsWindowVisible(hwnd) } != 0 {
+            state.hwnd = hwnd;
+            return 0;
+        }
+        1
+    }
+
+    pub fn strip_top_caption_line() {
+        let mut state = EnumState {
+            pid: unsafe { GetCurrentProcessId() },
+            hwnd: 0,
+        };
+        unsafe {
+            EnumWindows(enum_windows_cb, (&raw mut state) as isize);
+        }
+        let hwnd = state.hwnd;
+        if hwnd == 0 {
+            return;
+        }
+
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
+        if style != 0 && (style & WS_CAPTION) != 0 {
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWL_STYLE, style & !WS_CAPTION);
+                SetWindowPos(
+                    hwnd,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                );
+            }
+        }
+
+        let dwmapi = unsafe { LoadLibraryA(c"dwmapi.dll".as_ptr()) };
+        if dwmapi == 0 {
+            return;
+        }
+
+        let proc_ptr = unsafe { GetProcAddress(dwmapi, c"DwmSetWindowAttribute".as_ptr().cast()) };
+        if !proc_ptr.is_null() {
+            let dwm_set_window_attribute: DwmSetWindowAttributeFn =
+                unsafe { std::mem::transmute(proc_ptr) };
+
+            let dark_mode: i32 = 1;
+            unsafe {
+                dwm_set_window_attribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    (&raw const dark_mode).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                );
+            }
+
+            let border_color: u32 = BG_WINDOW_COLORREF;
+            unsafe {
+                dwm_set_window_attribute(
+                    hwnd,
+                    DWMWA_BORDER_COLOR,
+                    (&raw const border_color).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+        }
+
+        unsafe {
+            FreeLibrary(dwmapi);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod win32_frameless {
+    pub fn strip_top_caption_line() {}
+}
+
 impl eframe::App for CineVaultApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -2268,9 +2412,16 @@ impl eframe::App for CineVaultApp {
             None
         };
 
+        if self.post_maximize_strip_pending {
+            self.post_maximize_strip_pending = false;
+            win32_frameless::strip_top_caption_line();
+        }
+
         if !self.initial_load_started {
             self.initial_load_started = true;
+            win32_frameless::strip_top_caption_line();
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            self.post_maximize_strip_pending = true;
             self.start_imdb_ratings_sync_if_needed(&ctx);
             self.start_discover_or_search(&ctx, 1, false);
             self.start_update_check(&ctx, true);
@@ -2355,12 +2506,14 @@ impl eframe::App for CineVaultApp {
 
         egui::CentralPanel::default()
             .frame(
-                egui::Frame::new()
+                egui::Frame::NONE
                     .fill(if is_trailer_fullscreen {
                         Color32::BLACK
                     } else {
                         theme::BG_WINDOW
                     })
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::ZERO)
                     .inner_margin(Margin::ZERO),
             )
             .show(ui, |ui| {
@@ -2971,6 +3124,7 @@ mod tests {
             settings_modal: None,
             toast: None,
             initial_load_started: true,
+            post_maximize_strip_pending: false,
             boot_started_at: None,
             boot_config: BootConfig::default(),
             update_status: UpdateStatus::Idle,

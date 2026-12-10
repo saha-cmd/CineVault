@@ -5,7 +5,8 @@ use crate::db::{
 use crate::imdb::{
     fetch_anilist_banner, fetch_imdb_episode_runtimes, fetch_jikan_anime_details,
     fetch_jikan_discover_by_genre, fetch_jikan_search, fetch_omdb_episode_runtimes,
-    fetch_tvmaze_details, fetch_wikipedia_synopsis, round_one_decimal, ImdbClient,
+    fetch_tvmaze_details, fetch_wikidata_episode_runtime_minutes, fetch_wikipedia_synopsis,
+    round_one_decimal, ImdbClient,
 };
 use crate::models::{AppEvent, MediaCategory, MediaGenre, MediaItem, PaginatedResults};
 use crate::tmdb::{install_rustls_provider, TmdbClient};
@@ -516,6 +517,7 @@ impl MediaService {
         }
 
         // 3. Keyless Jikan (Anime) or TVMaze (Web Series) lookup for overview, genres, runtime, episodes, cast
+        let mut tvmaze_slot_fallback: Option<(Vec<i32>, Vec<Vec<i32>>, i32)> = None;
         if current.is_anime
             && (current.overview.trim().is_empty()
                 || current.genres.is_empty()
@@ -535,10 +537,24 @@ impl MediaService {
                 enriched_early = true;
             }
             if has_missing_episode_runtimes(&current) && !current.imdb_id.trim().is_empty() {
-                if let Some(tvmaze_item) =
+                if let Some(mut tvmaze_item) =
                     fetch_tvmaze_details(self.imdb.http_client(), &current.imdb_id, &current.title)
                         .await
                 {
+                    if is_uniform_broadcast_slot_runtimes(&tvmaze_item.season_episode_runtimes) {
+                        let slot_rt = if tvmaze_item.runtime == 60 || tvmaze_item.runtime == 30 {
+                            let r = tvmaze_item.runtime;
+                            tvmaze_item.runtime = 0;
+                            r
+                        } else {
+                            0
+                        };
+                        tvmaze_slot_fallback = Some((
+                            tvmaze_item.season_episode_counts.clone(),
+                            std::mem::take(&mut tvmaze_item.season_episode_runtimes),
+                            slot_rt,
+                        ));
+                    }
                     fill_missing_imdb_details(&mut current, &tvmaze_item);
                     enriched_early = true;
                 }
@@ -552,16 +568,30 @@ impl MediaService {
                 || current.season_episode_counts.is_empty()
                 || has_missing_episode_runtimes(&current))
         {
-            if let Some(tvmaze_item) =
+            if let Some(mut tvmaze_item) =
                 fetch_tvmaze_details(self.imdb.http_client(), &current.imdb_id, &current.title)
                     .await
             {
+                if is_uniform_broadcast_slot_runtimes(&tvmaze_item.season_episode_runtimes) {
+                    let slot_rt = if tvmaze_item.runtime == 60 || tvmaze_item.runtime == 30 {
+                        let r = tvmaze_item.runtime;
+                        tvmaze_item.runtime = 0;
+                        r
+                    } else {
+                        0
+                    };
+                    tvmaze_slot_fallback = Some((
+                        tvmaze_item.season_episode_counts.clone(),
+                        std::mem::take(&mut tvmaze_item.season_episode_runtimes),
+                        slot_rt,
+                    ));
+                }
                 fill_missing_imdb_details(&mut current, &tvmaze_item);
                 enriched_early = true;
             }
         }
 
-        // 3b. OMDb per-season episode runtime fallback if OMDB_API_KEY is present and gaps remain
+        // 3b. OMDb per-season episode runtime fallback if OMDB_API_KEY is present and gaps/slots remain
         if current.is_episodic()
             && !omdb_api_key.trim().is_empty()
             && !current.imdb_id.trim().is_empty()
@@ -575,7 +605,7 @@ impl MediaService {
             )
             .await
             {
-                merge_episode_runtimes(&mut current, &counts, &runtimes, false);
+                merge_episode_runtimes(&mut current, &counts, &runtimes, true);
                 enriched_early = true;
             }
         }
@@ -639,8 +669,45 @@ impl MediaService {
                                 current.effective_total_seasons(),
                             )
                             .await;
-                        merge_episode_runtimes(&mut current, &counts, &runtimes, false);
+                        merge_episode_runtimes(&mut current, &counts, &runtimes, true);
                     }
+                }
+            }
+        }
+
+        // 5a. Keyless Wikidata P2047 (commercial-free duration) fallback when IMDb/OMDb/TMDB failed or only 60/30m slot exists
+        if current.is_episodic()
+            && !current.imdb_id.trim().is_empty()
+            && has_missing_episode_runtimes(&current)
+        {
+            if let Some(mins) =
+                fetch_wikidata_episode_runtime_minutes(self.imdb.http_client(), &current.imdb_id)
+                    .await
+            {
+                let secs = mins.saturating_mul(60);
+                let counts_ref = if !current.season_episode_counts.is_empty() {
+                    current.season_episode_counts.clone()
+                } else {
+                    let total_s = current.effective_total_seasons().max(1);
+                    let total_e = current.total_episodes.max(1);
+                    let per_s = (total_e / total_s).max(1);
+                    vec![per_s; total_s as usize]
+                };
+                let runtimes: Vec<Vec<i32>> = counts_ref
+                    .iter()
+                    .map(|&ep_count| vec![secs; ep_count.max(0) as usize])
+                    .collect();
+                merge_episode_runtimes(&mut current, &[], &runtimes, true);
+                current.runtime = mins;
+            }
+        }
+
+        // Last resort: if no commercial-free source returned positive runtimes, apply TVMaze slot runtimes
+        if current.is_episodic() && current.season_episode_runtimes.is_empty() {
+            if let Some((fb_counts, fb_runtimes, fb_runtime)) = tvmaze_slot_fallback {
+                merge_episode_runtimes(&mut current, &fb_counts, &fb_runtimes, false);
+                if current.runtime <= 0 && fb_runtime > 0 {
+                    current.runtime = fb_runtime;
                 }
             }
         }
@@ -860,10 +927,37 @@ pub fn hydrate_items_from_ratings_db(items: &mut [MediaItem], db_path: &Path) {
     }
 }
 
-/// Returns `true` when an episodic item lacks per-episode runtime data or still has zero gaps.
+/// Returns `true` when `runtimes` has >= 4 positive entries and every positive value is
+/// identically `3600` (60 min) or identically `1800` (30 min) — a classic TV broadcast slot.
+pub fn is_uniform_broadcast_slot_runtimes(runtimes: &[Vec<i32>]) -> bool {
+    let mut count = 0usize;
+    let mut all_3600 = true;
+    let mut all_1800 = true;
+    for &sec in runtimes.iter().flatten() {
+        if sec > 0 {
+            count += 1;
+            if sec != 3600 {
+                all_3600 = false;
+            }
+            if sec != 1800 {
+                all_1800 = false;
+            }
+            if !all_3600 && !all_1800 {
+                return false;
+            }
+        }
+    }
+    count >= 4 && (all_3600 || all_1800)
+}
+
+/// Returns `true` when an episodic item lacks per-episode runtime data, has zero gaps,
+/// or only has uniform broadcast time-slot placeholders (`3600s` / `1800s`).
 pub fn has_missing_episode_runtimes(item: &MediaItem) -> bool {
     if !item.is_episodic() {
         return false;
+    }
+    if is_uniform_broadcast_slot_runtimes(&item.season_episode_runtimes) {
+        return true;
     }
     if item.season_episode_runtimes.is_empty() {
         return true;
@@ -1490,5 +1584,49 @@ mod tests {
         assert_eq!(base.runtime, 155);
         assert_eq!(base.cast.len(), 1);
         assert_eq!(base.imdb_rating, 8.9, "keeps official dataset rating");
+    }
+
+    #[test]
+    fn is_uniform_broadcast_slot_runtimes_detects_stale_slots_only() {
+        assert!(is_uniform_broadcast_slot_runtimes(&[vec![3600; 4]]));
+        assert!(is_uniform_broadcast_slot_runtimes(&[
+            vec![1800, 1800],
+            vec![1800, 1800],
+        ]));
+        assert!(!is_uniform_broadcast_slot_runtimes(&[vec![3600; 3]]));
+        assert!(!is_uniform_broadcast_slot_runtimes(&[vec![2580; 6]]));
+        assert!(!is_uniform_broadcast_slot_runtimes(&[vec![3600, 2580, 3600, 3600]]));
+
+        let mut show = MediaItem {
+            imdb_id: "tt1196946".to_string(),
+            tmdb_id: 0,
+            media_type: "tv".to_string(),
+            is_anime: false,
+            title: "The Mentalist".to_string(),
+            original_title: String::new(),
+            tagline: String::new(),
+            overview: String::new(),
+            release_year: "2008".to_string(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            imdb_rating: 8.2,
+            tmdb_rating: 0.0,
+            data_source: "IMDb".to_string(),
+            genres: vec!["Crime".to_string()],
+            runtime: 60,
+            total_seasons: 1,
+            total_episodes: 4,
+            season_episode_counts: vec![4],
+            season_episode_runtimes: vec![vec![3600, 3600, 3600, 3600]],
+            cast: Vec::new(),
+            trailer_url: None,
+            watch_providers: None,
+            rotten_tomatoes: None,
+            metacritic_score: None,
+        };
+        assert!(has_missing_episode_runtimes(&show));
+
+        show.season_episode_runtimes = vec![vec![2580, 2580, 2580, 2580]];
+        assert!(!has_missing_episode_runtimes(&show));
     }
 }
