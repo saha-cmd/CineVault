@@ -38,6 +38,41 @@ struct StatusToast {
     expires_at: Instant,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct NavCapsuleAnimState {
+    target_idx: usize,
+    from_rect: egui::Rect,
+    current_rect: egui::Rect,
+    started_at: Option<std::time::Instant>,
+}
+
+enum OutgoingPageSnapshot {
+    Discover {
+        category: MediaCategory,
+        selected_genre: MediaGenre,
+        active_query: String,
+        items: Vec<MediaItem>,
+        watching_entries: Vec<LibraryEntry>,
+        hero_index: usize,
+    },
+    Library {
+        entries: Vec<LibraryEntry>,
+        total_count: usize,
+        status_counts: HashMap<WatchStatus, usize>,
+        status_filter: Option<WatchStatus>,
+        search_query: String,
+        sort: LibrarySort,
+    },
+}
+
+struct PageSlideTransition {
+    from_idx: usize,
+    to_idx: usize,
+    direction: f32, // +1.0 when capsule moves right (to_idx > from_idx), -1.0 when left
+    started_at: Instant,
+    outgoing: OutgoingPageSnapshot,
+}
+
 pub struct CineVaultApp {
     config: AppConfig,
     db: Option<Database>,
@@ -89,6 +124,7 @@ pub struct CineVaultApp {
     // Inline details page & modals
     active_details: Option<DetailsViewState>,
     details_exit_started: Option<std::time::Instant>,
+    page_slide_transition: Option<PageSlideTransition>,
     trailer_fullscreen_owned: bool,
     details_req_id: u64,
     settings_modal: Option<SettingsModalState>,
@@ -97,6 +133,7 @@ pub struct CineVaultApp {
     toast: Option<StatusToast>,
     initial_load_started: bool,
     post_maximize_strip_pending: bool,
+    was_minimized: bool,
     boot_started_at: Option<Instant>,
     boot_config: BootConfig,
 
@@ -207,12 +244,14 @@ impl CineVaultApp {
             spotlight_enriched_keys: HashSet::new(),
             active_details: None,
             details_exit_started: None,
+            page_slide_transition: None,
             trailer_fullscreen_owned: false,
             details_req_id: 0,
             settings_modal: None,
             toast: None,
             initial_load_started: false,
             post_maximize_strip_pending: false,
+            was_minimized: false,
             boot_started_at: Some(Instant::now()),
             boot_config: BootConfig::default(),
             update_status: UpdateStatus::Idle,
@@ -1054,7 +1093,64 @@ impl CineVaultApp {
         }
     }
 
+    fn current_nav_page_index(&self) -> usize {
+        if self.active_tab == ActiveTab::Library {
+            1
+        } else {
+            match self.category {
+                MediaCategory::All => 0,
+                MediaCategory::Movies => 2,
+                MediaCategory::WebSeries => 3,
+                MediaCategory::Anime => 4,
+            }
+        }
+    }
+
+    fn capture_outgoing_page_snapshot(&self) -> OutgoingPageSnapshot {
+        match self.active_tab {
+            ActiveTab::Discover => OutgoingPageSnapshot::Discover {
+                category: self.category,
+                selected_genre: self.selected_genre,
+                active_query: self.active_search_query.clone(),
+                items: self.discover_items.clone(),
+                watching_entries: self.continue_watching_entries.clone(),
+                hero_index: self.hero_index,
+            },
+            ActiveTab::Library => OutgoingPageSnapshot::Library {
+                entries: self.library_entries.clone(),
+                total_count: self.library_total_count,
+                status_counts: self.library_status_counts.clone(),
+                status_filter: self.library_status_filter,
+                search_query: self.library_search_query.clone(),
+                sort: self.library_sort,
+            },
+        }
+    }
+
+    fn begin_page_slide(&mut self, old_idx: usize, outgoing: OutgoingPageSnapshot) {
+        let new_idx = self.current_nav_page_index();
+        if new_idx != old_idx {
+            let direction = if new_idx > old_idx { 1.0 } else { -1.0 };
+            self.page_slide_transition = Some(PageSlideTransition {
+                from_idx: old_idx,
+                to_idx: new_idx,
+                direction,
+                started_at: Instant::now(),
+                outgoing,
+            });
+        }
+    }
+
     fn select_discover_category(&mut self, ctx: &egui::Context, category: MediaCategory) {
+        let old_idx = self.current_nav_page_index();
+        let target_idx = match category {
+            MediaCategory::All => 0,
+            MediaCategory::Movies => 2,
+            MediaCategory::WebSeries => 3,
+            MediaCategory::Anime => 4,
+        };
+        let outgoing = (target_idx != old_idx).then(|| self.capture_outgoing_page_snapshot());
+
         self.active_tab = ActiveTab::Discover;
         self.genres_popover_open = false;
         self.autocomplete_visible = false;
@@ -1065,6 +1161,9 @@ impl CineVaultApp {
             && !self.discover_items.is_empty()
             && self.active_search_query.is_empty()
         {
+            if let Some(snap) = outgoing {
+                self.begin_page_slide(old_idx, snap);
+            }
             self.maybe_auto_top_up_discover(ctx);
             return;
         }
@@ -1073,6 +1172,9 @@ impl CineVaultApp {
         self.hero_index = 0;
         self.discover_page = 1;
         self.discover_items.clear();
+        if let Some(snap) = outgoing {
+            self.begin_page_slide(old_idx, snap);
+        }
         self.start_discover_or_search(ctx, 1, false);
     }
 
@@ -1247,6 +1349,9 @@ impl CineVaultApp {
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .on_hover_text(if is_maximized { "Restore" } else { "Maximize" });
                 if max_resp.clicked() {
+                    if !is_maximized {
+                        self.post_maximize_strip_pending = true;
+                    }
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
                 }
 
@@ -1422,8 +1527,8 @@ impl CineVaultApp {
         let pad_x = if narrow { 16.0_f32 } else { 26.0_f32 };
         let search_w = if narrow { 142.0_f32 } else { 182.0_f32 };
         let brand_gap = if narrow { 12.0_f32 } else { 18.0_f32 };
-        let nav_capsule_pad_x = if narrow { 10_i8 } else { 14_i8 };
-        let pill_pad_x = if narrow { 8_i8 } else { 12_i8 };
+        let nav_capsule_pad_x = if narrow { 9_i8 } else { 12_i8 };
+        let pill_pad_x = if narrow { 10_i8 } else { 14_i8 };
         let nav_pill_gap = if narrow { 4.0_f32 } else { 6.0_f32 };
         let right_gap = if narrow { 6.0_f32 } else { 8.0_f32 };
         let inner_w = (screen.width() - pad_x * 2.0).max(300.0);
@@ -1501,7 +1606,16 @@ impl CineVaultApp {
 
                                 ui.horizontal_centered(|ui| {
                                     ui.spacing_mut().item_spacing = vec2(nav_pill_gap, 0.0);
-                                    for (label, is_selected, maybe_cat) in nav_items {
+                                    let active_idx = nav_items
+                                        .iter()
+                                        .position(|(_, selected, _)| *selected)
+                                        .unwrap_or(0);
+                                    let active_capsule_slot = ui.painter().add(egui::Shape::Noop);
+                                    let mut tab_cap_rects = [egui::Rect::NOTHING; 5];
+
+                                    for (idx, (label, is_selected, maybe_cat)) in
+                                        nav_items.into_iter().enumerate()
+                                    {
                                         let pill_bg_slot = ui.painter().add(egui::Shape::Noop);
                                         let mut rt = RichText::new(label).size(13.5).color(
                                             if is_selected {
@@ -1527,13 +1641,14 @@ impl CineVaultApp {
                                             });
                                         let pill_rect = inner_resp.response.rect;
                                         let text_rect = inner_resp.inner.rect;
-                                        let cap_w = (text_rect.width() + 28.0)
-                                            .min(pill_rect.width());
-                                        let cap_h = (text_rect.height() + 12.0).clamp(28.0, 34.0);
-                                        let highlight_rect = egui::Rect::from_center_size(
+                                        let cap_w = (text_rect.width() + 24.0)
+                                            .min(pill_rect.width() + 2.0);
+                                        let cap_h = (text_rect.height() + 12.0).min(32.0);
+                                        let cap_rect = egui::Rect::from_center_size(
                                             text_rect.center(),
                                             egui::vec2(cap_w, cap_h),
                                         );
+                                        tab_cap_rects[idx] = cap_rect;
                                         let cap_radius =
                                             CornerRadius::same((cap_h * 0.5).round() as u8);
                                         let resp = inner_resp
@@ -1541,28 +1656,11 @@ impl CineVaultApp {
                                             .on_hover_cursor(CursorIcon::PointingHand);
                                         let hovered = resp.hovered();
 
-                                        if is_selected {
-                                            ui.painter().set(
-                                                pill_bg_slot,
-                                                egui::Shape::Vec(vec![
-                                                    egui::Shape::rect_filled(
-                                                        highlight_rect,
-                                                        cap_radius,
-                                                        theme::FROST_ACTIVE_PILL_FILL,
-                                                    ),
-                                                    egui::Shape::rect_stroke(
-                                                        highlight_rect,
-                                                        cap_radius,
-                                                        Stroke::new(1.0, theme::FROST_ACTIVE_PILL_STROKE),
-                                                        egui::StrokeKind::Inside,
-                                                    ),
-                                                ]),
-                                            );
-                                        } else if hovered {
+                                        if !is_selected && hovered {
                                             ui.painter().set(
                                                 pill_bg_slot,
                                                 egui::Shape::rect_filled(
-                                                    highlight_rect,
+                                                    cap_rect,
                                                     cap_radius,
                                                     Color32::from_rgba_unmultiplied(255, 255, 255, 16),
                                                 ),
@@ -1579,7 +1677,15 @@ impl CineVaultApp {
                                             match maybe_cat {
                                                 Some(cat) => self.select_discover_category(ctx, cat),
                                                 None => {
-                                                    self.active_tab = ActiveTab::Library;
+                                                    let old_idx = self.current_nav_page_index();
+                                                    if old_idx != 1 {
+                                                        let outgoing =
+                                                            self.capture_outgoing_page_snapshot();
+                                                        self.active_tab = ActiveTab::Library;
+                                                        self.begin_page_slide(old_idx, outgoing);
+                                                    } else {
+                                                        self.active_tab = ActiveTab::Library;
+                                                    }
                                                     self.genres_popover_open = false;
                                                     self.autocomplete_visible = false;
                                                     self.close_active_details();
@@ -1587,6 +1693,72 @@ impl CineVaultApp {
                                             }
                                         }
                                     }
+
+                                    let target_rect = tab_cap_rects[active_idx];
+                                    let now = std::time::Instant::now();
+                                    let anim_id = egui::Id::unique("nav_capsule_slide_state");
+                                    let mut anim = ctx
+                                        .data_mut(|d| d.get_temp::<NavCapsuleAnimState>(anim_id))
+                                        .filter(|state| {
+                                            (state.current_rect.center().y - target_rect.center().y)
+                                                .abs()
+                                                <= 4.0
+                                        })
+                                        .unwrap_or(NavCapsuleAnimState {
+                                            target_idx: active_idx,
+                                            from_rect: target_rect,
+                                            current_rect: target_rect,
+                                            started_at: None,
+                                        });
+
+                                    if active_idx != anim.target_idx {
+                                        anim.from_rect = anim.current_rect;
+                                        anim.target_idx = active_idx;
+                                        anim.started_at = Some(now);
+                                    }
+
+                                    if let Some(started) = anim.started_at {
+                                        let raw_t = (now
+                                            .saturating_duration_since(started)
+                                            .as_secs_f32()
+                                            / 0.26)
+                                            .clamp(0.0, 1.0);
+                                        let eased = theme::ease_out_cubic(raw_t);
+                                        anim.current_rect = egui::Rect::from_min_max(
+                                            anim.from_rect.min.lerp(target_rect.min, eased),
+                                            anim.from_rect.max.lerp(target_rect.max, eased),
+                                        );
+                                        if raw_t < 1.0 {
+                                            ui.ctx().request_repaint();
+                                        } else {
+                                            anim.started_at = None;
+                                            anim.current_rect = target_rect;
+                                        }
+                                    } else {
+                                        anim.current_rect = target_rect;
+                                    }
+
+                                    ctx.data_mut(|d| d.insert_temp(anim_id, anim));
+
+                                    let capsule_radius = CornerRadius::same(
+                                        (anim.current_rect.height() * 0.5).round() as u8,
+                                    );
+                                    ui.painter().set(
+                                        active_capsule_slot,
+                                        egui::Shape::Vec(vec![
+                                            egui::Shape::rect_filled(
+                                                anim.current_rect,
+                                                capsule_radius,
+                                                theme::FROST_ACTIVE_PILL_FILL,
+                                            ),
+                                            egui::Shape::rect_stroke(
+                                                anim.current_rect,
+                                                capsule_radius,
+                                                Stroke::new(1.0, theme::FROST_ACTIVE_PILL_STROKE),
+                                                egui::StrokeKind::Inside,
+                                            ),
+                                        ]),
+                                    );
                                 });
                             });
                             ui.painter().set(
@@ -2258,17 +2430,61 @@ impl CineVaultApp {
 #[cfg(target_os = "windows")]
 mod win32_frameless {
     use std::ffi::{c_char, c_void};
+    use std::sync::atomic::{AtomicIsize, Ordering};
 
     const GWL_STYLE: i32 = -16;
+    const GWLP_WNDPROC: i32 = -4;
     const WS_CAPTION: isize = 0x00C0_0000;
+    const WS_MAXIMIZEBOX: isize = 0x0001_0000;
+    const WS_MINIMIZEBOX: isize = 0x0002_0000;
+    const WS_SYSMENU: isize = 0x0008_0000;
+    const WM_GETMINMAXINFO: u32 = 0x0024;
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_FRAMECHANGED: u32 = 0x0020;
     const SWP_NOOWNERZORDER: u32 = 0x0200;
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
     const DWMWA_BORDER_COLOR: u32 = 34;
     const BG_WINDOW_COLORREF: u32 = 0x000F_0A08;
+
+    static SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
+    static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct POINT {
+        pub(super) x: i32,
+        pub(super) y: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct RECT {
+        pub(super) left: i32,
+        pub(super) top: i32,
+        pub(super) right: i32,
+        pub(super) bottom: i32,
+    }
+
+    #[repr(C)]
+    pub(super) struct MINMAXINFO {
+        pub(super) pt_reserved: POINT,
+        pub(super) pt_max_size: POINT,
+        pub(super) pt_max_position: POINT,
+        pub(super) pt_min_track_size: POINT,
+        pub(super) pt_max_track_size: POINT,
+    }
+
+    #[repr(C)]
+    struct MONITORINFO {
+        cb_size: u32,
+        rc_monitor: RECT,
+        rc_work: RECT,
+        dw_flags: u32,
+    }
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -2286,8 +2502,19 @@ mod win32_frameless {
         ) -> i32;
         fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
         fn IsWindowVisible(hwnd: isize) -> i32;
+        fn IsZoomed(hwnd: isize) -> i32;
         fn GetWindowLongPtrW(hwnd: isize, n_index: i32) -> isize;
         fn SetWindowLongPtrW(hwnd: isize, n_index: i32, dw_new_long: isize) -> isize;
+        fn CallWindowProcW(
+            lp_prev_wnd_func: isize,
+            hwnd: isize,
+            msg: u32,
+            w_param: usize,
+            l_param: isize,
+        ) -> isize;
+        fn DefWindowProcW(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize;
+        fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
+        fn GetMonitorInfoW(h_monitor: isize, lpmi: *mut MONITORINFO) -> i32;
         fn SetWindowPos(
             hwnd: isize,
             hwnd_insert_after: isize,
@@ -2322,7 +2549,7 @@ mod win32_frameless {
         1
     }
 
-    pub fn strip_top_caption_line() {
+    fn find_app_hwnd() -> isize {
         let mut state = EnumState {
             pid: unsafe { GetCurrentProcessId() },
             hwnd: 0,
@@ -2330,25 +2557,111 @@ mod win32_frameless {
         unsafe {
             EnumWindows(enum_windows_cb, (&raw mut state) as isize);
         }
-        let hwnd = state.hwnd;
+        state.hwnd
+    }
+
+    fn query_monitor_info(hwnd: isize) -> Option<MONITORINFO> {
+        let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        if hmon == 0 {
+            return None;
+        }
+        let mut mi = MONITORINFO {
+            cb_size: std::mem::size_of::<MONITORINFO>() as u32,
+            rc_monitor: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            rc_work: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            dw_flags: 0,
+        };
+        if unsafe { GetMonitorInfoW(hmon, &raw mut mi) } != 0 {
+            Some(mi)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn apply_work_area_minmax(
+        mmi: &mut MINMAXINFO,
+        rc_monitor: RECT,
+        rc_work: RECT,
+    ) {
+        let work_w = rc_work.right - rc_work.left;
+        let work_h = rc_work.bottom - rc_work.top;
+        mmi.pt_max_position.x = rc_work.left - rc_monitor.left;
+        mmi.pt_max_position.y = rc_work.top - rc_monitor.top;
+        mmi.pt_max_size.x = work_w;
+        mmi.pt_max_size.y = work_h;
+        mmi.pt_max_track_size = mmi.pt_max_size;
+    }
+
+    unsafe extern "system" fn frameless_wnd_proc(
+        hwnd: isize,
+        msg: u32,
+        w_param: usize,
+        l_param: isize,
+    ) -> isize {
+        if msg == WM_GETMINMAXINFO && l_param != 0 {
+            let orig = ORIG_WNDPROC.load(Ordering::Acquire);
+            if orig != 0 {
+                unsafe { CallWindowProcW(orig, hwnd, msg, w_param, l_param) };
+            }
+            if let Some(mi) = query_monitor_info(hwnd) {
+                let mmi = unsafe { &mut *(l_param as *mut MINMAXINFO) };
+                apply_work_area_minmax(mmi, mi.rc_monitor, mi.rc_work);
+            }
+            return 0;
+        }
+        let orig = ORIG_WNDPROC.load(Ordering::Acquire);
+        if orig != 0 {
+            unsafe { CallWindowProcW(orig, hwnd, msg, w_param, l_param) }
+        } else {
+            unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
+        }
+    }
+
+    pub fn strip_top_caption_line() {
+        let hwnd = find_app_hwnd();
         if hwnd == 0 {
             return;
         }
 
         let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
-        if style != 0 && (style & WS_CAPTION) != 0 {
-            unsafe {
-                SetWindowLongPtrW(hwnd, GWL_STYLE, style & !WS_CAPTION);
-                SetWindowPos(
-                    hwnd,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-                );
+        if style != 0 {
+            let desired_style = (style & !WS_CAPTION) | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
+            if desired_style != style {
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, desired_style);
+                    SetWindowPos(
+                        hwnd,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                    );
+                }
             }
+        }
+
+        // Install idempotent WNDPROC subclass to clamp maximized bounds to rcWork
+        let cur_proc = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
+        let our_proc = frameless_wnd_proc as *const () as isize;
+        if cur_proc != our_proc
+            && SUBCLASSED_HWND
+                .compare_exchange(0, hwnd, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, our_proc) };
+            ORIG_WNDPROC.store(prev, Ordering::Release);
         }
 
         let dwmapi = unsafe { LoadLibraryA(c"dwmapi.dll".as_ptr()) };
@@ -2386,11 +2699,354 @@ mod win32_frameless {
             FreeLibrary(dwmapi);
         }
     }
+
+    pub fn sync_maximized_work_area() {
+        strip_top_caption_line();
+        let hwnd = find_app_hwnd();
+        if hwnd == 0 || unsafe { IsZoomed(hwnd) } == 0 {
+            return;
+        }
+        if let Some(mi) = query_monitor_info(hwnd) {
+            let work_w = mi.rc_work.right - mi.rc_work.left;
+            let work_h = mi.rc_work.bottom - mi.rc_work.top;
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    0,
+                    mi.rc_work.left,
+                    mi.rc_work.top,
+                    work_w,
+                    work_h,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
 mod win32_frameless {
     pub fn strip_top_caption_line() {}
+    pub fn sync_maximized_work_area() {}
+}
+
+impl CineVaultApp {
+    fn render_current_tab_view(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        match self.active_tab {
+            ActiveTab::Discover => {
+                self.maybe_enrich_spotlight_hero(ctx);
+                let act = render_discover_view(
+                    ui,
+                    DiscoverViewState {
+                        category: self.category,
+                        selected_genre: self.selected_genre,
+                        active_query: &self.active_search_query,
+                        items: &self.discover_items,
+                        watching_entries: &self.continue_watching_entries,
+                        hero_index: &mut self.hero_index,
+                        hovered_card_id: &mut self.hovered_card_id,
+                        page: self.discover_page,
+                        total_pages: self.discover_total_pages,
+                        is_loading: self.discover_loading,
+                        is_loading_more: self.discover_loading_more,
+                        error_message: self.discover_error.as_deref(),
+                        library_statuses: &self.library_status_index,
+                    },
+                    &mut self.image_cache,
+                    &self.runtime,
+                    &self.tx,
+                );
+
+                if let Some(act) = act {
+                    match act {
+                        DiscoverUiAction::Refresh => {
+                            self.hero_index = 0;
+                            self.start_discover_or_search(ctx, 1, false);
+                        }
+                        DiscoverUiAction::ClearGenre => {
+                            self.selected_genre = MediaGenre::All;
+                            self.hero_index = 0;
+                            self.discover_page = 1;
+                            self.discover_items.clear();
+                            self.start_discover_or_search(ctx, 1, false);
+                        }
+                        DiscoverUiAction::LoadMore => {
+                            if !self.discover_loading_more
+                                && self.discover_page < self.discover_total_pages
+                            {
+                                let next_page = self.discover_page + 1;
+                                self.start_discover_or_search(ctx, next_page, true);
+                            }
+                        }
+                        DiscoverUiAction::OpenSettings => {
+                            self.open_settings_modal();
+                        }
+                        DiscoverUiAction::SwitchToLibrary => {
+                            let old_idx = self.current_nav_page_index();
+                            if old_idx != 1 {
+                                let outgoing = self.capture_outgoing_page_snapshot();
+                                self.active_tab = ActiveTab::Library;
+                                self.begin_page_slide(old_idx, outgoing);
+                            } else {
+                                self.active_tab = ActiveTab::Library;
+                            }
+                        }
+                        DiscoverUiAction::OpenDetails(item) => {
+                            self.open_details(ctx, item);
+                        }
+                        DiscoverUiAction::SetStatus(item, status) => {
+                            self.handle_set_discover_status(ctx, &item, status);
+                        }
+                        DiscoverUiAction::RemoveFromLibrary(item) => {
+                            self.handle_remove_discover_item(ctx, &item);
+                        }
+                        DiscoverUiAction::IncrementEpisode {
+                            imdb_id,
+                            tmdb_id,
+                            media_type,
+                        } => {
+                            self.handle_increment_episode(ctx, &imdb_id, tmdb_id, &media_type);
+                        }
+                    }
+                }
+            }
+            ActiveTab::Library => {
+                let act = egui::Frame::new()
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(Margin {
+                        left: 24,
+                        right: 24,
+                        top: 76,
+                        bottom: 16,
+                    })
+                    .show(ui, |ui| {
+                        render_library_view(
+                            ui,
+                            LibraryViewState {
+                                entries: &self.library_entries,
+                                status_filter: self.library_status_filter,
+                                total_count: self.library_total_count,
+                                status_counts: &self.library_status_counts,
+                                search_query: &self.library_search_query,
+                                sort: self.library_sort,
+                            },
+                            &mut self.image_cache,
+                            &self.runtime,
+                            &self.tx,
+                        )
+                    })
+                    .inner;
+
+                if let Some(act) = act {
+                    match act {
+                        LibraryUiAction::SelectStatusFilter(filter) => {
+                            self.library_status_filter = filter;
+                            self.refresh_library();
+                        }
+                        LibraryUiAction::SearchChanged(q) => {
+                            self.library_search_query = q;
+                            self.refresh_library();
+                        }
+                        LibraryUiAction::SortChanged(sort) => {
+                            self.library_sort = sort;
+                            self.refresh_library();
+                        }
+                        LibraryUiAction::OpenDetails(entry) => {
+                            self.open_details(ctx, entry.to_media_item());
+                        }
+                        LibraryUiAction::SetStatus {
+                            imdb_id,
+                            tmdb_id,
+                            media_type,
+                            status,
+                        } => {
+                            if let Some(ref db) = self.db {
+                                match db.update_status_by_identity(
+                                    &imdb_id,
+                                    tmdb_id,
+                                    &media_type,
+                                    status,
+                                ) {
+                                    Ok(_) => {
+                                        self.refresh_library();
+                                        self.schedule_google_drive_sync(ctx);
+                                        self.set_toast(
+                                            format!("Updated status to {}.", status.as_str()),
+                                            false,
+                                        );
+                                    }
+                                    Err(e) => self.set_toast(e, true),
+                                }
+                            }
+                        }
+                        LibraryUiAction::IncrementEpisode {
+                            imdb_id,
+                            tmdb_id,
+                            media_type,
+                        } => {
+                            self.handle_increment_episode(ctx, &imdb_id, tmdb_id, &media_type);
+                        }
+                        LibraryUiAction::RemoveEntry {
+                            imdb_id,
+                            tmdb_id,
+                            media_type,
+                        } => {
+                            if let Some(ref db) = self.db {
+                                match db.remove_entry_by_identity(&imdb_id, tmdb_id, &media_type) {
+                                    Ok(_) => {
+                                        self.refresh_library();
+                                        self.schedule_google_drive_sync(ctx);
+                                        self.set_toast("Removed title from library.", false);
+                                    }
+                                    Err(e) => self.set_toast(e, true),
+                                }
+                            }
+                        }
+                        LibraryUiAction::SwitchToDiscover => {
+                            let old_idx = self.current_nav_page_index();
+                            let outgoing = self.capture_outgoing_page_snapshot();
+                            self.active_tab = ActiveTab::Discover;
+                            self.begin_page_slide(old_idx, outgoing);
+                            self.maybe_auto_top_up_discover(ctx);
+                        }
+                        LibraryUiAction::ClearFilters => {
+                            self.library_status_filter = None;
+                            self.library_search_query.clear();
+                            self.refresh_library();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn render_outgoing_snapshot(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        outgoing: &OutgoingPageSnapshot,
+    ) {
+        match outgoing {
+            OutgoingPageSnapshot::Discover {
+                category,
+                selected_genre,
+                active_query,
+                items,
+                watching_entries,
+                hero_index,
+            } => {
+                let flag_id = egui::Id::unique("page_slide_outgoing_active");
+                ctx.data_mut(|d| d.insert_temp(flag_id, true));
+                let mut out_hero_idx = *hero_index;
+                let mut out_hovered: Option<String> = None;
+                let _ = render_discover_view(
+                    ui,
+                    DiscoverViewState {
+                        category: *category,
+                        selected_genre: *selected_genre,
+                        active_query,
+                        items,
+                        watching_entries,
+                        hero_index: &mut out_hero_idx,
+                        hovered_card_id: &mut out_hovered,
+                        page: 1,
+                        total_pages: 1,
+                        is_loading: false,
+                        is_loading_more: false,
+                        error_message: None,
+                        library_statuses: &self.library_status_index,
+                    },
+                    &mut self.image_cache,
+                    &self.runtime,
+                    &self.tx,
+                );
+                ctx.data_mut(|d| d.remove::<bool>(flag_id));
+            }
+            OutgoingPageSnapshot::Library {
+                entries,
+                total_count,
+                status_counts,
+                status_filter,
+                search_query,
+                sort,
+            } => {
+                let _ = egui::Frame::new()
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(Margin {
+                        left: 24,
+                        right: 24,
+                        top: 76,
+                        bottom: 16,
+                    })
+                    .show(ui, |ui| {
+                        render_library_view(
+                            ui,
+                            LibraryViewState {
+                                entries,
+                                status_filter: *status_filter,
+                                total_count: *total_count,
+                                status_counts,
+                                search_query,
+                                sort: *sort,
+                            },
+                            &mut self.image_cache,
+                            &self.runtime,
+                            &self.tx,
+                        )
+                    });
+            }
+        }
+    }
+
+    fn render_main_workspace(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let panel_rect = ui.max_rect();
+        let width = panel_rect.width().max(1.0);
+        if let Some(tr) = self.page_slide_transition.take() {
+            let raw_t = (Instant::now()
+                .saturating_duration_since(tr.started_at)
+                .as_secs_f32()
+                / 0.26)
+                .clamp(0.0, 1.0);
+            if raw_t < 1.0 {
+                let eased = theme::ease_out_cubic(raw_t);
+                ui.set_clip_rect(panel_rect);
+
+                // 1. Outgoing page sliding out opposite capsule travel
+                let out_offset_x = -tr.direction * eased * width;
+                let out_rect = panel_rect.translate(vec2(out_offset_x, 0.0));
+                let mut out_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .scope_id(egui::Id::unique("page_slide_outgoing"))
+                        .max_rect(out_rect)
+                        .sense(Sense::hover()),
+                );
+                out_ui.set_clip_rect(panel_rect);
+                out_ui.multiply_opacity(1.0 - eased * 0.65);
+                self.render_outgoing_snapshot(ctx, &mut out_ui, &tr.outgoing);
+
+                // 2. Incoming page sliding in from destination side
+                let in_offset_x = tr.direction * (1.0 - eased) * width;
+                let in_rect = panel_rect.translate(vec2(in_offset_x, 0.0));
+                let mut in_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .scope_id(egui::Id::unique("page_slide_incoming"))
+                        .max_rect(in_rect),
+                );
+                in_ui.set_clip_rect(panel_rect);
+                in_ui.multiply_opacity(0.35 + eased * 0.65);
+                self.render_current_tab_view(ctx, &mut in_ui);
+
+                if self.page_slide_transition.is_none() {
+                    self.page_slide_transition = Some(tr);
+                }
+                ctx.request_repaint();
+            } else {
+                self.render_current_tab_view(ctx, ui);
+            }
+        } else {
+            self.render_current_tab_view(ctx, ui);
+        }
+    }
 }
 
 impl eframe::App for CineVaultApp {
@@ -2420,10 +3076,19 @@ impl eframe::App for CineVaultApp {
             None
         };
 
+        let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+
         if self.post_maximize_strip_pending {
             self.post_maximize_strip_pending = false;
-            win32_frameless::strip_top_caption_line();
+            win32_frameless::sync_maximized_work_area();
         }
+
+        if self.was_minimized && !is_minimized {
+            win32_frameless::sync_maximized_work_area();
+            self.post_maximize_strip_pending = true;
+            ctx.request_repaint();
+        }
+        self.was_minimized = is_minimized;
 
         if !self.initial_load_started {
             self.initial_load_started = true;
@@ -2451,7 +3116,13 @@ impl eframe::App for CineVaultApp {
         if self.settings_modal.is_none()
             && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::K))
         {
+            let old_idx = self.current_nav_page_index();
+            let outgoing = (self.active_tab != ActiveTab::Discover)
+                .then(|| self.capture_outgoing_page_snapshot());
             self.active_tab = ActiveTab::Discover;
+            if let Some(snap) = outgoing {
+                self.begin_page_slide(old_idx, snap);
+            }
             self.genres_popover_open = false;
             self.close_active_details();
             ctx.memory_mut(|m| m.request_focus(search_id));
@@ -2677,196 +3348,7 @@ impl eframe::App for CineVaultApp {
                     self.trailer_fullscreen_owned = false;
                 }
 
-                match self.active_tab {
-                    ActiveTab::Discover => {
-                        self.maybe_enrich_spotlight_hero(&ctx);
-                        let act = render_discover_view(
-                            ui,
-                            DiscoverViewState {
-                                category: self.category,
-                                selected_genre: self.selected_genre,
-                                active_query: &self.active_search_query,
-                                items: &self.discover_items,
-                                watching_entries: &self.continue_watching_entries,
-                                hero_index: &mut self.hero_index,
-                                hovered_card_id: &mut self.hovered_card_id,
-                                page: self.discover_page,
-                                total_pages: self.discover_total_pages,
-                                is_loading: self.discover_loading,
-                                is_loading_more: self.discover_loading_more,
-                                error_message: self.discover_error.as_deref(),
-                                library_statuses: &self.library_status_index,
-                            },
-                            &mut self.image_cache,
-                            &self.runtime,
-                            &self.tx,
-                        );
-
-                        if let Some(act) = act {
-                            match act {
-                                DiscoverUiAction::Refresh => {
-                                    self.hero_index = 0;
-                                    self.start_discover_or_search(&ctx, 1, false);
-                                }
-                                DiscoverUiAction::ClearGenre => {
-                                    self.selected_genre = MediaGenre::All;
-                                    self.hero_index = 0;
-                                    self.discover_page = 1;
-                                    self.discover_items.clear();
-                                    self.start_discover_or_search(&ctx, 1, false);
-                                }
-                                DiscoverUiAction::LoadMore => {
-                                    if !self.discover_loading_more
-                                        && self.discover_page < self.discover_total_pages
-                                    {
-                                        let next_page = self.discover_page + 1;
-                                        self.start_discover_or_search(&ctx, next_page, true);
-                                    }
-                                }
-                                DiscoverUiAction::OpenSettings => {
-                                    self.open_settings_modal();
-                                }
-                                DiscoverUiAction::SwitchToLibrary => {
-                                    self.active_tab = ActiveTab::Library;
-                                }
-                                DiscoverUiAction::OpenDetails(item) => {
-                                    self.open_details(&ctx, item);
-                                }
-                                DiscoverUiAction::SetStatus(item, status) => {
-                                    self.handle_set_discover_status(&ctx, &item, status);
-                                }
-                                DiscoverUiAction::RemoveFromLibrary(item) => {
-                                    self.handle_remove_discover_item(&ctx, &item);
-                                }
-                                DiscoverUiAction::IncrementEpisode {
-                                    imdb_id,
-                                    tmdb_id,
-                                    media_type,
-                                } => {
-                                    self.handle_increment_episode(
-                                        &ctx,
-                                        &imdb_id,
-                                        tmdb_id,
-                                        &media_type,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    ActiveTab::Library => {
-                        let act = egui::Frame::new()
-                            .fill(Color32::TRANSPARENT)
-                            .inner_margin(Margin {
-                                left: 24,
-                                right: 24,
-                                top: 76,
-                                bottom: 16,
-                            })
-                            .show(ui, |ui| {
-                                render_library_view(
-                                    ui,
-                                    LibraryViewState {
-                                        entries: &self.library_entries,
-                                        status_filter: self.library_status_filter,
-                                        total_count: self.library_total_count,
-                                        status_counts: &self.library_status_counts,
-                                        search_query: &self.library_search_query,
-                                        sort: self.library_sort,
-                                    },
-                                    &mut self.image_cache,
-                                    &self.runtime,
-                                    &self.tx,
-                                )
-                            })
-                            .inner;
-
-                        if let Some(act) = act {
-                            match act {
-                                LibraryUiAction::SelectStatusFilter(filter) => {
-                                    self.library_status_filter = filter;
-                                    self.refresh_library();
-                                }
-                                LibraryUiAction::SearchChanged(q) => {
-                                    self.library_search_query = q;
-                                    self.refresh_library();
-                                }
-                                LibraryUiAction::SortChanged(sort) => {
-                                    self.library_sort = sort;
-                                    self.refresh_library();
-                                }
-                                LibraryUiAction::OpenDetails(entry) => {
-                                    self.open_details(&ctx, entry.to_media_item());
-                                }
-                                LibraryUiAction::SetStatus {
-                                    imdb_id,
-                                    tmdb_id,
-                                    media_type,
-                                    status,
-                                } => {
-                                    if let Some(ref db) = self.db {
-                                        match db.update_status_by_identity(
-                                            &imdb_id,
-                                            tmdb_id,
-                                            &media_type,
-                                            status,
-                                        ) {
-                                            Ok(_) => {
-                                                self.refresh_library();
-                                                self.schedule_google_drive_sync(&ctx);
-                                                self.set_toast(
-                                                    format!("Updated status to {}.", status.as_str()),
-                                                    false,
-                                                );
-                                            }
-                                            Err(e) => self.set_toast(e, true),
-                                        }
-                                    }
-                                }
-                                LibraryUiAction::IncrementEpisode {
-                                    imdb_id,
-                                    tmdb_id,
-                                    media_type,
-                                } => {
-                                    self.handle_increment_episode(
-                                        &ctx,
-                                        &imdb_id,
-                                        tmdb_id,
-                                        &media_type,
-                                    );
-                                }
-                                LibraryUiAction::RemoveEntry {
-                                    imdb_id,
-                                    tmdb_id,
-                                    media_type,
-                                } => {
-                                    if let Some(ref db) = self.db {
-                                        match db.remove_entry_by_identity(
-                                            &imdb_id,
-                                            tmdb_id,
-                                            &media_type,
-                                        ) {
-                                            Ok(_) => {
-                                                self.refresh_library();
-                                                self.schedule_google_drive_sync(&ctx);
-                                                self.set_toast("Removed title from library.", false);
-                                            }
-                                            Err(e) => self.set_toast(e, true),
-                                        }
-                                    }
-                                }
-                                LibraryUiAction::SwitchToDiscover => {
-                                    self.active_tab = ActiveTab::Discover;
-                                    self.maybe_auto_top_up_discover(&ctx);
-                                }
-                                LibraryUiAction::ClearFilters => {
-                                    self.library_status_filter = None;
-                                    self.library_search_query.clear();
-                                    self.refresh_library();
-                                }
-                            }
-                        }
-                    }
-                }
+                self.render_main_workspace(&ctx, ui);
 
                 if let Some(started) = self.details_exit_started {
                     let exit_t = (Instant::now()
@@ -3127,12 +3609,14 @@ mod tests {
             library_sort: LibrarySort::DateAdded,
             active_details: None,
             details_exit_started: None,
+            page_slide_transition: None,
             trailer_fullscreen_owned: false,
             details_req_id: 0,
             settings_modal: None,
             toast: None,
             initial_load_started: true,
             post_maximize_strip_pending: false,
+            was_minimized: false,
             boot_started_at: None,
             boot_config: BootConfig::default(),
             update_status: UpdateStatus::Idle,
@@ -3495,6 +3979,269 @@ mod tests {
         assert!(!app
             .spotlight_enriched_keys
             .contains(&item6_beyond.unique_key()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn floating_top_bar_capsule_animates_smoothly_across_tabs() {
+        let (mut app, dir) = test_app("top_bar_capsule_slide");
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let search_id = egui::Id::unique("test_global_search");
+        let anim_id = egui::Id::unique("nav_capsule_slide_state");
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+
+        let run_top_bar = |app: &mut CineVaultApp| {
+            let mut raw_input = egui::RawInput::default();
+            raw_input.screen_rect = Some(viewport);
+            let mut out = ctx.run_ui(raw_input, |ui| {
+                app.render_floating_top_bar(ui.ctx(), search_id);
+            });
+            out.textures_delta.clear();
+            ctx.data(|d| d.get_temp::<NavCapsuleAnimState>(anim_id))
+                .expect("nav capsule animation state should be stored")
+        };
+
+        // 1. Initial render on Discover (idx 0) — two passes so egui settles layout sizing
+        app.active_tab = ActiveTab::Discover;
+        app.category = MediaCategory::All;
+        let _ = run_top_bar(&mut app);
+        let discover_state = run_top_bar(&mut app);
+        assert_eq!(discover_state.target_idx, 0);
+        assert!(discover_state.started_at.is_none());
+        let discover_rect = discover_state.current_rect;
+        assert!(discover_rect.width() > 0.0 && discover_rect.height() <= 32.0);
+        assert!(discover_rect.min.x >= 0.0 && discover_rect.max.x <= viewport.width());
+        assert!(discover_rect.min.y >= 0.0 && discover_rect.max.y <= 64.0);
+
+        // 2. Switch to Movies (idx 2) -> starts 220ms animation from Discover rect
+        app.category = MediaCategory::Movies;
+        let start_movies = run_top_bar(&mut app);
+        assert_eq!(start_movies.target_idx, 2);
+        assert!(start_movies.started_at.is_some());
+        assert_eq!(start_movies.from_rect, discover_rect);
+
+        // Advance to ~110ms (mid-slide)
+        ctx.data_mut(|d| {
+            if let Some(mut s) = d.get_temp::<NavCapsuleAnimState>(anim_id) {
+                s.started_at = Some(Instant::now() - std::time::Duration::from_millis(110));
+                d.insert_temp(anim_id, s);
+            }
+        });
+        let mid_movies = run_top_bar(&mut app);
+        assert!(mid_movies.started_at.is_some());
+        assert!(mid_movies.current_rect.center().x > discover_rect.center().x);
+        assert!(mid_movies.current_rect.min.y >= 0.0 && mid_movies.current_rect.max.y <= 64.0);
+
+        // 3. Redirect mid-animation to My Library (idx 1)
+        let mid_flight_rect = mid_movies.current_rect;
+        app.active_tab = ActiveTab::Library;
+        let redirect_lib = run_top_bar(&mut app);
+        assert_eq!(redirect_lib.target_idx, 1);
+        assert!(redirect_lib.started_at.is_some());
+        assert_eq!(redirect_lib.from_rect, mid_flight_rect);
+
+        // Complete 260ms animation (>= 270ms elapsed)
+        ctx.data_mut(|d| {
+            if let Some(mut s) = d.get_temp::<NavCapsuleAnimState>(anim_id) {
+                s.started_at = Some(Instant::now() - std::time::Duration::from_millis(270));
+                d.insert_temp(anim_id, s);
+            }
+        });
+        let settled_lib = run_top_bar(&mut app);
+        assert_eq!(settled_lib.target_idx, 1);
+        assert!(settled_lib.started_at.is_none());
+        assert!(settled_lib.current_rect.center().x > discover_rect.center().x);
+        assert!(settled_lib.current_rect.max.x <= viewport.width());
+        assert!(settled_lib.current_rect.min.y >= 0.0 && settled_lib.current_rect.max.y <= 64.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn win32_minmaxinfo_clamps_borderless_maximized_bounds_to_rc_work() {
+        let zero = win32_frameless::POINT { x: 0, y: 0 };
+        let mut mmi = win32_frameless::MINMAXINFO {
+            pt_reserved: zero,
+            pt_max_size: zero,
+            pt_max_position: zero,
+            pt_min_track_size: win32_frameless::POINT { x: 1024, y: 680 },
+            pt_max_track_size: zero,
+        };
+        // Primary 1920x1080 with 48px bottom taskbar -> rcWork height = 1032
+        let rc_monitor = win32_frameless::RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let rc_work = win32_frameless::RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        win32_frameless::apply_work_area_minmax(&mut mmi, rc_monitor, rc_work);
+        assert_eq!((mmi.pt_max_position.x, mmi.pt_max_position.y), (0, 0));
+        assert_eq!((mmi.pt_max_size.x, mmi.pt_max_size.y), (1920, 1032));
+        assert_eq!(
+            (mmi.pt_max_track_size.x, mmi.pt_max_track_size.y),
+            (1920, 1032)
+        );
+        assert_eq!(
+            (mmi.pt_min_track_size.x, mmi.pt_min_track_size.y),
+            (1024, 680)
+        );
+
+        // Secondary monitor with top-docked taskbar & negative X origin
+        let rc_mon_2 = win32_frameless::RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let rc_work_2 = win32_frameless::RECT {
+            left: -1920,
+            top: 40,
+            right: 0,
+            bottom: 1080,
+        };
+        win32_frameless::apply_work_area_minmax(&mut mmi, rc_mon_2, rc_work_2);
+        assert_eq!((mmi.pt_max_position.x, mmi.pt_max_position.y), (0, 40));
+        assert_eq!((mmi.pt_max_size.x, mmi.pt_max_size.y), (1920, 1040));
+        assert_eq!(
+            (mmi.pt_max_track_size.x, mmi.pt_max_track_size.y),
+            (1920, 1040)
+        );
+    }
+
+    #[test]
+    fn directional_page_slide_transition_matches_capsule_direction_and_clips_cleanly() {
+        let (mut app, dir) = test_app("page_slide_transition_test");
+        app.discover_items = vec![sample_series("tt9200001", "Severance")];
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let search_id = egui::Id::unique("test_page_slide_search");
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+
+        let run_frame = |app: &mut CineVaultApp, events: Vec<egui::Event>| {
+            let mut panel_rect = Rect::NOTHING;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(viewport),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE.fill(theme::BG_WINDOW))
+                        .show(ui, |ui| {
+                            panel_rect = ui.max_rect();
+                            let ui_ctx = ui.ctx().clone();
+                            app.render_main_workspace(&ui_ctx, ui);
+                        });
+                    let _ = app.render_floating_top_bar(ui.ctx(), search_id);
+                },
+            );
+            let rects = collect_text_rects(&out.shapes);
+            for cs in &out.shapes {
+                if cs.clip_rect.is_finite() {
+                    assert!(
+                        cs.clip_rect.left() >= -1.0
+                            && cs.clip_rect.right() <= viewport.width() + 1.0
+                            && cs.clip_rect.top() >= -1.0
+                            && cs.clip_rect.bottom() <= viewport.height() + 1.0,
+                        "shape clip_rect overflowed viewport: {:?}",
+                        cs.clip_rect
+                    );
+                }
+            }
+            out.textures_delta.clear();
+            (rects, panel_rect)
+        };
+
+        let click_label = |app: &mut CineVaultApp, label: &str, rects: &[(String, Rect)]| {
+            let pos = rects
+                .iter()
+                .find(|(t, _)| t == label)
+                .unwrap_or_else(|| panic!("missing nav label '{label}'"))
+                .1
+                .center();
+            let _ = run_frame(app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let _ = run_frame(
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+
+        // 1. Warmup on Discover (idx 0)
+        let _ = run_frame(&mut app, vec![]);
+        let (rects0, _) = run_frame(&mut app, vec![]);
+        assert_eq!(app.current_nav_page_index(), 0);
+
+        // 2. Click Movies (idx 2) -> initiates PageSlideTransition with direction == 1.0
+        click_label(&mut app, "Movies", &rects0);
+        assert_eq!(app.current_nav_page_index(), 2);
+        {
+            let tr = app
+                .page_slide_transition
+                .as_ref()
+                .expect("Discover -> Movies should start PageSlideTransition");
+            assert_eq!((tr.from_idx, tr.to_idx), (0, 2));
+            assert!((tr.direction - 1.0).abs() < f32::EPSILON);
+        }
+
+        // Mid-transition (~130ms of 260ms) renders both pages clipped cleanly
+        if let Some(ref mut tr) = app.page_slide_transition {
+            tr.started_at = Instant::now() - std::time::Duration::from_millis(130);
+        }
+        let _ = run_frame(&mut app, vec![]);
+        assert!(app.page_slide_transition.is_some());
+
+        // Complete transition (>= 280ms) clears PageSlideTransition
+        if let Some(ref mut tr) = app.page_slide_transition {
+            tr.started_at = Instant::now() - std::time::Duration::from_millis(280);
+        }
+        let (rects2, _) = run_frame(&mut app, vec![]);
+        assert!(app.page_slide_transition.is_none());
+
+        // 3. Click My Library (idx 1) from Movies (idx 2) -> direction == -1.0
+        click_label(&mut app, "My Library (0)", &rects2);
+        assert_eq!(app.current_nav_page_index(), 1);
+        {
+            let tr = app
+                .page_slide_transition
+                .as_ref()
+                .expect("Movies -> My Library should start PageSlideTransition");
+            assert_eq!((tr.from_idx, tr.to_idx), (2, 1));
+            assert!((tr.direction - (-1.0)).abs() < f32::EPSILON);
+        }
+
+        // Mid-transition renders Library + outgoing Discover cleanly without clipping overflow
+        if let Some(ref mut tr) = app.page_slide_transition {
+            tr.started_at = Instant::now() - std::time::Duration::from_millis(130);
+        }
+        let _ = run_frame(&mut app, vec![]);
+        assert!(app.page_slide_transition.is_some());
+
+        // Complete transition clears state
+        if let Some(ref mut tr) = app.page_slide_transition {
+            tr.started_at = Instant::now() - std::time::Duration::from_millis(280);
+        }
+        let _ = run_frame(&mut app, vec![]);
+        assert!(app.page_slide_transition.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

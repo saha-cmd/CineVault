@@ -107,7 +107,7 @@ pub fn render_settings_modal(
             ui.painter().rect_filled(
                 rect,
                 CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(6, 9, 14, 200),
+                Color32::from_rgba_unmultiplied(6, 9, 14, 155),
             );
             if resp.clicked() {
                 action = Some(SettingsModalAction::Close);
@@ -115,23 +115,23 @@ pub fn render_settings_modal(
         });
 
     let modal_w = (screen.width() - 80.0).clamp(460.0, 620.0);
-    let max_modal_h = (screen.height() - 64.0).max(380.0);
+    let scroll_max_h = (screen.height() - 96.0).max(320.0);
 
     egui::Window::new("settings_modal_window")
-        .order(Order::Middle)
+        .order(Order::Foreground)
+        .interactable(true)
         .title_bar(false)
         .collapsible(false)
         .auto_sized()
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .min_width(modal_w)
         .max_width(modal_w)
-        .max_height(max_modal_h)
         .frame(
             egui::Frame::new()
                 .fill(theme::BG_PANEL)
                 .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
                 .corner_radius(CornerRadius::same(14))
-                .inner_margin(Margin::same(22)),
+                .inner_margin(Margin::same(16)),
         )
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -154,7 +154,7 @@ pub fn render_settings_modal(
 
             egui::ScrollArea::vertical()
                 .id_salt("settings_modal_scroll")
-                .max_height((max_modal_h - 140.0).max(200.0))
+                .max_height(scroll_max_h)
                 .show(ui, |ui| {
                     // Section 0: Application Updates
                     render_updates_card(
@@ -531,46 +531,45 @@ pub fn render_settings_modal(
                             }
                         });
                     });
-                });
+                    if let Some(ref err) = state.error_message {
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::Label::new(RichText::new(err).size(12.5).color(theme::TEXT_DANGER))
+                                .wrap(),
+                        );
+                    }
 
-            if let Some(ref err) = state.error_message {
-                ui.add_space(8.0);
-                ui.add(
-                    egui::Label::new(RichText::new(err).size(12.5).color(theme::TEXT_DANGER))
-                        .wrap(),
-                );
-            }
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let save_btn = egui::Button::new(
+                                RichText::new("Save Settings")
+                                    .strong()
+                                    .color(theme::PRIMARY_TEXT),
+                            )
+                            .fill(theme::PRIMARY)
+                            .min_size(vec2(124.0, 34.0));
+                            if ui.add(save_btn).clicked() {
+                                action = Some(SettingsModalAction::Save {
+                                    tmdb_api_key: state.api_key_input.clone(),
+                                    omdb_api_key: state.omdb_key_input.clone(),
+                                    region: state.selected_region.clone(),
+                                    developer_mode: state.developer_mode,
+                                    google_client_id: state.google_client_id_input.clone(),
+                                    google_client_secret: state.google_client_secret_input.clone(),
+                                    google_drive_auto_sync: state.google_drive_auto_sync,
+                                });
+                            }
 
-            ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let save_btn = egui::Button::new(
-                        RichText::new("Save Settings")
-                            .strong()
-                            .color(theme::PRIMARY_TEXT),
-                    )
-                    .fill(theme::PRIMARY)
-                    .min_size(vec2(124.0, 34.0));
-                    if ui.add(save_btn).clicked() {
-                        action = Some(SettingsModalAction::Save {
-                            tmdb_api_key: state.api_key_input.clone(),
-                            omdb_api_key: state.omdb_key_input.clone(),
-                            region: state.selected_region.clone(),
-                            developer_mode: state.developer_mode,
-                            google_client_id: state.google_client_id_input.clone(),
-                            google_client_secret: state.google_client_secret_input.clone(),
-                            google_drive_auto_sync: state.google_drive_auto_sync,
+                            if ui
+                                .add_sized(vec2(90.0, 34.0), egui::Button::new("Cancel"))
+                                .clicked()
+                            {
+                                action = Some(SettingsModalAction::Close);
+                            }
                         });
-                    }
-
-                    if ui
-                        .add_sized(vec2(90.0, 34.0), egui::Button::new("Cancel"))
-                        .clicked()
-                    {
-                        action = Some(SettingsModalAction::Close);
-                    }
+                    });
                 });
-            });
         });
 
     action
@@ -1253,6 +1252,66 @@ mod tests {
         assert!(connected_texts.iter().any(|t| t == "Connected"));
         assert!(connected_texts.iter().any(|t| t == "Sync Now"));
         assert!(connected_texts.iter().any(|t| t == "Disconnect"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_modal_renders_on_foreground_with_crisp_sections() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let dir = std::env::temp_dir().join(format!(
+            "cinevault_settings_fg_test_{}",
+            std::process::id()
+        ));
+        let cfg = AppConfig::load_from_dir(dir.clone());
+        let mut state = SettingsModalState::new(&cfg, 0, 0);
+
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 1800.0))),
+                    ..Default::default()
+                },
+                |_| {
+                    render_settings_modal(
+                        &ctx,
+                        &mut state,
+                        &cfg,
+                        &UpdateStatus::Idle,
+                        None,
+                        false,
+                    );
+                },
+            );
+            texts = collect_texts(&out.shapes);
+            out.textures_delta.clear();
+        }
+
+        let middle_layer = ctx.memory(|m| m.areas().top_layer_id(Order::Middle));
+        let foreground_layer = ctx.memory(|m| m.areas().top_layer_id(Order::Foreground));
+        assert!(
+            middle_layer.is_some(),
+            "expected backdrop dimmer to be rendered on Order::Middle"
+        );
+        assert!(
+            foreground_layer.is_some(),
+            "expected settings_modal_window to be rendered on Order::Foreground"
+        );
+
+        for heading in [
+            "Settings",
+            "Application Updates",
+            "Library Backup & Region",
+            "Google Drive Cross-Device Sync",
+            "Developer Options",
+        ] {
+            assert!(
+                texts.iter().any(|t| t == heading),
+                "expected section heading '{heading}' in {texts:?}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
