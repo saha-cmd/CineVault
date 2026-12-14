@@ -1,5 +1,7 @@
 use crate::image_cache::ImageCache;
-use crate::models::{format_timestamp, AppEvent, LibraryEntry, MediaItem, WatchStatus};
+use crate::models::{
+    format_timestamp, AppEvent, LibraryEntry, MediaItem, WatchPriority, WatchStatus,
+};
 use crate::ui::theme;
 use egui::{
     vec2, Align, Color32, CornerRadius, CursorIcon, Layout, Margin, Pos2, Rect, RichText, Sense,
@@ -52,6 +54,7 @@ pub enum PosterCardMode<'a> {
 pub enum PosterCardAction {
     OpenDetails,
     SetStatus(WatchStatus),
+    SetWatchPriority(WatchPriority),
     IncrementEpisode,
     RemoveFromLibrary,
 }
@@ -186,18 +189,134 @@ fn draw_clamped_title(
     (title_box_resp, title_label_resp)
 }
 
-const ADD_STATUS_MENU_OPTIONS: [(WatchStatus, Color32); 5] = [
-    (WatchStatus::Watching, Color32::from_rgb(0x86, 0xEF, 0xAC)),
-    (WatchStatus::Completed, Color32::from_rgb(0x5E, 0xEA, 0xD4)),
-    (WatchStatus::WatchLater, Color32::from_rgb(0x7D, 0xD3, 0xFC)),
-    (WatchStatus::OnHold, Color32::from_rgb(0xFC, 0xD3, 0x4D)),
-    (WatchStatus::Dropped, Color32::from_rgb(0xFD, 0xA4, 0xAF)),
-];
+pub(crate) fn draw_status_pill_trigger(
+    ui: &mut egui::Ui,
+    size: egui::Vec2,
+    rounding: CornerRadius,
+    status: WatchStatus,
+    font_size: f32,
+    menu_open: bool,
+) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(
+        status.as_str().to_string(),
+        egui::FontId::new(font_size, egui::FontFamily::Proportional),
+        Color32::from_rgb(0xF8, 0xFA, 0xFC),
+    );
+    let actual_w = if size.x <= 0.0 {
+        (galley.size().x + 48.0).max(124.0)
+    } else {
+        size.x
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(actual_w, size.y), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let active = resp.hovered() || menu_open;
+
+    ui.painter().rect(
+        rect,
+        rounding,
+        if active {
+            Color32::from_rgb(0x1B, 0x22, 0x30)
+        } else {
+            Color32::from_rgb(0x14, 0x19, 0x23)
+        },
+        Stroke::new(
+            1.0,
+            if menu_open {
+                theme::BORDER_HOVER
+            } else if active {
+                Color32::from_rgb(0x3B, 0x47, 0x5E)
+            } else {
+                Color32::from_rgb(0x2A, 0x33, 0x44)
+            },
+        ),
+        StrokeKind::Inside,
+    );
+
+    let dot_center = Pos2::new(rect.left() + 11.0 + 3.5, rect.center().y);
+    theme::paint_status_dot(ui.painter(), dot_center, status);
+
+    let text_x = dot_center.x + 3.5 + 7.0;
+    ui.painter().galley(
+        Pos2::new(text_x, rect.center().y - galley.size().y * 0.5),
+        galley,
+        Color32::from_rgb(0xF8, 0xFA, 0xFC),
+    );
+
+    theme::paint_dropdown_chevron(
+        ui.painter(),
+        Pos2::new(rect.right() - 11.0 - 3.5, rect.center().y),
+        Color32::from_rgb(0x9C, 0xA3, 0xAF),
+    );
+
+    resp
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusPickerChoice {
     SetStatus(WatchStatus),
+    SetWatchPriority(WatchPriority),
     RemoveFromLibrary,
+}
+
+fn watch_priority_colors(priority: WatchPriority) -> (Color32, Color32, Color32) {
+    match priority {
+        WatchPriority::WatchFirst => (
+            Color32::from_rgba_unmultiplied(22, 18, 10, 232),
+            Color32::from_rgb(0xE8, 0xB0, 0x4B),
+            Color32::from_rgb(0xFD, 0xE6, 0x8A),
+        ),
+        WatchPriority::High => (
+            Color32::from_rgba_unmultiplied(24, 18, 14, 228),
+            Color32::from_rgb(0xFB, 0x92, 0x3C),
+            Color32::from_rgb(0xFD, 0xBA, 0x74),
+        ),
+        WatchPriority::Medium => (
+            Color32::from_rgba_unmultiplied(14, 20, 30, 228),
+            Color32::from_rgb(0x60, 0xA5, 0xFA),
+            Color32::from_rgb(0x93, 0xC5, 0xFD),
+        ),
+        WatchPriority::Normal => (
+            Color32::from_rgb(0x1D, 0x24, 0x32),
+            Color32::from_rgb(0x33, 0x41, 0x55),
+            Color32::from_rgb(0xCB, 0xD5, 0xE1),
+        ),
+    }
+}
+
+fn paint_watch_priority_badge(ui: &mut egui::Ui, poster_rect: Rect, priority: WatchPriority) {
+    let Some(badge_text) = priority.badge_label() else {
+        return;
+    };
+    let (fill, stroke_col, text_col) = watch_priority_colors(priority);
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        badge_text,
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::new(10.5, egui::FontFamily::Proportional),
+            color: text_col,
+            ..Default::default()
+        },
+    );
+    let galley = ui.painter().layout_job(job);
+    let badge_w = galley.size().x + 14.0;
+    let badge_h = galley.size().y + 6.0;
+    let badge_rect = Rect::from_min_size(
+        Pos2::new(poster_rect.left() + 8.0, poster_rect.top() + 8.0),
+        vec2(badge_w, badge_h),
+    );
+    ui.painter().rect(
+        badge_rect,
+        CornerRadius::same(6),
+        fill,
+        Stroke::new(1.0, stroke_col),
+        StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        Pos2::new(badge_rect.left() + 7.0, badge_rect.top() + 3.0),
+        galley,
+        text_col,
+    );
 }
 
 /// Renders the 5-option dark frosted-glass status picker menu anchored to a status pill or `+ Add to Library` button.
@@ -209,6 +328,26 @@ pub fn render_status_picker_popup(
     expected_key: &str,
     current_status: Option<WatchStatus>,
 ) -> Option<StatusPickerChoice> {
+    render_status_picker_popup_with_priority(
+        ctx,
+        area_salt,
+        anchor_rect,
+        open_key,
+        expected_key,
+        current_status,
+        None,
+    )
+}
+
+pub fn render_status_picker_popup_with_priority(
+    ctx: &egui::Context,
+    area_salt: &str,
+    anchor_rect: Rect,
+    open_key: &mut Option<String>,
+    expected_key: &str,
+    current_status: Option<WatchStatus>,
+    current_priority: Option<WatchPriority>,
+) -> Option<StatusPickerChoice> {
     if open_key.as_deref() != Some(expected_key) {
         return None;
     }
@@ -218,10 +357,14 @@ pub fn render_status_picker_popup(
         return None;
     }
 
-    let menu_w = 164.0_f32;
-    let inner_w = 152.0_f32;
-    let menu_est_h =
-        5.0 * 28.0 + 4.0 * 2.0 + 12.0 + if current_status.is_some() { 38.0 } else { 0.0 };
+    let show_priority_section = current_status == Some(WatchStatus::WatchLater);
+    let menu_w = 176.0_f32;
+    let inner_w = 164.0_f32;
+    let menu_est_h = 5.0 * 30.0
+        + 4.0 * 2.0
+        + 12.0
+        + if show_priority_section { 126.0 } else { 0.0 }
+        + if current_status.is_some() { 38.0 } else { 0.0 };
     let screen = ctx.viewport_rect();
     let pos_x = anchor_rect
         .left()
@@ -241,54 +384,51 @@ pub fn render_status_picker_popup(
         .fixed_pos(Pos2::new(pos_x, pos_y))
         .show(ctx, |ui| {
             egui::Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(20, 25, 35, 248))
-                .stroke(Stroke::new(
-                    1.0,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 42),
-                ))
+                .fill(Color32::from_rgb(0x12, 0x16, 0x20))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(0x2A, 0x33, 0x44)))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::same(6))
                 .show(ui, |ui| {
                     ui.set_width(inner_w);
                     ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
 
-                    for (status, dot_col) in ADD_STATUS_MENU_OPTIONS {
+                    for status in WatchStatus::ALL {
                         let is_current = current_status == Some(status);
                         let (row_rect, row_resp) =
-                            ui.allocate_exact_size(vec2(inner_w, 28.0), Sense::click());
+                            ui.allocate_exact_size(vec2(inner_w, 30.0), Sense::click());
                         let row_resp = row_resp.on_hover_cursor(CursorIcon::PointingHand);
-                        if row_resp.hovered() {
-                            ui.painter().rect_filled(
+                        if is_current {
+                            ui.painter().rect(
                                 row_rect,
                                 CornerRadius::same(7),
-                                Color32::from_rgb(0x26, 0x30, 0x44),
-                            );
-                        } else if is_current {
-                            ui.painter().rect_filled(
-                                row_rect,
-                                CornerRadius::same(7),
-                                Color32::from_rgba_unmultiplied(
-                                    dot_col.r(),
-                                    dot_col.g(),
-                                    dot_col.b(),
-                                    26,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                                Stroke::new(
+                                    1.0,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 28),
                                 ),
+                                StrokeKind::Inside,
+                            );
+                        } else if row_resp.hovered() {
+                            ui.painter().rect_filled(
+                                row_rect,
+                                CornerRadius::same(7),
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 11),
                             );
                         }
-                        ui.painter().circle_filled(
-                            Pos2::new(row_rect.left() + 12.0, row_rect.center().y),
-                            3.5,
-                            dot_col,
+                        theme::paint_status_dot(
+                            ui.painter(),
+                            Pos2::new(row_rect.left() + 10.0 + 3.5, row_rect.center().y),
+                            status,
                         );
                         ui.painter().text(
-                            Pos2::new(row_rect.left() + 24.0, row_rect.center().y),
+                            Pos2::new(row_rect.left() + 25.0, row_rect.center().y),
                             egui::Align2::LEFT_CENTER,
                             status.as_str(),
-                            egui::FontId::new(12.5, egui::FontFamily::Proportional),
+                            egui::FontId::new(13.0, egui::FontFamily::Proportional),
                             if is_current {
                                 Color32::WHITE
                             } else {
-                                Color32::from_rgb(0xF1, 0xF5, 0xF9)
+                                Color32::from_rgb(0xE2, 0xE8, 0xF0)
                             },
                         );
                         if is_current {
@@ -297,11 +437,86 @@ pub fn render_status_picker_popup(
                                 egui::Align2::RIGHT_CENTER,
                                 "✓",
                                 egui::FontId::new(12.0, egui::FontFamily::Proportional),
-                                dot_col,
+                                Color32::from_rgb(0xCB, 0xD5, 0xE1),
                             );
                         }
                         if row_resp.clicked() {
                             chosen = Some(StatusPickerChoice::SetStatus(status));
+                        }
+                    }
+
+                    if show_priority_section {
+                        ui.add_space(2.0);
+                        let (div_rect, _) =
+                            ui.allocate_exact_size(vec2(inner_w, 1.0), Sense::hover());
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(div_rect.left() + 4.0, div_rect.center().y),
+                                Pos2::new(div_rect.right() - 4.0, div_rect.center().y),
+                            ],
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Watch Later Priority")
+                                .size(10.5)
+                                .strong()
+                                .color(theme::TEXT_MUTED),
+                        );
+                        let active_prio = current_priority.unwrap_or(WatchPriority::Normal);
+                        for prio in WatchPriority::ALL {
+                            let is_cur = active_prio == prio;
+                            let (_, _, prio_col) = watch_priority_colors(prio);
+                            let (row_rect, row_resp) =
+                                ui.allocate_exact_size(vec2(inner_w, 24.0), Sense::click());
+                            let row_resp = row_resp.on_hover_cursor(CursorIcon::PointingHand);
+                            if row_resp.hovered() {
+                                ui.painter().rect_filled(
+                                    row_rect,
+                                    CornerRadius::same(6),
+                                    Color32::from_rgb(0x26, 0x30, 0x44),
+                                );
+                            } else if is_cur {
+                                ui.painter().rect_filled(
+                                    row_rect,
+                                    CornerRadius::same(6),
+                                    Color32::from_rgba_unmultiplied(
+                                        prio_col.r(),
+                                        prio_col.g(),
+                                        prio_col.b(),
+                                        26,
+                                    ),
+                                );
+                            }
+                            let row_label = match prio {
+                                WatchPriority::WatchFirst => "★ Watch First",
+                                WatchPriority::High => "High",
+                                WatchPriority::Medium => "Medium",
+                                WatchPriority::Normal => "Normal",
+                            };
+                            ui.painter().text(
+                                Pos2::new(row_rect.left() + 10.0, row_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                row_label,
+                                egui::FontId::new(11.5, egui::FontFamily::Proportional),
+                                if is_cur {
+                                    prio_col
+                                } else {
+                                    Color32::from_rgb(0xE2, 0xE8, 0xF0)
+                                },
+                            );
+                            if is_cur {
+                                ui.painter().text(
+                                    Pos2::new(row_rect.right() - 10.0, row_rect.center().y),
+                                    egui::Align2::RIGHT_CENTER,
+                                    "✓",
+                                    egui::FontId::new(11.5, egui::FontFamily::Proportional),
+                                    prio_col,
+                                );
+                            }
+                            if row_resp.clicked() {
+                                chosen = Some(StatusPickerChoice::SetWatchPriority(prio));
+                            }
                         }
                     }
 
@@ -374,6 +589,33 @@ pub fn draw_discover_poster_card(
     runtime: &tokio::runtime::Runtime,
     tx: &mpsc::Sender<AppEvent>,
 ) -> Option<PosterCardAction> {
+    draw_discover_poster_card_with_priority(
+        ui,
+        id_salt,
+        card_width,
+        item,
+        saved_status,
+        WatchPriority::Normal,
+        hovered_card_id,
+        image_cache,
+        runtime,
+        tx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_discover_poster_card_with_priority(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    card_width: f32,
+    item: &MediaItem,
+    saved_status: Option<WatchStatus>,
+    saved_priority: WatchPriority,
+    hovered_card_id: &mut Option<String>,
+    image_cache: &mut ImageCache,
+    runtime: &tokio::runtime::Runtime,
+    tx: &mpsc::Sender<AppEvent>,
+) -> Option<PosterCardAction> {
     let mut action: Option<PosterCardAction> = None;
     let item_key = item.unique_key();
     let poster_h = (card_width * 1.5).round();
@@ -437,6 +679,9 @@ pub fn draw_discover_poster_card(
                 secondary_tmdb,
                 &poster_resp,
             );
+            if saved_status == Some(WatchStatus::WatchLater) {
+                paint_watch_priority_badge(ui, poster_rect, saved_priority);
+            }
             if poster_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
@@ -513,28 +758,14 @@ pub fn draw_discover_poster_card(
 
                     let pill_h = 28.0;
                     if let Some(status) = saved_status {
-                        let (fill, border, text_col) = theme::status_pill_colors(status);
-                        let pill_btn = egui::Button::new(
-                            RichText::new(status.as_str())
-                                .size(11.5)
-                                .strong()
-                                .color(text_col),
-                        )
-                        .fill(fill)
-                        .stroke(Stroke::new(
-                            1.0,
-                            if status_menu_open {
-                                theme::BORDER_HOVER
-                            } else {
-                                border
-                            },
-                        ))
-                        .corner_radius(CornerRadius::same(8))
-                        .min_size(vec2(inner_w, pill_h));
-
-                        let pill_resp = ui
-                            .add(pill_btn)
-                            .on_hover_cursor(CursorIcon::PointingHand);
+                        let pill_resp = draw_status_pill_trigger(
+                            ui,
+                            vec2(inner_w, pill_h),
+                            CornerRadius::same(8),
+                            status,
+                            11.5,
+                            status_menu_open,
+                        );
                         pill_btn_rect = Some(pill_resp.rect);
                         if pill_resp.has_focus() {
                             focus_hit = true;
@@ -595,17 +826,19 @@ pub fn draw_discover_poster_card(
     });
 
     if let Some(anchor_rect) = pill_btn_rect
-        && let Some(choice) = render_status_picker_popup(
+        && let Some(choice) = render_status_picker_popup_with_priority(
             ui.ctx(),
             &format!("poster_status_popup_{id_salt}"),
             anchor_rect,
             &mut open_status_menu,
             id_salt,
             saved_status,
+            Some(saved_priority),
         )
     {
         action = Some(match choice {
             StatusPickerChoice::SetStatus(st) => PosterCardAction::SetStatus(st),
+            StatusPickerChoice::SetWatchPriority(p) => PosterCardAction::SetWatchPriority(p),
             StatusPickerChoice::RemoveFromLibrary => PosterCardAction::RemoveFromLibrary,
         });
     }
@@ -747,6 +980,13 @@ pub fn draw_poster_card(
                     secondary_tmdb,
                     &poster_resp,
                 );
+                if entry.status == WatchStatus::WatchLater {
+                    paint_watch_priority_badge(
+                        ui,
+                        poster_rect,
+                        WatchPriority::from_i32(entry.watch_priority),
+                    );
+                }
 
                 if entry.status == WatchStatus::Watching && entry.paused_at_seconds > 0 {
                     let ep_total_secs = if entry.is_episodic() {
@@ -935,34 +1175,87 @@ pub fn draw_poster_card(
                 },
             );
 
-            let (pill_fill, pill_border, pill_fg) = theme::status_pill_colors(entry.status);
-            let status_btn = egui::Button::new(
-                RichText::new(entry.status.as_str())
-                    .size(12.0)
-                    .strong()
-                    .color(pill_fg),
-            )
-            .fill(pill_fill)
-            .stroke(Stroke::new(
-                1.0,
-                if lib_menu_open {
-                    theme::BORDER_HOVER
-                } else {
-                    pill_border
-                },
-            ))
-            .corner_radius(CornerRadius::same(8))
-            .min_size(vec2(INNER_WIDTH, 24.0));
-            let status_resp = ui
-                .add(status_btn)
-                .on_hover_cursor(CursorIcon::PointingHand);
-            lib_status_btn_rect = Some(status_resp.rect);
-            if status_resp.clicked() {
-                open_lib_menu = if lib_menu_open {
-                    None
-                } else {
-                    Some(id_salt.to_string())
+            if entry.status == WatchStatus::WatchLater {
+                let cur_prio = WatchPriority::from_i32(entry.watch_priority);
+                let (prio_fill, prio_border, prio_fg) = watch_priority_colors(cur_prio);
+                let prio_label = match cur_prio {
+                    WatchPriority::WatchFirst => "★ Watch First",
+                    WatchPriority::High => "High",
+                    WatchPriority::Medium => "Medium",
+                    WatchPriority::Normal => "Priority",
                 };
+                let prio_w = if cur_prio == WatchPriority::WatchFirst {
+                    88.0
+                } else {
+                    68.0
+                };
+                let status_w = (INNER_WIDTH - prio_w - 6.0).max(80.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                    let status_resp = draw_status_pill_trigger(
+                        ui,
+                        vec2(status_w, 24.0),
+                        CornerRadius::same(8),
+                        entry.status,
+                        11.5,
+                        lib_menu_open,
+                    );
+                    lib_status_btn_rect = Some(status_resp.rect);
+                    if status_resp.clicked() {
+                        open_lib_menu = if lib_menu_open {
+                            None
+                        } else {
+                            Some(id_salt.to_string())
+                        };
+                    }
+
+                    let prio_btn = egui::Button::new(
+                        RichText::new(prio_label)
+                            .size(11.0)
+                            .strong()
+                            .color(prio_fg),
+                    )
+                    .fill(prio_fill)
+                    .stroke(Stroke::new(
+                        1.0,
+                        if lib_menu_open {
+                            theme::BORDER_HOVER
+                        } else {
+                            prio_border
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(vec2(prio_w, 24.0));
+                    let prio_resp = ui
+                        .add(prio_btn)
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Set Watch Later priority");
+                    if prio_resp.clicked() {
+                        lib_status_btn_rect = Some(prio_resp.rect);
+                        open_lib_menu = if lib_menu_open {
+                            None
+                        } else {
+                            Some(id_salt.to_string())
+                        };
+                    }
+                });
+            } else {
+                let status_resp = draw_status_pill_trigger(
+                    ui,
+                    vec2(INNER_WIDTH, 24.0),
+                    CornerRadius::same(8),
+                    entry.status,
+                    12.0,
+                    lib_menu_open,
+                );
+                lib_status_btn_rect = Some(status_resp.rect);
+                if status_resp.clicked() {
+                    open_lib_menu = if lib_menu_open {
+                        None
+                    } else {
+                        Some(id_salt.to_string())
+                    };
+                }
             }
 
             let rm_btn = egui::Button::new(
@@ -980,17 +1273,19 @@ pub fn draw_poster_card(
     });
 
     if let Some(anchor_rect) = lib_status_btn_rect
-        && let Some(choice) = render_status_picker_popup(
+        && let Some(choice) = render_status_picker_popup_with_priority(
             ui.ctx(),
             &format!("lib_status_popup_{id_salt}"),
             anchor_rect,
             &mut open_lib_menu,
             id_salt,
             Some(entry.status),
+            Some(WatchPriority::from_i32(entry.watch_priority)),
         )
     {
         action = Some(match choice {
             StatusPickerChoice::SetStatus(st) => PosterCardAction::SetStatus(st),
+            StatusPickerChoice::SetWatchPriority(p) => PosterCardAction::SetWatchPriority(p),
             StatusPickerChoice::RemoveFromLibrary => PosterCardAction::RemoveFromLibrary,
         });
     }

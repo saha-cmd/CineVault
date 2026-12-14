@@ -1,5 +1,5 @@
 use crate::image_cache::ImageCache;
-use crate::models::{AppEvent, LibraryEntry, LibrarySort, WatchStatus};
+use crate::models::{AppEvent, LibraryEntry, LibrarySort, WatchPriority, WatchStatus};
 use crate::ui::poster_card::{
     draw_poster_card, grid_columns, PosterCardAction, PosterCardMode, SPACING,
 };
@@ -18,6 +18,12 @@ pub enum LibraryUiAction {
         tmdb_id: i64,
         media_type: String,
         status: WatchStatus,
+    },
+    SetWatchPriority {
+        imdb_id: String,
+        tmdb_id: i64,
+        media_type: String,
+        priority: WatchPriority,
     },
     IncrementEpisode {
         imdb_id: String,
@@ -216,6 +222,14 @@ pub fn render_library_view(
                                             tmdb_id: entry.tmdb_id,
                                             media_type: entry.media_type.clone(),
                                             status: st,
+                                        });
+                                    }
+                                    PosterCardAction::SetWatchPriority(p) => {
+                                        action = Some(LibraryUiAction::SetWatchPriority {
+                                            imdb_id: entry.imdb_id.clone(),
+                                            tmdb_id: entry.tmdb_id,
+                                            media_type: entry.media_type.clone(),
+                                            priority: p,
                                         });
                                     }
                                     PosterCardAction::IncrementEpisode => {

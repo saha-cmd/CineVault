@@ -14,14 +14,30 @@ mod updater;
 
 use ui::app::CineVaultApp;
 
+fn load_app_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../assets/cinevault_logo.png");
+    let img = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
 fn main() {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("CineVault")
+        .with_decorations(false)
+        .with_maximized(false)
+        .with_inner_size([1360.0, 860.0])
+        .with_min_inner_size([1024.0, 680.0]);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("CineVault")
-            .with_decorations(false)
-            .with_maximized(true)
-            .with_inner_size([1360.0, 860.0])
-            .with_min_inner_size([1024.0, 680.0]),
+        viewport,
         persist_window: false,
         ..Default::default()
     };

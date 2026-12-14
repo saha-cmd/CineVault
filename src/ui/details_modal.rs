@@ -1,7 +1,7 @@
 use crate::image_cache::ImageCache;
 use crate::models::{
     clamp_season_and_episode, format_timestamp, parse_timestamp, AppEvent, LibraryEntry,
-    MediaGenre, MediaItem, WatchProvider, WatchStatus,
+    MediaGenre, MediaItem, WatchPriority, WatchProvider, WatchStatus,
 };
 pub use crate::trailer_player::supports_inline_trailer;
 use crate::trailer_player::{
@@ -62,6 +62,7 @@ pub struct DetailsViewState {
     pub is_loading_details: bool,
     pub details_error: Option<String>,
     pub status: WatchStatus,
+    pub watch_priority: WatchPriority,
     pub personal_rating: i32,
     pub current_season: i32,
     pub current_episode: i32,
@@ -163,6 +164,11 @@ impl DetailsViewState {
                     is_loading_details: true,
                     details_error: None,
                     status: entry.status,
+                    watch_priority: if entry.status == WatchStatus::WatchLater {
+                        WatchPriority::from_i32(entry.watch_priority)
+                    } else {
+                        WatchPriority::Normal
+                    },
                     personal_rating: entry.personal_rating,
                     current_season: clamped_season,
                     current_episode: clamped_episode,
@@ -190,6 +196,7 @@ impl DetailsViewState {
                     is_loading_details: true,
                     details_error: None,
                     status: WatchStatus::WatchLater,
+                    watch_priority: WatchPriority::Normal,
                     personal_rating: 0,
                     current_season: 1,
                     current_episode: 0,
@@ -348,6 +355,11 @@ impl DetailsViewState {
             } else {
                 self.paused_at_seconds.max(0)
             },
+            watch_priority: if self.status == WatchStatus::WatchLater {
+                self.watch_priority.as_i32()
+            } else {
+                0
+            },
             date_added: self.date_added.clone(),
             date_updated: String::new(),
         }
@@ -358,6 +370,7 @@ pub enum DetailsViewAction {
     Close,
     SaveEntry(LibraryEntry),
     SavePausedTimestamp(LibraryEntry),
+    SetWatchPriority(WatchPriority),
     RemoveEntry {
         imdb_id: String,
         tmdb_id: i64,
@@ -2295,6 +2308,85 @@ fn draw_progress_stepper(
     (capsule_rect, changed)
 }
 
+fn watch_priority_pill_style(
+    priority: WatchPriority,
+    is_active: bool,
+) -> (Color32, Color32, Color32) {
+    if !is_active {
+        return (
+            Color32::from_rgb(0x1A, 0x20, 0x2C),
+            Color32::from_rgb(0x2E, 0x37, 0x48),
+            Color32::from_rgb(0x9C, 0xA3, 0xAF),
+        );
+    }
+    match priority {
+        WatchPriority::WatchFirst => (
+            Color32::from_rgba_unmultiplied(232, 176, 75, 56),
+            Color32::from_rgb(0xE8, 0xB0, 0x4B),
+            Color32::from_rgb(0xFD, 0xE6, 0x8A),
+        ),
+        WatchPriority::High => (
+            Color32::from_rgba_unmultiplied(251, 146, 60, 51),
+            Color32::from_rgb(0xFB, 0x92, 0x3C),
+            Color32::from_rgb(0xFD, 0xBA, 0x74),
+        ),
+        WatchPriority::Medium => (
+            Color32::from_rgba_unmultiplied(96, 165, 250, 51),
+            Color32::from_rgb(0x60, 0xA5, 0xFA),
+            Color32::from_rgb(0x93, 0xC5, 0xFD),
+        ),
+        WatchPriority::Normal => (
+            Color32::from_rgb(0x24, 0x2C, 0x3A),
+            Color32::from_rgb(0x3B, 0x46, 0x59),
+            Color32::from_rgb(0xE2, 0xE8, 0xF0),
+        ),
+    }
+}
+
+fn draw_watch_later_priority_row(
+    ui: &mut egui::Ui,
+    state: &mut DetailsViewState,
+    inner_w: f32,
+    action: &mut Option<DetailsViewAction>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.set_width(inner_w);
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        ui.label(
+            RichText::new("Watch Later Priority:")
+                .size(13.5)
+                .color(Color32::from_rgb(0xCB, 0xD5, 0xE1)),
+        );
+
+        for priority in WatchPriority::ALL {
+            let is_active = state.watch_priority == priority;
+            let (fill, border, text_col) = watch_priority_pill_style(priority, is_active);
+            let label = match priority {
+                WatchPriority::WatchFirst => "★ Watch First",
+                WatchPriority::High => "High",
+                WatchPriority::Medium => "Medium",
+                WatchPriority::Normal => "Normal",
+            };
+            let mut rt = RichText::new(label).size(12.5).color(text_col);
+            if is_active {
+                rt = rt.strong();
+            }
+            let btn = egui::Button::new(rt)
+                .fill(fill)
+                .stroke(Stroke::new(1.0, border))
+                .corner_radius(CornerRadius::same(8))
+                .min_size(vec2(0.0, 30.0));
+            let resp = ui.add(btn).on_hover_cursor(CursorIcon::PointingHand);
+            if resp.clicked() && state.watch_priority != priority {
+                state.watch_priority = priority;
+                if state.in_library {
+                    *action = Some(DetailsViewAction::SetWatchPriority(priority));
+                }
+            }
+        }
+    });
+}
+
 fn draw_watchlist_card(
     ui: &mut egui::Ui,
     state: &mut DetailsViewState,
@@ -2330,36 +2422,113 @@ fn draw_watchlist_card(
                     ui.set_width(inner_w);
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
 
-                    ui.scope(|ui| {
-                        ui.spacing_mut().interact_size.y = 36.0;
-                        let visuals = &mut ui.visuals_mut().widgets;
-                        visuals.inactive.weak_bg_fill = Color32::from_rgb(0x1A, 0x20, 0x2C);
-                        visuals.inactive.bg_fill = Color32::from_rgb(0x1A, 0x20, 0x2C);
-                        visuals.inactive.bg_stroke =
-                            Stroke::new(1.0, Color32::from_rgb(0x2E, 0x37, 0x48));
-                        visuals.inactive.corner_radius = CornerRadius::same(10);
-                        visuals.hovered.weak_bg_fill = Color32::from_rgb(0x1E, 0x26, 0x34);
-                        visuals.hovered.bg_fill = Color32::from_rgb(0x1E, 0x26, 0x34);
-                        visuals.hovered.bg_stroke =
-                            Stroke::new(1.0, theme::PRIMARY);
-                        visuals.hovered.corner_radius = CornerRadius::same(10);
-                        visuals.active.weak_bg_fill = Color32::from_rgb(0x1A, 0x20, 0x2C);
-                        visuals.active.bg_stroke =
-                            Stroke::new(1.0, theme::PRIMARY);
-                        visuals.active.corner_radius = CornerRadius::same(10);
-                        egui::ComboBox::from_id_salt("details_status_combo")
-                            .width(184.0)
-                            .selected_text(
-                                RichText::new(state.status.as_str())
-                                    .size(13.5)
-                                    .color(Color32::from_rgb(0xF1, 0xF5, 0xF9)),
-                            )
-                            .show_ui(ui, |ui| {
-                                for s in WatchStatus::ALL {
-                                    ui.selectable_value(&mut state.status, s, s.as_str());
+                    let dropdown_id = ui.make_persistent_id("details_watch_status_dropdown");
+                    let is_open = egui::Popup::is_id_open(ui.ctx(), dropdown_id);
+                    let (trigger_rect, trigger_resp) =
+                        ui.allocate_exact_size(vec2(176.0, 34.0), Sense::click());
+                    let trigger_resp = trigger_resp.on_hover_cursor(CursorIcon::PointingHand);
+                    let trigger_hov = trigger_resp.hovered() || is_open;
+                    ui.painter().rect(
+                        trigger_rect,
+                        CornerRadius::same(9),
+                        if trigger_hov {
+                            Color32::from_rgb(0x1B, 0x22, 0x30)
+                        } else {
+                            Color32::from_rgb(0x14, 0x19, 0x23)
+                        },
+                        Stroke::new(
+                            1.0,
+                            if trigger_hov {
+                                Color32::from_rgb(0x3B, 0x47, 0x5E)
+                            } else {
+                                Color32::from_rgb(0x2A, 0x33, 0x44)
+                            },
+                        ),
+                        StrokeKind::Inside,
+                    );
+                    let dot_center =
+                        Pos2::new(trigger_rect.left() + 12.0 + 3.5, trigger_rect.center().y);
+                    theme::paint_status_dot(ui.painter(), dot_center, state.status);
+                    ui.painter().text(
+                        Pos2::new(dot_center.x + 3.5 + 8.0, trigger_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        state.status.as_str(),
+                        egui::FontId::new(13.0, egui::FontFamily::Proportional),
+                        Color32::from_rgb(0xF8, 0xFA, 0xFC),
+                    );
+                    theme::paint_dropdown_chevron(
+                        ui.painter(),
+                        Pos2::new(trigger_rect.right() - 12.0 - 3.5, trigger_rect.center().y),
+                        Color32::from_rgb(0x9C, 0xA3, 0xAF),
+                    );
+                    if trigger_resp.clicked() {
+                        egui::Popup::toggle_id(ui.ctx(), dropdown_id);
+                    }
+
+                    egui::Popup::menu(&trigger_resp)
+                        .id(dropdown_id)
+                        .show(|ui| {
+                            ui.visuals_mut().window_fill = Color32::from_rgb(0x12, 0x16, 0x20);
+                            ui.visuals_mut().window_stroke =
+                                Stroke::new(1.0, Color32::from_rgb(0x2A, 0x33, 0x44));
+                            ui.visuals_mut().window_corner_radius = CornerRadius::same(10);
+                            let inner_w = 164.0_f32;
+                            ui.set_width(inner_w);
+                            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                            for st in WatchStatus::ALL {
+                                let is_selected = st == state.status;
+                                let (row_rect, row_resp) =
+                                    ui.allocate_exact_size(vec2(inner_w, 30.0), Sense::click());
+                                let row_resp = row_resp.on_hover_cursor(CursorIcon::PointingHand);
+                                if is_selected {
+                                    ui.painter().rect(
+                                        row_rect,
+                                        CornerRadius::same(7),
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                                        Stroke::new(
+                                            1.0,
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+                                        ),
+                                        StrokeKind::Inside,
+                                    );
+                                } else if row_resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        row_rect,
+                                        CornerRadius::same(7),
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 11),
+                                    );
                                 }
-                            });
-                    });
+                                theme::paint_status_dot(
+                                    ui.painter(),
+                                    Pos2::new(row_rect.left() + 10.0 + 3.5, row_rect.center().y),
+                                    st,
+                                );
+                                ui.painter().text(
+                                    Pos2::new(row_rect.left() + 25.0, row_rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    st.as_str(),
+                                    egui::FontId::new(13.0, egui::FontFamily::Proportional),
+                                    if is_selected {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::from_rgb(0xE2, 0xE8, 0xF0)
+                                    },
+                                );
+                                if is_selected {
+                                    ui.painter().text(
+                                        Pos2::new(row_rect.right() - 10.0, row_rect.center().y),
+                                        egui::Align2::RIGHT_CENTER,
+                                        "✓",
+                                        egui::FontId::new(12.0, egui::FontFamily::Proportional),
+                                        Color32::from_rgb(0xCB, 0xD5, 0xE1),
+                                    );
+                                }
+                                if row_resp.clicked() {
+                                    state.status = st;
+                                    ui.close();
+                                }
+                            }
+                        });
                     if state.status == WatchStatus::Completed && state.paused_at_seconds != 0 {
                         state.paused_at_seconds = 0;
                         state.timestamp_input = "00:00".to_string();
@@ -2406,6 +2575,13 @@ fn draw_watchlist_card(
                 },
             );
             ui.add_space(16.0);
+
+            if state.status == WatchStatus::WatchLater {
+                draw_watch_later_priority_row(ui, state, inner_w, &mut action);
+                ui.add_space(14.0);
+            } else {
+                state.watch_priority = WatchPriority::Normal;
+            }
 
             // Row 2 — Season / Episode Progress (episodic shows only)
             if state.item.is_episodic() {
@@ -5791,5 +5967,52 @@ mod tests {
             },
         );
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn watch_later_priority_selector_renders_only_for_watch_later_status() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let mut state = sample_details_state();
+        state.opened_at = std::time::Instant::now() - std::time::Duration::from_secs(2);
+        state.status = WatchStatus::WatchLater;
+
+        let render_and_collect = |state: &mut DetailsViewState| -> Vec<String> {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 960.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = draw_watchlist_card(ui, state, 680.0);
+                    });
+                },
+            );
+            let texts: Vec<String> = collect_text_rects(&out.shapes)
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect();
+            out.textures_delta.clear();
+            texts
+        };
+
+        let watch_later_texts = render_and_collect(&mut state);
+        assert!(
+            watch_later_texts
+                .iter()
+                .any(|t| t == "Watch Later Priority:"),
+            "expected Watch Later Priority row when status is WatchLater: {watch_later_texts:?}"
+        );
+        assert!(watch_later_texts.iter().any(|t| t == "★ Watch First"));
+
+        for other_status in [WatchStatus::Watching, WatchStatus::Completed] {
+            state.status = other_status;
+            let other_texts = render_and_collect(&mut state);
+            assert!(
+                !other_texts.iter().any(|t| t == "Watch Later Priority:"),
+                "Watch Later Priority row must be hidden for {other_status:?}"
+            );
+        }
     }
 }

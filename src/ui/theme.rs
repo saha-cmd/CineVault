@@ -333,6 +333,19 @@ pub fn paint_liquid_glass_panel(
     }
 }
 
+pub fn paint_status_dot(painter: &egui::Painter, center: egui::Pos2, status: WatchStatus) {
+    painter.circle_filled(center, 3.5, status.dot_color());
+}
+
+pub fn paint_dropdown_chevron(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+    let pts = vec![
+        center + egui::vec2(-3.5, -1.8),
+        center + egui::vec2(3.5, -1.8),
+        center + egui::vec2(0.0, 2.5),
+    ];
+    painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
 pub fn ease_out_cubic(t: f32) -> f32 {
     let clamped = t.clamp(0.0, 1.0);
     1.0 - (1.0 - clamped).powi(3)

@@ -1,7 +1,7 @@
 pub use crate::models::DeletedLibraryItem;
 use crate::models::{
     canonical_media_key, clamp_season_and_episode, infer_data_source, parse_genres_value,
-    LibraryEntry, LibrarySort, MediaCategory, MediaGenre, MediaItem, WatchStatus,
+    LibraryEntry, LibrarySort, MediaCategory, MediaGenre, MediaItem, WatchPriority, WatchStatus,
 };
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use flate2::read::GzDecoder;
@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS library (
     current_season INTEGER NOT NULL DEFAULT 1,
     current_episode INTEGER NOT NULL DEFAULT 0,
     paused_at_seconds INTEGER NOT NULL DEFAULT 0,
+    watch_priority INTEGER NOT NULL DEFAULT 0,
     date_added TEXT NOT NULL,
     date_updated TEXT NOT NULL,
     UNIQUE(tmdb_id, media_type)
@@ -80,13 +81,15 @@ const SELECT_COLUMNS: &str = "
     imdb_id, imdb_rating, genres,
     runtime, total_seasons, total_episodes, status, personal_rating,
     personal_notes, current_season, current_episode, date_added, date_updated,
-    paused_at_seconds, season_episode_counts, season_episode_runtimes
+    paused_at_seconds, season_episode_counts, season_episode_runtimes, watch_priority
 ";
 
 #[derive(Debug, Default, Clone)]
 pub struct LibraryStatusIndex {
     pub by_imdb: HashMap<String, WatchStatus>,
     pub by_tmdb: HashMap<(i64, String), WatchStatus>,
+    pub priority_by_imdb: HashMap<String, WatchPriority>,
+    pub priority_by_tmdb: HashMap<(i64, String), WatchPriority>,
 }
 
 impl LibraryStatusIndex {
@@ -103,6 +106,27 @@ impl LibraryStatusIndex {
             }
         }
         None
+    }
+
+    pub fn get_priority_for_item(&self, item: &MediaItem) -> WatchPriority {
+        if self.get_for_item(item) != Some(WatchStatus::WatchLater) {
+            return WatchPriority::Normal;
+        }
+        let imdb = item.imdb_id.trim();
+        if !imdb.is_empty() {
+            if let Some(p) = self.priority_by_imdb.get(imdb) {
+                return *p;
+            }
+        }
+        if item.tmdb_id > 0 {
+            if let Some(p) = self
+                .priority_by_tmdb
+                .get(&(item.tmdb_id, item.media_type.clone()))
+            {
+                return *p;
+            }
+        }
+        WatchPriority::Normal
     }
 
     pub fn is_completed(&self, item: &MediaItem) -> bool {
@@ -336,6 +360,10 @@ impl Database {
         }
     }
 
+    pub fn count_watching_items(&self) -> Result<usize, String> {
+        count_watching_items_on_conn(&self.conn)
+    }
+
     /// Insert or update a full `LibraryEntry` keyed on `imdb_id` (when non-empty)
     /// or `(tmdb_id, media_type)`.
     pub fn upsert_entry(&self, entry: &LibraryEntry) -> Result<LibraryEntry, String> {
@@ -435,10 +463,21 @@ impl Database {
                 clamp_episode(entry.current_episode, merged_total_episodes),
             )
         };
-        let clamped_paused = if entry.status == WatchStatus::Completed {
+        let already_watching = existing
+            .as_ref()
+            .is_some_and(|e| e.status == WatchStatus::Watching);
+        let (effective_status, redirected_to_watch_later) =
+            resolve_watching_cap_status(&self.conn, entry.status, already_watching)?;
+        let clamped_paused = if effective_status == WatchStatus::Completed || redirected_to_watch_later
+        {
             0
         } else {
             entry.paused_at_seconds.max(0)
+        };
+        let effective_priority = if effective_status == WatchStatus::WatchLater {
+            WatchPriority::from_i32(entry.watch_priority).as_i32()
+        } else {
+            0
         };
         let stored_tmdb_id = db_tmdb_id(&merged_imdb, merged_tmdb_id);
 
@@ -478,8 +517,9 @@ impl Database {
                             date_updated = ?23,
                             paused_at_seconds = ?24,
                             season_episode_counts = ?25,
-                            season_episode_runtimes = ?26
-                        WHERE id = ?27",
+                            season_episode_runtimes = ?26,
+                            watch_priority = ?27
+                        WHERE id = ?28",
                         params![
                             stored_tmdb_id,
                             entry.media_type,
@@ -498,7 +538,7 @@ impl Database {
                             entry.runtime,
                             merged_total_seasons,
                             merged_total_episodes,
-                            entry.status.as_str(),
+                            effective_status.as_str(),
                             clamped_rating,
                             entry.personal_notes,
                             clamped_season,
@@ -507,6 +547,7 @@ impl Database {
                             clamped_paused,
                             season_counts_json,
                             season_runtimes_json,
+                            effective_priority,
                             row_id,
                         ],
                     )
@@ -533,14 +574,14 @@ impl Database {
                     imdb_id, imdb_rating, genres, runtime, total_seasons, total_episodes,
                     status, personal_rating, personal_notes, current_season,
                     current_episode, date_added, date_updated, paused_at_seconds,
-                    season_episode_counts, season_episode_runtimes
+                    season_episode_counts, season_episode_runtimes, watch_priority
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6,
                     ?7, ?8, ?9, ?10, ?11,
                     ?12, ?13, ?14, ?15, ?16, ?17,
                     ?18, ?19, ?20, ?21,
                     ?22, ?23, ?24, ?25,
-                    ?26, ?27
+                    ?26, ?27, ?28
                 )",
                 params![
                     stored_tmdb_id,
@@ -560,7 +601,7 @@ impl Database {
                     entry.runtime,
                     merged_total_seasons,
                     merged_total_episodes,
-                    entry.status.as_str(),
+                    effective_status.as_str(),
                     clamped_rating,
                     entry.personal_notes,
                     clamped_season,
@@ -570,6 +611,7 @@ impl Database {
                     clamped_paused,
                     season_counts_json,
                     season_runtimes_json,
+                    effective_priority,
                 ],
             )
             .map_err(|e| format!("Failed to save library entry: {e}"))?;
@@ -601,6 +643,7 @@ impl Database {
         status: WatchStatus,
     ) -> Result<bool, String> {
         self.update_status_by_identity("", tmdb_id, media_type, status)
+            .map(|opt| opt.is_some())
     }
 
     pub fn update_status_by_identity(
@@ -609,26 +652,61 @@ impl Database {
         tmdb_id: i64,
         media_type: &str,
         status: WatchStatus,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<LibraryEntry>, String> {
         let Some(existing) = self.get_by_identity(imdb_id, tmdb_id, media_type)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(row_id) = existing.id else {
-            return Ok(false);
+            return Ok(None);
         };
+        let already_watching = existing.status == WatchStatus::Watching;
+        let (effective_status, redirected) =
+            resolve_watching_cap_status(&self.conn, status, already_watching)?;
+        let reset_paused = effective_status == WatchStatus::Completed || redirected;
         let now = utc_now_iso();
-        let affected = self
-            .conn
+        self.conn
             .execute(
                 "UPDATE library SET
                     status = ?1,
-                    paused_at_seconds = CASE WHEN ?1 = 'Completed' THEN 0 ELSE paused_at_seconds END,
+                    paused_at_seconds = CASE WHEN ?4 != 0 THEN 0 ELSE paused_at_seconds END,
+                    watch_priority = CASE WHEN ?1 = 'Watch Later' THEN watch_priority ELSE 0 END,
                     date_updated = ?2
                  WHERE id = ?3",
-                params![status.as_str(), now, row_id],
+                params![
+                    effective_status.as_str(),
+                    now,
+                    row_id,
+                    if reset_paused { 1i64 } else { 0i64 }
+                ],
             )
             .map_err(|e| format!("Failed to update status: {e}"))?;
-        Ok(affected > 0)
+        self.get_by_id(row_id)
+    }
+
+    pub fn update_watch_priority_by_identity(
+        &self,
+        imdb_id: &str,
+        tmdb_id: i64,
+        media_type: &str,
+        priority: WatchPriority,
+    ) -> Result<Option<LibraryEntry>, String> {
+        let Some(existing) = self.get_by_identity(imdb_id, tmdb_id, media_type)? else {
+            return Ok(None);
+        };
+        let Some(row_id) = existing.id else {
+            return Ok(None);
+        };
+        if existing.status != WatchStatus::WatchLater {
+            return Ok(Some(existing));
+        }
+        let now = utc_now_iso();
+        self.conn
+            .execute(
+                "UPDATE library SET watch_priority = ?1, date_updated = ?2 WHERE id = ?3",
+                params![priority.as_i32(), now, row_id],
+            )
+            .map_err(|e| format!("Failed to update watch priority: {e}"))?;
+        self.get_by_id(row_id)
     }
 
     #[allow(dead_code)]
@@ -738,6 +816,9 @@ impl Database {
     ) -> Result<Vec<LibraryEntry>, String> {
         let order_by = match sort {
             LibrarySort::DateAdded => "date_added DESC, id DESC",
+            LibrarySort::Priority => {
+                "CASE watch_priority WHEN 1 THEN 0 WHEN 2 THEN 1 WHEN 3 THEN 2 ELSE 3 END ASC, date_updated DESC, id DESC"
+            }
             LibrarySort::ImdbRating => {
                 "CASE WHEN imdb_rating > 0.0 THEN imdb_rating ELSE tmdb_rating END DESC, tmdb_rating DESC, title COLLATE NOCASE ASC"
             }
@@ -790,7 +871,7 @@ impl Database {
     pub fn status_index(&self) -> Result<LibraryStatusIndex, String> {
         let mut stmt = self
             .conn
-            .prepare("SELECT imdb_id, tmdb_id, media_type, status FROM library")
+            .prepare("SELECT imdb_id, tmdb_id, media_type, status, watch_priority FROM library")
             .map_err(|e| format!("Failed to query status index: {e}"))?;
         let rows = stmt
             .query_map([], |row| {
@@ -798,25 +879,35 @@ impl Database {
                 let tmdb_id: i64 = row.get(1)?;
                 let media_type: String = row.get(2)?;
                 let status_str: String = row.get(3)?;
+                let watch_priority: i32 = row.get(4)?;
                 Ok((
                     imdb_id,
                     tmdb_id,
                     media_type,
                     WatchStatus::from_str_lossy(&status_str),
+                    WatchPriority::from_i32(watch_priority),
                 ))
             })
             .map_err(|e| format!("Failed to map status rows: {e}"))?;
 
         let mut index = LibraryStatusIndex::default();
         for item in rows {
-            let (imdb_id, tmdb_id, media_type, status) =
+            let (imdb_id, tmdb_id, media_type, status, priority) =
                 item.map_err(|e| format!("Failed reading status row: {e}"))?;
             let imdb_trimmed = imdb_id.trim();
             if !imdb_trimmed.is_empty() {
                 index.by_imdb.insert(imdb_trimmed.to_string(), status);
+                if status == WatchStatus::WatchLater {
+                    index
+                        .priority_by_imdb
+                        .insert(imdb_trimmed.to_string(), priority);
+                }
             }
             if tmdb_id > 0 {
-                index.by_tmdb.insert((tmdb_id, media_type), status);
+                index.by_tmdb.insert((tmdb_id, media_type.clone()), status);
+                if status == WatchStatus::WatchLater {
+                    index.priority_by_tmdb.insert((tmdb_id, media_type), priority);
+                }
             }
         }
         Ok(index)
@@ -986,6 +1077,12 @@ impl Database {
                         continue;
                     }
 
+                    let (effective_status, redirected) =
+                        resolve_watching_cap_status(&tx, remote_entry.status, false)?;
+                    if redirected {
+                        remote_entry.status = effective_status;
+                        remote_entry.paused_at_seconds = 0;
+                    }
                     insert_entry_preserving_timestamps_in_tx(&tx, &remote_entry)?;
                     clear_matching_tombstones_on_conn(
                         &tx,
@@ -1005,7 +1102,14 @@ impl Database {
                 }
                 Some(local) => {
                     if should_remote_entry_win(&local, &remote_entry) {
-                        let merged = merge_remote_winner(&local, &remote_entry);
+                        let mut merged = merge_remote_winner(&local, &remote_entry);
+                        let already_watching = local.status == WatchStatus::Watching;
+                        let (effective_status, redirected) =
+                            resolve_watching_cap_status(&tx, merged.status, already_watching)?;
+                        if redirected {
+                            merged.status = effective_status;
+                            merged.paused_at_seconds = 0;
+                        }
                         if let Some(d_id) = dup_id {
                             tx.execute("DELETE FROM library WHERE id = ?1", params![d_id])
                                 .map_err(|e| format!("Failed merging duplicate sync row: {e}"))?;
@@ -1150,6 +1254,36 @@ impl Database {
                 }
             });
 
+            let already_watching = if let Some(row_id) = existing_id {
+                let existing_status: Option<String> = tx
+                    .query_row(
+                        "SELECT status FROM library WHERE id = ?1",
+                        params![row_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| format!("Failed checking existing status during import: {e}"))?;
+                existing_status
+                    .as_deref()
+                    .is_some_and(|s| WatchStatus::from_str_lossy(s) == WatchStatus::Watching)
+            } else {
+                false
+            };
+            let (effective_status, redirected) =
+                resolve_watching_cap_status(&tx, entry.status, already_watching)?;
+            entry.status = effective_status;
+            let clamped_paused = if entry.status == WatchStatus::Completed || redirected {
+                0
+            } else {
+                clamped_paused
+            };
+
+            let effective_priority = if entry.status == WatchStatus::WatchLater {
+                WatchPriority::from_i32(entry.watch_priority).as_i32()
+            } else {
+                0
+            };
+
             let stored_tmdb_id = db_tmdb_id(&entry.imdb_id, entry.tmdb_id);
 
             if let Some(row_id) = existing_id {
@@ -1180,8 +1314,9 @@ impl Database {
                         date_updated = ?23,
                         paused_at_seconds = ?24,
                         season_episode_counts = CASE WHEN ?25 != '[]' THEN ?25 ELSE season_episode_counts END,
-                        season_episode_runtimes = CASE WHEN ?26 != '[]' THEN ?26 ELSE season_episode_runtimes END
-                    WHERE id = ?27",
+                        season_episode_runtimes = CASE WHEN ?26 != '[]' THEN ?26 ELSE season_episode_runtimes END,
+                        watch_priority = ?27
+                    WHERE id = ?28",
                     params![
                         stored_tmdb_id,
                         entry.media_type,
@@ -1209,6 +1344,7 @@ impl Database {
                         clamped_paused,
                         season_counts_json,
                         season_runtimes_json,
+                        effective_priority,
                         row_id,
                     ],
                 )
@@ -1221,14 +1357,14 @@ impl Database {
                         imdb_id, imdb_rating, genres, runtime, total_seasons, total_episodes,
                         status, personal_rating, personal_notes, current_season,
                         current_episode, date_added, date_updated, paused_at_seconds,
-                        season_episode_counts, season_episode_runtimes
+                        season_episode_counts, season_episode_runtimes, watch_priority
                     ) VALUES (
                         ?1, ?2, ?3, ?4, ?5, ?6,
                         ?7, ?8, ?9, ?10, ?11,
                         ?12, ?13, ?14, ?15, ?16, ?17,
                         ?18, ?19, ?20, ?21,
                         ?22, ?23, ?24, ?25,
-                        ?26, ?27
+                        ?26, ?27, ?28
                     )",
                     params![
                         stored_tmdb_id,
@@ -1258,6 +1394,7 @@ impl Database {
                         clamped_paused,
                         season_counts_json,
                         season_runtimes_json,
+                        effective_priority,
                     ],
                 )
                 .map_err(|e| format!("Failed importing entry '{}': {e}", entry.title))?;
@@ -1649,6 +1786,18 @@ fn run_migrations(conn: &Connection) -> Result<(), String> {
         }
     }
 
+    if !existing_cols.contains("watch_priority") {
+        if let Err(e) = conn.execute(
+            "ALTER TABLE library ADD COLUMN watch_priority INTEGER NOT NULL DEFAULT 0",
+            [],
+        ) {
+            let msg = e.to_string().to_ascii_lowercase();
+            if !msg.contains("duplicate column") {
+                return Err(format!("Failed adding watch_priority column: {e}"));
+            }
+        }
+    }
+
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_library_imdb_id ON library(imdb_id)",
         [],
@@ -1759,6 +1908,32 @@ fn upsert_tombstone_on_conn(conn: &Connection, item: &DeletedLibraryItem) -> Res
     )
     .map_err(|e| format!("Failed saving tombstone: {e}"))?;
     Ok(())
+}
+
+fn count_watching_items_on_conn(conn: &Connection) -> Result<usize, String> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM library WHERE status = ?1",
+            params![WatchStatus::Watching.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("Failed to count Watching items: {e}"))?;
+    Ok(count.max(0) as usize)
+}
+
+fn resolve_watching_cap_status(
+    conn: &Connection,
+    desired: WatchStatus,
+    already_watching: bool,
+) -> Result<(WatchStatus, bool), String> {
+    if desired == WatchStatus::Watching
+        && !already_watching
+        && count_watching_items_on_conn(conn)? >= crate::models::MAX_WATCHING_ITEMS
+    {
+        Ok((WatchStatus::WatchLater, true))
+    } else {
+        Ok((desired, false))
+    }
 }
 
 fn clear_matching_tombstones_on_conn(
@@ -2044,6 +2219,11 @@ fn insert_entry_preserving_timestamps_in_tx(
     } else {
         entry.paused_at_seconds.max(0)
     };
+    let effective_priority = if entry.status == WatchStatus::WatchLater {
+        WatchPriority::from_i32(entry.watch_priority).as_i32()
+    } else {
+        0
+    };
     let stored_tmdb_id = db_tmdb_id(&entry.imdb_id, entry.tmdb_id);
 
     tx.execute(
@@ -2053,14 +2233,14 @@ fn insert_entry_preserving_timestamps_in_tx(
             imdb_id, imdb_rating, genres, runtime, total_seasons, total_episodes,
             status, personal_rating, personal_notes, current_season,
             current_episode, date_added, date_updated, paused_at_seconds,
-            season_episode_counts, season_episode_runtimes
+            season_episode_counts, season_episode_runtimes, watch_priority
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10, ?11,
             ?12, ?13, ?14, ?15, ?16, ?17,
             ?18, ?19, ?20, ?21,
             ?22, ?23, ?24, ?25,
-            ?26, ?27
+            ?26, ?27, ?28
         )",
         params![
             stored_tmdb_id,
@@ -2090,6 +2270,7 @@ fn insert_entry_preserving_timestamps_in_tx(
             clamped_paused,
             season_counts_json,
             season_runtimes_json,
+            effective_priority,
         ],
     )
     .map_err(|e| format!("Failed inserting synced entry '{}': {e}", entry.title))?;
@@ -2126,6 +2307,11 @@ fn update_entry_preserving_timestamps_in_tx(
     } else {
         entry.paused_at_seconds.max(0)
     };
+    let effective_priority = if entry.status == WatchStatus::WatchLater {
+        WatchPriority::from_i32(entry.watch_priority).as_i32()
+    } else {
+        0
+    };
     let stored_tmdb_id = db_tmdb_id(&entry.imdb_id, entry.tmdb_id);
 
     tx.execute(
@@ -2156,8 +2342,9 @@ fn update_entry_preserving_timestamps_in_tx(
             date_updated = ?24,
             paused_at_seconds = ?25,
             season_episode_counts = ?26,
-            season_episode_runtimes = ?27
-        WHERE id = ?28",
+            season_episode_runtimes = ?27,
+            watch_priority = ?28
+        WHERE id = ?29",
         params![
             stored_tmdb_id,
             entry.media_type,
@@ -2186,6 +2373,7 @@ fn update_entry_preserving_timestamps_in_tx(
             clamped_paused,
             season_counts_json,
             season_runtimes_json,
+            effective_priority,
             row_id,
         ],
     )
@@ -2343,6 +2531,7 @@ fn row_to_entry(row: &Row<'_>) -> rusqlite::Result<LibraryEntry> {
         date_added: row.get(23)?,
         date_updated: row.get(24)?,
         paused_at_seconds: row.get::<_, i32>(25).unwrap_or(0).max(0),
+        watch_priority: WatchPriority::from_i32(row.get::<_, i32>(28).unwrap_or(0)).as_i32(),
     })
 }
 
@@ -2701,6 +2890,7 @@ mod tests {
             current_season: 1,
             current_episode: 1,
             paused_at_seconds: 120,
+            watch_priority: 0,
             personal_rating: 0,
             personal_notes: String::new(),
             date_added: String::new(),
@@ -3170,5 +3360,160 @@ mod tests {
         let mut db_import_v1 = Database::open_in_memory().unwrap();
         let (imp_count, skip_count) = db_import_v1.import_json_str(v1_json).unwrap();
         assert_eq!((imp_count, skip_count), (1, 0));
+    }
+
+    #[test]
+    fn watching_limit_of_20_redirects_new_and_switched_items_to_watch_later() {
+        let mut db = Database::open_in_memory().unwrap();
+        assert_eq!(crate::models::MAX_WATCHING_ITEMS, 20);
+
+        // 1. Add 20 items to Watching
+        for i in 1..=20 {
+            let item = sample_imdb_movie(
+                &format!("tt1000{i:03}"),
+                &format!("Watching Title {i}"),
+                8.0,
+            );
+            let saved = db
+                .upsert_from_media_item(&item, WatchStatus::Watching)
+                .unwrap();
+            assert_eq!(saved.status, WatchStatus::Watching);
+        }
+        assert_eq!(db.count_watching_items().unwrap(), 20);
+
+        // 2. Adding a 21st new item as Watching redirects to WatchLater
+        let item_21 = sample_imdb_movie("tt1000021", "Watching Title 21", 8.1);
+        let saved_21 = db
+            .upsert_from_media_item(&item_21, WatchStatus::Watching)
+            .unwrap();
+        assert_eq!(saved_21.status, WatchStatus::WatchLater);
+        assert_eq!(saved_21.paused_at_seconds, 0);
+        assert_eq!(db.count_watching_items().unwrap(), 20);
+
+        // Same via upsert_entry directly
+        let mut entry_22 = sample_imdb_movie("tt1000022", "Watching Title 22", 7.9)
+            .to_library_entry(WatchStatus::Watching);
+        entry_22.paused_at_seconds = 320;
+        let saved_22 = db.upsert_entry(&entry_22).unwrap();
+        assert_eq!(saved_22.status, WatchStatus::WatchLater);
+        assert_eq!(saved_22.paused_at_seconds, 0);
+        assert_eq!(db.count_watching_items().unwrap(), 20);
+
+        // 3. Switching an existing WatchLater / OnHold item to Watching redirects to WatchLater
+        let on_hold_item = sample_imdb_movie("tt1000023", "On Hold Title", 7.5);
+        db.upsert_from_media_item(&on_hold_item, WatchStatus::OnHold)
+            .unwrap();
+        let moved = db
+            .update_status_by_identity("tt1000023", 0, "movie", WatchStatus::Watching)
+            .unwrap()
+            .expect("existing item should be returned");
+        assert_eq!(moved.status, WatchStatus::WatchLater);
+        assert_eq!(db.count_watching_items().unwrap(), 20);
+
+        // 4. Updating an existing item that is already in Watching preserves Watching
+        let mut existing_1 = db
+            .get_by_identity("tt1000001", 0, "movie")
+            .unwrap()
+            .unwrap();
+        existing_1.personal_rating = 9;
+        existing_1.personal_notes = "Rewatching finale".to_string();
+        existing_1.current_episode = 4;
+        existing_1.paused_at_seconds = 745;
+        let updated_1 = db.upsert_entry(&existing_1).unwrap();
+        assert_eq!(updated_1.status, WatchStatus::Watching);
+        assert_eq!(updated_1.personal_rating, 9);
+        assert_eq!(updated_1.personal_notes, "Rewatching finale");
+        assert_eq!(updated_1.current_episode, 4);
+        assert_eq!(updated_1.paused_at_seconds, 745);
+        assert_eq!(db.count_watching_items().unwrap(), 20);
+
+        // 5. Importing JSON with Watching item when already at 20 redirects to WatchLater
+        let import_json = r#"{
+            "items": [
+                {
+                    "imdb_id": "tt1000024",
+                    "tmdb_id": 0,
+                    "media_type": "movie",
+                    "is_anime": false,
+                    "title": "Imported Overflow",
+                    "status": "Watching",
+                    "paused_at_seconds": 120
+                }
+            ]
+        }"#;
+        let (imported, skipped) = db.import_json_str(import_json).unwrap();
+        assert_eq!((imported, skipped), (1, 0));
+        let imported_entry = db
+            .get_by_identity("tt1000024", 0, "movie")
+            .unwrap()
+            .unwrap();
+        assert_eq!(imported_entry.status, WatchStatus::WatchLater);
+        assert_eq!(imported_entry.paused_at_seconds, 0);
+        assert_eq!(db.count_watching_items().unwrap(), 20);
+    }
+
+    #[test]
+    fn watch_later_priority_persists_sorts_round_trips_and_resets_on_status_change() {
+        let db = Database::open_in_memory().unwrap();
+
+        let item_norm = sample_imdb_movie("tt2000001", "Normal Movie", 7.0);
+        let item_med = sample_imdb_movie("tt2000002", "Medium Movie", 7.5);
+        let item_high = sample_imdb_movie("tt2000003", "High Movie", 8.0);
+        let item_first = sample_imdb_movie("tt2000004", "First Movie", 8.5);
+
+        for item in [&item_norm, &item_med, &item_high, &item_first] {
+            db.upsert_from_media_item(item, WatchStatus::WatchLater)
+                .unwrap();
+        }
+
+        db.update_watch_priority_by_identity("tt2000002", 0, "movie", WatchPriority::Medium)
+            .unwrap();
+        db.update_watch_priority_by_identity("tt2000003", 0, "movie", WatchPriority::High)
+            .unwrap();
+        db.update_watch_priority_by_identity("tt2000004", 0, "movie", WatchPriority::WatchFirst)
+            .unwrap();
+
+        let sorted = db
+            .list_entries(Some(WatchStatus::WatchLater), "", LibrarySort::Priority)
+            .unwrap();
+        let titles: Vec<&str> = sorted.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec!["First Movie", "High Movie", "Medium Movie", "Normal Movie"]
+        );
+
+        // Status index reflects Watch Later priority
+        let idx = db.status_index().unwrap();
+        assert_eq!(idx.get_priority_for_item(&item_first), WatchPriority::WatchFirst);
+        assert_eq!(idx.get_priority_for_item(&item_high), WatchPriority::High);
+        assert_eq!(idx.get_priority_for_item(&item_med), WatchPriority::Medium);
+        assert_eq!(idx.get_priority_for_item(&item_norm), WatchPriority::Normal);
+
+        // Export & import JSON preserves watch_priority
+        let (_, json_str) = db.export_v2_json_string().unwrap();
+        let mut db_imported = Database::open_in_memory().unwrap();
+        let (imp, skip) = db_imported.import_json_str(&json_str).unwrap();
+        assert_eq!((imp, skip), (4, 0));
+        let imported_first = db_imported
+            .get_by_identity("tt2000004", 0, "movie")
+            .unwrap()
+            .unwrap();
+        assert_eq!(imported_first.watch_priority, WatchPriority::WatchFirst.as_i32());
+
+        // Moving from WatchLater -> Watching automatically resets watch_priority to 0
+        let moved_watching = db
+            .update_status_by_identity("tt2000004", 0, "movie", WatchStatus::Watching)
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved_watching.status, WatchStatus::Watching);
+        assert_eq!(moved_watching.watch_priority, 0);
+
+        // Moving from WatchLater -> Completed via upsert_entry resets watch_priority to 0
+        let mut high_entry = db.get_by_identity("tt2000003", 0, "movie").unwrap().unwrap();
+        assert_eq!(high_entry.watch_priority, WatchPriority::High.as_i32());
+        high_entry.status = WatchStatus::Completed;
+        let completed = db.upsert_entry(&high_entry).unwrap();
+        assert_eq!(completed.status, WatchStatus::Completed);
+        assert_eq!(completed.watch_priority, 0);
     }
 }

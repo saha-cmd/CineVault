@@ -1,7 +1,59 @@
 use egui::epaint::PathShape;
 use egui::{vec2, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke};
 use std::f32::consts::TAU;
+use std::sync::OnceLock;
 use std::time::Duration;
+
+static LOGO_COLOR_IMAGE: OnceLock<Option<egui::ColorImage>> = OnceLock::new();
+
+pub(crate) fn cinevault_logo_color_image() -> Option<&'static egui::ColorImage> {
+    LOGO_COLOR_IMAGE
+        .get_or_init(|| {
+            let bytes = include_bytes!("../../assets/cinevault_logo.png");
+            let img = image::load_from_memory(bytes).ok()?.into_rgba8();
+            let size = [img.width() as usize, img.height() as usize];
+            Some(egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
+        })
+        .as_ref()
+}
+
+pub(crate) fn cinevault_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let id = egui::Id::unique("cinevault_brand_logo_tex");
+    if let Some(existing) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return Some(existing);
+    }
+    let color_img = cinevault_logo_color_image()?;
+    let tex = ctx.load_texture(
+        "cinevault_brand_logo",
+        color_img.clone(),
+        egui::TextureOptions::LINEAR,
+    );
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    Some(tex)
+}
+
+pub(crate) fn paint_fallback_logo_emblem(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    alpha: f32,
+) {
+    let gold = rgba(0xE8, 0xB0, 0x4B, alpha);
+    let gold_hi = rgba(0xFD, 0xE6, 0x8A, alpha * 0.95);
+    painter.circle_filled(center, radius, rgba(0x08, 0x0A, 0x0F, alpha));
+    painter.circle_stroke(center, radius * 0.94, Stroke::new((radius * 0.12).max(1.2), gold));
+    painter.circle_stroke(center, radius * 0.42, Stroke::new((radius * 0.08).max(1.0), gold));
+    let tri = vec![
+        center + vec2(-radius * 0.14, -radius * 0.22),
+        center + vec2(radius * 0.24, 0.0),
+        center + vec2(-radius * 0.14, radius * 0.22),
+    ];
+    painter.add(Shape::Path(PathShape::convex_polygon(
+        tri,
+        gold,
+        Stroke::new(0.8, gold_hi),
+    )));
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct BootConfig {
@@ -353,29 +405,25 @@ pub fn render_boot_splash(ctx: &egui::Context, frame: &BootFrame, cfg: &BootConf
                 );
             }
 
-            // Phase 3 — Glowing Core (play-triangle inside Noir Gold halo)
+            // Phase 3 — Glowing Core (circular Noir Gold film-reel & play-triangle emblem)
             if frame.core_opacity > 0.001 {
                 let core_a = frame.core_opacity * splash_a;
                 let core_s = frame.core_scale * scale;
 
-                painter.circle_filled(center, 21.0 * core_s, rgba(gr, gg, gb, core_a * 0.16));
-                painter.circle_stroke(
-                    center,
-                    18.5 * core_s,
-                    Stroke::new(1.4, rgba(gr, gg, gb, core_a * 0.85)),
-                );
-
-                // Optically centered cinema play-triangle
-                let tri = vec![
-                    center + vec2(-6.5 * core_s, -9.0 * core_s),
-                    center + vec2(10.5 * core_s, 0.0),
-                    center + vec2(-6.5 * core_s, 9.0 * core_s),
-                ];
-                painter.add(Shape::Path(PathShape::convex_polygon(
-                    tri,
-                    rgba(gr, gg, gb, core_a * 0.96),
-                    Stroke::new(1.0, rgba(255, 244, 214, core_a * 0.85)),
-                )));
+                painter.circle_filled(center, 46.0 * core_s, rgba(gr, gg, gb, core_a * 0.14));
+                let emblem_size = 86.0 * core_s;
+                let emblem_rect = Rect::from_center_size(center, vec2(emblem_size, emblem_size));
+                if let Some(tex) = cinevault_logo_texture(ctx) {
+                    let tint_a = (core_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                    painter.image(
+                        tex.id(),
+                        emblem_rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::from_white_alpha(tint_a),
+                    );
+                } else {
+                    paint_fallback_logo_emblem(&painter, center, emblem_size * 0.5, core_a);
+                }
             }
 
             // Phase 4 — Wordmark Lockup ("CINEVAULT") with animated letter spacing

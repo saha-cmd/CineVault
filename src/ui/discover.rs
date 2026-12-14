@@ -1,11 +1,12 @@
 use crate::db::LibraryStatusIndex;
 use crate::image_cache::ImageCache;
 use crate::models::{
-    format_timestamp, AppEvent, LibraryEntry, MediaCategory, MediaGenre, MediaItem, WatchStatus,
+    format_timestamp, AppEvent, LibraryEntry, MediaCategory, MediaGenre, MediaItem,
+    WatchPriority, WatchStatus,
 };
 use crate::ui::poster_card::{
-    discover_grid_layout, draw_discover_poster_card, render_status_picker_popup,
-    PosterCardAction, StatusPickerChoice, TRENDING_SPACING,
+    discover_grid_layout, draw_discover_poster_card_with_priority, draw_status_pill_trigger,
+    render_status_picker_popup, PosterCardAction, StatusPickerChoice, TRENDING_SPACING,
 };
 use crate::ui::theme;
 use egui::{
@@ -27,6 +28,7 @@ pub enum DiscoverUiAction {
     SwitchToLibrary,
     OpenDetails(MediaItem),
     SetStatus(MediaItem, WatchStatus),
+    SetWatchPriority(MediaItem, WatchPriority),
     RemoveFromLibrary(MediaItem),
     IncrementEpisode {
         imdb_id: String,
@@ -239,13 +241,16 @@ pub fn render_discover_view(
                                     for &item in &visible_items {
                                         let saved_status =
                                             state.library_statuses.get_for_item(item);
+                                        let saved_priority =
+                                            state.library_statuses.get_priority_for_item(item);
                                         let salt = format!("disc_{}", item.unique_key());
-                                        if let Some(card_act) = draw_discover_poster_card(
+                                        if let Some(card_act) = draw_discover_poster_card_with_priority(
                                             ui,
                                             &salt,
                                             card_w,
                                             item,
                                             saved_status,
+                                            saved_priority,
                                             state.hovered_card_id,
                                             image_cache,
                                             runtime,
@@ -266,13 +271,16 @@ pub fn render_discover_view(
                                     for &item in chunk {
                                         let saved_status =
                                             state.library_statuses.get_for_item(item);
+                                        let saved_priority =
+                                            state.library_statuses.get_priority_for_item(item);
                                         let salt = format!("disc_{}", item.unique_key());
-                                        if let Some(card_act) = draw_discover_poster_card(
+                                        if let Some(card_act) = draw_discover_poster_card_with_priority(
                                             ui,
                                             &salt,
                                             card_w,
                                             item,
                                             saved_status,
+                                            saved_priority,
                                             state.hovered_card_id,
                                             image_cache,
                                             runtime,
@@ -375,6 +383,9 @@ fn map_card_action(
         }
         PosterCardAction::SetStatus(st) => {
             *action = Some(DiscoverUiAction::SetStatus(item.clone(), st));
+        }
+        PosterCardAction::SetWatchPriority(p) => {
+            *action = Some(DiscoverUiAction::SetWatchPriority(item.clone(), p));
         }
         PosterCardAction::RemoveFromLibrary => {
             *action = Some(DiscoverUiAction::RemoveFromLibrary(item.clone()));
@@ -1025,36 +1036,14 @@ fn render_stacked_hero_deck(
             let hero_menu_open = open_hero_menu.as_deref() == Some(hero_item_key.as_str());
 
             let hero_status_anchor = if let Some(status) = saved_status {
-                let (pill_bg, pill_border, pill_fg) = theme::status_pill_colors(status);
-                let status_btn = egui::Button::new(
-                    RichText::new(format!("✓ {}", status.as_str()))
-                        .size(13.5)
-                        .strong()
-                        .color(pill_fg),
-                )
-                .fill(pill_bg)
-                .stroke(Stroke::new(
-                    1.0,
-                    if hero_menu_open {
-                        theme::GOLD_BORDER_SUBTLE
-                    } else {
-                        pill_border
-                    },
-                ))
-                .corner_radius(CornerRadius::same(19))
-                .min_size(vec2(0.0, 38.0));
-
-                let status_resp = ui
-                    .add(status_btn)
-                    .on_hover_cursor(CursorIcon::PointingHand);
-                if status_resp.hovered() || hero_menu_open {
-                    ui.painter().rect_stroke(
-                        status_resp.rect,
-                        CornerRadius::same(19),
-                        Stroke::new(1.0, theme::GOLD_BORDER_SUBTLE),
-                        egui::StrokeKind::Inside,
-                    );
-                }
+                let status_resp = draw_status_pill_trigger(
+                    ui,
+                    vec2(0.0, 38.0),
+                    CornerRadius::same(19),
+                    status,
+                    13.5,
+                    hero_menu_open,
+                );
                 if status_resp.clicked() {
                     open_hero_menu = if hero_menu_open {
                         None
@@ -1118,6 +1107,9 @@ fn render_stacked_hero_deck(
                 action = Some(match choice {
                     StatusPickerChoice::SetStatus(chosen_status) => {
                         DiscoverUiAction::SetStatus(item.clone(), chosen_status)
+                    }
+                    StatusPickerChoice::SetWatchPriority(p) => {
+                        DiscoverUiAction::SetWatchPriority(item.clone(), p)
                     }
                     StatusPickerChoice::RemoveFromLibrary => {
                         DiscoverUiAction::RemoveFromLibrary(item.clone())
@@ -2010,7 +2002,7 @@ mod tests {
         assert!(rendered_texts.iter().any(|t| t == "Dune: Part Two"));
         assert!(rendered_texts.iter().any(|t| t.contains("#1 TRENDING")));
         assert!(rendered_texts.iter().any(|t| t == "▶  View Details"));
-        assert!(rendered_texts.iter().any(|t| t == "✓ Watching"));
+        assert!(rendered_texts.iter().any(|t| t == "Watching"));
         // No Refresh button on Trending This Week header
         assert!(!rendered_texts.iter().any(|t| t.contains("Refresh")));
         // Trending grid items visible

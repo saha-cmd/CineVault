@@ -159,11 +159,75 @@ pub struct CineVaultApp {
     drive_sync_error: Option<String>,
 }
 
+fn paint_cinevault_brand_lockup(
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    font_size: f32,
+) -> egui::Response {
+    let logo_size = 26.0_f32;
+    let gap = 8.0_f32;
+
+    let mut brand_job = egui::text::LayoutJob::default();
+    brand_job.append(
+        "Cine",
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::new(font_size, egui::FontFamily::Proportional),
+            color: theme::TEXT_PRIMARY,
+            ..Default::default()
+        },
+    );
+    brand_job.append(
+        "Vault",
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::new(font_size, egui::FontFamily::Proportional),
+            color: theme::PRIMARY,
+            ..Default::default()
+        },
+    );
+    let galley = ui.painter().layout_job(brand_job);
+
+    let total_w = logo_size + gap + galley.size().x;
+    let total_h = logo_size.max(galley.size().y);
+    let (lockup_rect, resp) = ui.allocate_exact_size(vec2(total_w, total_h), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+
+    let logo_rect = Rect::from_min_size(
+        Pos2::new(lockup_rect.left(), lockup_rect.center().y - logo_size * 0.5),
+        vec2(logo_size, logo_size),
+    );
+    if let Some(tex) = boot_splash::cinevault_logo_texture(ctx) {
+        ui.painter().image(
+            tex.id(),
+            logo_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        boot_splash::paint_fallback_logo_emblem(
+            ui.painter(),
+            logo_rect.center(),
+            logo_size * 0.5,
+            1.0,
+        );
+    }
+
+    let text_pos = Pos2::new(
+        logo_rect.right() + gap,
+        lockup_rect.center().y - galley.size().y * 0.5,
+    );
+    ui.painter().galley(text_pos, galley, Color32::WHITE);
+
+    resp
+}
+
 impl CineVaultApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         theme::apply_theme(&cc.egui_ctx);
+        win32_frameless::register_hwnd_and_install(cc);
 
         let config = AppConfig::load();
         let (tx, rx) = mpsc::channel();
@@ -1087,14 +1151,30 @@ impl CineVaultApp {
         if let Some(ref db) = self.db {
             let already_saved = self.library_status_index.get_for_item(item).is_some();
             match db.upsert_from_media_item(item, status) {
-                Ok(_) => {
+                Ok(saved) => {
                     self.refresh_library();
                     self.maybe_auto_top_up_discover(ctx);
                     self.schedule_google_drive_sync(ctx);
-                    let msg = if already_saved {
-                        format!("Updated '{}' to {}", item.title, status.as_str())
+                    let msg = if status == WatchStatus::Watching
+                        && saved.status == WatchStatus::WatchLater
+                    {
+                        if already_saved {
+                            format!(
+                                "Watching limit ({}) reached — moved '{}' to Watch Later",
+                                crate::models::MAX_WATCHING_ITEMS,
+                                item.title
+                            )
+                        } else {
+                            format!(
+                                "Watching limit ({}) reached — added '{}' to Watch Later",
+                                crate::models::MAX_WATCHING_ITEMS,
+                                item.title
+                            )
+                        }
+                    } else if already_saved {
+                        format!("Updated '{}' to {}", item.title, saved.status.as_str())
                     } else {
-                        format!("Added '{}' as {}", item.title, status.as_str())
+                        format!("Added '{}' as {}", item.title, saved.status.as_str())
                     };
                     self.set_toast(msg, false);
                 }
@@ -1255,32 +1335,7 @@ impl CineVaultApp {
     }
 
     fn render_brand_wordmark(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) -> egui::Response {
-        let mut brand_job = egui::text::LayoutJob::default();
-        brand_job.append(
-            "Cine",
-            0.0,
-            egui::TextFormat {
-                font_id: egui::FontId::new(22.0, egui::FontFamily::Proportional),
-                color: theme::TEXT_PRIMARY,
-                ..Default::default()
-            },
-        );
-        brand_job.append(
-            "Vault",
-            0.0,
-            egui::TextFormat {
-                font_id: egui::FontId::new(22.0, egui::FontFamily::Proportional),
-                color: theme::PRIMARY,
-                ..Default::default()
-            },
-        );
-        let brand_resp = ui
-            .add(
-                egui::Label::new(brand_job)
-                    .selectable(false)
-                    .sense(Sense::click()),
-            )
-            .on_hover_cursor(CursorIcon::PointingHand);
+        let brand_resp = paint_cinevault_brand_lockup(ctx, ui, 22.0);
         if brand_resp.clicked() {
             self.close_active_details();
             self.select_discover_category(ctx, MediaCategory::All);
@@ -1549,8 +1604,8 @@ impl CineVaultApp {
         let screen = ctx.viewport_rect();
         let narrow = screen.width() < 1180.0;
         let pad_x = if narrow { 16.0_f32 } else { 26.0_f32 };
-        let search_w = if narrow { 142.0_f32 } else { 182.0_f32 };
-        let brand_gap = if narrow { 12.0_f32 } else { 18.0_f32 };
+        let search_w = if narrow { 184.0_f32 } else { 280.0_f32 };
+        let brand_gap = if narrow { 10.0_f32 } else { 18.0_f32 };
         let nav_capsule_pad_x = if narrow { 9_i8 } else { 12_i8 };
         let pill_pad_x = if narrow { 10_i8 } else { 14_i8 };
         let nav_pill_gap = if narrow { 4.0_f32 } else { 6.0_f32 };
@@ -1578,7 +1633,7 @@ impl CineVaultApp {
                         ui.set_width(inner_w);
                         ui.set_height(44.0);
 
-                        ui.horizontal(|ui| {
+                        ui.horizontal_centered(|ui| {
                             ui.set_width(inner_w);
                             ui.set_height(44.0);
                             ui.spacing_mut().item_spacing = vec2(brand_gap, 0.0);
@@ -1599,7 +1654,6 @@ impl CineVaultApp {
                                 ui.set_height(44.0);
                                 ui.spacing_mut().item_spacing = vec2(nav_pill_gap, 0.0);
 
-                                let lib_label = format!("My Library ({})", self.library_total_count);
                                 let nav_items: [(&str, bool, Option<MediaCategory>); 5] = [
                                     (
                                         "Discover",
@@ -1607,7 +1661,7 @@ impl CineVaultApp {
                                             && self.category == MediaCategory::All,
                                         Some(MediaCategory::All),
                                     ),
-                                    (&lib_label, self.active_tab == ActiveTab::Library, None),
+                                    ("My Library", self.active_tab == ActiveTab::Library, None),
                                     (
                                         "Movies",
                                         self.active_tab == ActiveTab::Discover
@@ -1798,6 +1852,7 @@ impl CineVaultApp {
 
                             // 3. Right-Aligned Liquid Glass Utility & Window Cluster
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.set_height(44.0);
                                 ui.spacing_mut().item_spacing = vec2(right_gap, 0.0);
 
                                 // Window Controls (far right)
@@ -1839,93 +1894,6 @@ impl CineVaultApp {
                                     self.autocomplete_visible = false;
                                     self.genres_popover_open = false;
                                     self.open_settings_modal();
-                                }
-
-                                // Backup / Data Transfer Icon Button (38x38, radius 11)
-                                let data_popup_id = egui::Id::unique("header_data_backup_menu");
-                                let data_popup_open = egui::Popup::is_id_open(ctx, data_popup_id);
-                                let (data_rect, data_resp) =
-                                    ui.allocate_exact_size(vec2(38.0, 38.0), Sense::click());
-                                occupied_rects.push(data_rect);
-                                theme::paint_liquid_glass_panel(
-                                    ui.painter(),
-                                    data_rect,
-                                    CornerRadius::same(11),
-                                    data_resp.hovered(),
-                                    data_popup_open,
-                                );
-                                let dc = data_rect.center();
-                                let icon_stroke = Stroke::new(1.5, Color32::WHITE);
-                                ui.painter().line_segment(
-                                    [Pos2::new(dc.x - 7.0, dc.y - 4.0), Pos2::new(dc.x + 7.0, dc.y - 4.0)],
-                                    icon_stroke,
-                                );
-                                ui.painter().circle_filled(
-                                    Pos2::new(dc.x - 2.5, dc.y - 4.0),
-                                    2.2,
-                                    Color32::WHITE,
-                                );
-                                ui.painter().line_segment(
-                                    [Pos2::new(dc.x - 7.0, dc.y + 4.0), Pos2::new(dc.x + 7.0, dc.y + 4.0)],
-                                    icon_stroke,
-                                );
-                                ui.painter().circle_filled(
-                                    Pos2::new(dc.x + 2.5, dc.y + 4.0),
-                                    2.2,
-                                    Color32::WHITE,
-                                );
-                                let data_resp = data_resp
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text("Backup (Export / Import JSON)");
-                                if data_resp.clicked() {
-                                    self.genres_popover_open = false;
-                                    self.autocomplete_visible = false;
-                                    egui::Popup::toggle_id(ctx, data_popup_id);
-                                }
-                                let mut trigger_export = false;
-                                let mut trigger_import = false;
-                                let mut trigger_drive_sync = false;
-                                egui::Popup::menu(&data_resp)
-                                    .id(data_popup_id)
-                                    .show(|ui| {
-                                        ui.visuals_mut().window_fill =
-                                            Color32::from_rgba_unmultiplied(16, 20, 28, 232);
-                                        ui.visuals_mut().window_stroke =
-                                            Stroke::new(1.0, theme::FROST_GLASS_STROKE);
-                                        ui.set_min_width(175.0);
-                                        if ui.button("Export JSON").clicked() {
-                                            trigger_export = true;
-                                        }
-                                        if ui.button("Import JSON").clicked() {
-                                            trigger_import = true;
-                                        }
-                                        ui.separator();
-                                        if ui.button("Sync Google Drive Now").clicked() {
-                                            trigger_drive_sync = true;
-                                        }
-                                    });
-                                if trigger_export {
-                                    if let Some(ref mut details) = self.active_details {
-                                        details.close_trailer();
-                                    }
-                                    self.trigger_export_json();
-                                }
-                                if trigger_import {
-                                    if let Some(ref mut details) = self.active_details {
-                                        details.close_trailer();
-                                    }
-                                    self.trigger_import_json(ctx);
-                                }
-                                if trigger_drive_sync {
-                                    if self.drive_connected {
-                                        self.start_google_drive_sync(ctx, true);
-                                    } else {
-                                        self.set_toast(
-                                            "Connect Google Drive in Settings first.",
-                                            true,
-                                        );
-                                        self.open_settings_modal();
-                                    }
                                 }
 
                                 // Filter Funnel Icon Button (38x38, radius 11)
@@ -1974,8 +1942,11 @@ impl CineVaultApp {
                                 }
 
                                 // Search Pill (height 38.0, radius 19)
-                                let (pill_rect, _) =
-                                    ui.allocate_exact_size(vec2(search_w, 38.0), Sense::hover());
+                                let (pill_rect, pill_resp) =
+                                    ui.allocate_exact_size(vec2(search_w, 38.0), Sense::click());
+                                if pill_resp.clicked() {
+                                    ctx.memory_mut(|m| m.request_focus(search_id));
+                                }
                                 search_box_rect = Some(pill_rect);
                                 occupied_rects.push(pill_rect);
                                 let search_focused = ctx.memory(|m| m.has_focus(search_id));
@@ -1993,15 +1964,15 @@ impl CineVaultApp {
                                 );
 
                                 let pill_inner = Rect::from_min_max(
-                                    Pos2::new(pill_rect.left() + 12.0, pill_rect.top() + 4.0),
-                                    Pos2::new(pill_rect.right() - 9.0, pill_rect.bottom() - 4.0),
+                                    Pos2::new(pill_rect.left() + 14.0, pill_rect.top()),
+                                    Pos2::new(pill_rect.right() - 10.0, pill_rect.bottom()),
                                 );
                                 let mut pill_ui = ui.new_child(
                                     egui::UiBuilder::new()
                                         .max_rect(pill_inner)
                                         .layout(Layout::left_to_right(Align::Center)),
                                 );
-                                pill_ui.spacing_mut().item_spacing = vec2(7.0, 0.0);
+                                pill_ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
                                 {
                                     let w = &mut pill_ui.visuals_mut().widgets;
                                     w.inactive.bg_fill = Color32::TRANSPARENT;
@@ -2017,24 +1988,32 @@ impl CineVaultApp {
 
                                 // Search icon
                                 let (icon_r, _) =
-                                    pill_ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
-                                let ic = icon_r.center() - vec2(1.0, 1.0);
+                                    pill_ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                                let ic = icon_r.center() - vec2(1.2, 1.2);
                                 pill_ui.painter().circle_stroke(
                                     ic,
-                                    4.2,
-                                    Stroke::new(1.3, theme::TEXT_NAV_INACTIVE),
+                                    4.5,
+                                    Stroke::new(1.4, theme::TEXT_NAV_INACTIVE),
                                 );
                                 pill_ui.painter().line_segment(
-                                    [ic + vec2(3.0, 3.0), ic + vec2(6.0, 6.0)],
-                                    Stroke::new(1.3, theme::TEXT_NAV_INACTIVE),
+                                    [ic + vec2(3.2, 3.2), ic + vec2(6.2, 6.2)],
+                                    Stroke::new(1.4, theme::TEXT_NAV_INACTIVE),
                                 );
 
-                                let edit_w = (pill_inner.width() - 72.0).max(40.0);
+                                let right_badge_w = if self.search_input.is_empty() {
+                                    46.0
+                                } else {
+                                    22.0
+                                };
+                                let edit_w =
+                                    (pill_inner.width() - 14.0 - 8.0 - right_badge_w - 8.0)
+                                        .max(60.0);
                                 let search_resp = pill_ui.add(
                                     egui::TextEdit::singleline(&mut self.search_input)
                                         .id(search_id)
                                         .frame(egui::Frame::NONE)
                                         .background_color(Color32::TRANSPARENT)
+                                        .align(egui::Align2::LEFT_CENTER)
                                         .desired_width(edit_w)
                                         .hint_text(
                                             RichText::new("Search")
@@ -2050,7 +2029,7 @@ impl CineVaultApp {
                                         .fill(theme::KEYCAP_FILL)
                                         .stroke(Stroke::new(1.0, theme::FROST_GLASS_STROKE))
                                         .corner_radius(CornerRadius::same(6))
-                                        .inner_margin(Margin::symmetric(5, 2))
+                                        .inner_margin(Margin::symmetric(6, 2))
                                         .show(&mut pill_ui, |ui| {
                                             ui.label(
                                                 RichText::new("Ctrl+K")
@@ -2458,15 +2437,27 @@ impl CineVaultApp {
 #[cfg(target_os = "windows")]
 mod win32_frameless {
     use std::ffi::{c_char, c_void};
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::OnceLock;
+    use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     const GWL_STYLE: i32 = -16;
     const GWLP_WNDPROC: i32 = -4;
+    const WS_THICKFRAME: isize = 0x0004_0000;
     const WS_CAPTION: isize = 0x00C0_0000;
     const WS_MAXIMIZEBOX: isize = 0x0001_0000;
     const WS_MINIMIZEBOX: isize = 0x0002_0000;
     const WS_SYSMENU: isize = 0x0008_0000;
+    const WM_SIZE: u32 = 0x0005;
+    const WM_ACTIVATE: u32 = 0x0006;
     const WM_GETMINMAXINFO: u32 = 0x0024;
+    const WM_WINDOWPOSCHANGING: u32 = 0x0046;
+    const WM_STYLECHANGING: u32 = 0x007C;
+    const WM_SETICON: u32 = 0x0080;
+    const WM_NCCALCSIZE: u32 = 0x0083;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+    const SIZE_MAXIMIZED: usize = 2;
     const MONITOR_DEFAULTTONEAREST: u32 = 2;
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
@@ -2478,8 +2469,12 @@ mod win32_frameless {
     const DWMWA_BORDER_COLOR: u32 = 34;
     const BG_WINDOW_COLORREF: u32 = 0x000F_0A08;
 
+    static APP_HWND: AtomicIsize = AtomicIsize::new(0);
     static SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
     static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+    static ICON_APPLIED_HWND: AtomicIsize = AtomicIsize::new(0);
+    static CACHED_HICONS: OnceLock<(isize, isize)> = OnceLock::new();
+    static ALLOW_FULLSCREEN: AtomicBool = AtomicBool::new(false);
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -2507,6 +2502,23 @@ mod win32_frameless {
     }
 
     #[repr(C)]
+    pub(super) struct WindowPos {
+        pub(super) hwnd: isize,
+        pub(super) hwnd_insert_after: isize,
+        pub(super) x: i32,
+        pub(super) y: i32,
+        pub(super) cx: i32,
+        pub(super) cy: i32,
+        pub(super) flags: u32,
+    }
+
+    #[repr(C)]
+    struct StyleStruct {
+        style_old: u32,
+        style_new: u32,
+    }
+
+    #[repr(C)]
     struct MONITORINFO {
         cb_size: u32,
         rc_monitor: RECT,
@@ -2529,8 +2541,10 @@ mod win32_frameless {
             l_param: isize,
         ) -> i32;
         fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
+        fn IsWindow(hwnd: isize) -> i32;
         fn IsWindowVisible(hwnd: isize) -> i32;
         fn IsZoomed(hwnd: isize) -> i32;
+        fn GetWindowRect(hwnd: isize, lp_rect: *mut RECT) -> i32;
         fn GetWindowLongPtrW(hwnd: isize, n_index: i32) -> isize;
         fn SetWindowLongPtrW(hwnd: isize, n_index: i32, dw_new_long: isize) -> isize;
         fn CallWindowProcW(
@@ -2552,6 +2566,16 @@ mod win32_frameless {
             cy: i32,
             u_flags: u32,
         ) -> i32;
+        fn CreateIcon(
+            h_instance: isize,
+            n_width: i32,
+            n_height: i32,
+            c_planes: u8,
+            c_bits_pixel: u8,
+            lpb_and_bits: *const u8,
+            lpb_xor_bits: *const u8,
+        ) -> isize;
+        fn SendMessageW(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize;
     }
 
     type DwmSetWindowAttributeFn = unsafe extern "system" fn(
@@ -2588,6 +2612,35 @@ mod win32_frameless {
         state.hwnd
     }
 
+    fn resolve_app_hwnd() -> isize {
+        let cached = APP_HWND.load(Ordering::Acquire);
+        if cached != 0 && unsafe { IsWindow(cached) } != 0 {
+            return cached;
+        }
+        let found = find_app_hwnd();
+        if found != 0 {
+            APP_HWND.store(found, Ordering::Release);
+        }
+        found
+    }
+
+    pub fn register_hwnd<T: HasWindowHandle>(provider: &T) {
+        if let Ok(handle) = provider.window_handle()
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            APP_HWND.store(win32.hwnd.get(), Ordering::Release);
+        }
+    }
+
+    pub fn register_hwnd_and_install<T: HasWindowHandle>(provider: &T) {
+        register_hwnd(provider);
+        strip_top_caption_line();
+    }
+
+    pub fn set_allow_fullscreen(allow: bool) {
+        ALLOW_FULLSCREEN.store(allow, Ordering::Release);
+    }
+
     fn query_monitor_info(hwnd: isize) -> Option<MONITORINFO> {
         let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
         if hmon == 0 {
@@ -2616,6 +2669,10 @@ mod win32_frameless {
         }
     }
 
+    pub(super) fn apply_frameless_window_style(style: isize) -> isize {
+        (style & !WS_CAPTION) | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU
+    }
+
     pub(super) fn apply_work_area_minmax(
         mmi: &mut MINMAXINFO,
         rc_monitor: RECT,
@@ -2630,23 +2687,58 @@ mod win32_frameless {
         mmi.pt_max_track_size = mmi.pt_max_size;
     }
 
-    unsafe extern "system" fn frameless_wnd_proc(
+    pub(super) fn apply_work_area_window_pos(wp: &mut WindowPos, rc_work: RECT) {
+        if (wp.flags & SWP_NOSIZE) == 0 {
+            wp.x = rc_work.left;
+            wp.y = rc_work.top;
+            wp.cx = rc_work.right - rc_work.left;
+            wp.cy = rc_work.bottom - rc_work.top;
+        }
+    }
+
+    pub(super) fn rect_extends_beyond_work_area(rect: RECT, rc_work: RECT) -> bool {
+        rect.left < rc_work.left
+            || rect.top < rc_work.top
+            || rect.right > rc_work.right
+            || rect.bottom > rc_work.bottom
+    }
+
+    fn clamp_hwnd_to_work_area_if_needed(hwnd: isize) {
+        let Some(mi) = query_monitor_info(hwnd) else {
+            return;
+        };
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if unsafe { GetWindowRect(hwnd, &raw mut rect) } == 0 {
+            return;
+        }
+        if rect_extends_beyond_work_area(rect, mi.rc_work) {
+            let work_w = mi.rc_work.right - mi.rc_work.left;
+            let work_h = mi.rc_work.bottom - mi.rc_work.top;
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    0,
+                    mi.rc_work.left,
+                    mi.rc_work.top,
+                    work_w,
+                    work_h,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+
+    unsafe fn call_orig_wnd_proc(
         hwnd: isize,
         msg: u32,
         w_param: usize,
         l_param: isize,
     ) -> isize {
-        if msg == WM_GETMINMAXINFO && l_param != 0 {
-            let orig = ORIG_WNDPROC.load(Ordering::Acquire);
-            if orig != 0 {
-                unsafe { CallWindowProcW(orig, hwnd, msg, w_param, l_param) };
-            }
-            if let Some(mi) = query_monitor_info(hwnd) {
-                let mmi = unsafe { &mut *(l_param as *mut MINMAXINFO) };
-                apply_work_area_minmax(mmi, mi.rc_monitor, mi.rc_work);
-            }
-            return 0;
-        }
         let orig = ORIG_WNDPROC.load(Ordering::Acquire);
         if orig != 0 {
             unsafe { CallWindowProcW(orig, hwnd, msg, w_param, l_param) }
@@ -2655,15 +2747,83 @@ mod win32_frameless {
         }
     }
 
+    unsafe extern "system" fn frameless_wnd_proc(
+        hwnd: isize,
+        msg: u32,
+        w_param: usize,
+        l_param: isize,
+    ) -> isize {
+        if msg == WM_NCCALCSIZE && w_param != 0 {
+            return 0;
+        }
+
+        if msg == WM_STYLECHANGING
+            && l_param != 0
+            && (w_param as i32) == GWL_STYLE
+            && !ALLOW_FULLSCREEN.load(Ordering::Acquire)
+        {
+            let ss = unsafe { &mut *(l_param as *mut StyleStruct) };
+            ss.style_new = apply_frameless_window_style(ss.style_new as isize) as u32;
+        }
+
+        if msg == WM_GETMINMAXINFO && l_param != 0 {
+            unsafe { call_orig_wnd_proc(hwnd, msg, w_param, l_param) };
+            if !ALLOW_FULLSCREEN.load(Ordering::Acquire)
+                && let Some(mi) = query_monitor_info(hwnd)
+            {
+                let mmi = unsafe { &mut *(l_param as *mut MINMAXINFO) };
+                apply_work_area_minmax(mmi, mi.rc_monitor, mi.rc_work);
+            }
+            return 0;
+        }
+
+        if msg == WM_WINDOWPOSCHANGING
+            && l_param != 0
+            && !ALLOW_FULLSCREEN.load(Ordering::Acquire)
+            && unsafe { IsZoomed(hwnd) } != 0
+        {
+            let wp = unsafe { &mut *(l_param as *mut WindowPos) };
+            if (wp.flags & SWP_NOSIZE) == 0
+                && let Some(mi) = query_monitor_info(hwnd)
+            {
+                apply_work_area_window_pos(wp, mi.rc_work);
+            }
+        }
+
+        let res = unsafe { call_orig_wnd_proc(hwnd, msg, w_param, l_param) };
+
+        if ((msg == WM_SIZE && w_param == SIZE_MAXIMIZED)
+            || (msg == WM_ACTIVATE && (w_param & 0xFFFF) != 0))
+            && !ALLOW_FULLSCREEN.load(Ordering::Acquire)
+            && unsafe { IsZoomed(hwnd) } != 0
+        {
+            clamp_hwnd_to_work_area_if_needed(hwnd);
+        }
+
+        res
+    }
+
     pub fn strip_top_caption_line() {
-        let hwnd = find_app_hwnd();
+        let hwnd = resolve_app_hwnd();
         if hwnd == 0 {
             return;
         }
 
+        // Install idempotent WNDPROC subclass first so WM_STYLECHANGING and WM_NCCALCSIZE are active
+        let cur_proc = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
+        let our_proc = frameless_wnd_proc as *const () as isize;
+        if cur_proc != our_proc
+            && SUBCLASSED_HWND
+                .compare_exchange(0, hwnd, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, our_proc) };
+            ORIG_WNDPROC.store(prev, Ordering::Release);
+        }
+
         let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
         if style != 0 {
-            let desired_style = (style & !WS_CAPTION) | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
+            let desired_style = apply_frameless_window_style(style);
             if desired_style != style {
                 unsafe {
                     SetWindowLongPtrW(hwnd, GWL_STYLE, desired_style);
@@ -2680,17 +2840,7 @@ mod win32_frameless {
             }
         }
 
-        // Install idempotent WNDPROC subclass to clamp maximized bounds to rcWork
-        let cur_proc = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
-        let our_proc = frameless_wnd_proc as *const () as isize;
-        if cur_proc != our_proc
-            && SUBCLASSED_HWND
-                .compare_exchange(0, hwnd, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, our_proc) };
-            ORIG_WNDPROC.store(prev, Ordering::Release);
-        }
+        apply_window_taskbar_icons(hwnd);
 
         let dwmapi = unsafe { LoadLibraryA(c"dwmapi.dll".as_ptr()) };
         if dwmapi == 0 {
@@ -2728,9 +2878,69 @@ mod win32_frameless {
         }
     }
 
+    fn create_hicon_from_rgba(rgba: &[u8], w: u32, h: u32) -> isize {
+        let pixel_count = (w * h) as usize;
+        if rgba.len() != pixel_count * 4 {
+            return 0;
+        }
+        let mut bgra = Vec::with_capacity(rgba.len());
+        let mut and_mask = Vec::with_capacity(pixel_count);
+        for px in rgba.chunks_exact(4) {
+            bgra.push(px[2]);
+            bgra.push(px[1]);
+            bgra.push(px[0]);
+            bgra.push(px[3]);
+            and_mask.push(px[3].wrapping_sub(u8::MAX));
+        }
+        unsafe {
+            CreateIcon(
+                0,
+                w as i32,
+                h as i32,
+                1,
+                32,
+                and_mask.as_ptr(),
+                bgra.as_ptr(),
+            )
+        }
+    }
+
+    pub(super) fn get_or_create_app_hicons() -> (isize, isize) {
+        *CACHED_HICONS.get_or_init(|| {
+            let bytes = include_bytes!("../../assets/cinevault_logo.png");
+            let Ok(img) = image::load_from_memory(bytes) else {
+                return (0, 0);
+            };
+            let rgba = img.into_rgba8();
+            let big_img = image::imageops::resize(&rgba, 32, 32, image::imageops::FilterType::Lanczos3);
+            let small_img = image::imageops::resize(&rgba, 16, 16, image::imageops::FilterType::Lanczos3);
+            let hicon_big = create_hicon_from_rgba(big_img.as_raw(), 32, 32);
+            let hicon_small = create_hicon_from_rgba(small_img.as_raw(), 16, 16);
+            (hicon_big, hicon_small)
+        })
+    }
+
+    fn apply_window_taskbar_icons(hwnd: isize) {
+        if ICON_APPLIED_HWND.swap(hwnd, Ordering::AcqRel) == hwnd {
+            return;
+        }
+        let (hicon_big, hicon_small) = get_or_create_app_hicons();
+        unsafe {
+            if hicon_big != 0 {
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon_big);
+            }
+            if hicon_small != 0 {
+                SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon_small);
+            }
+        }
+    }
+
     pub fn sync_maximized_work_area() {
         strip_top_caption_line();
-        let hwnd = find_app_hwnd();
+        if ALLOW_FULLSCREEN.load(Ordering::Acquire) {
+            return;
+        }
+        let hwnd = resolve_app_hwnd();
         if hwnd == 0 || unsafe { IsZoomed(hwnd) } == 0 {
             return;
         }
@@ -2754,6 +2964,9 @@ mod win32_frameless {
 
 #[cfg(not(target_os = "windows"))]
 mod win32_frameless {
+    pub fn register_hwnd<T>(_provider: &T) {}
+    pub fn register_hwnd_and_install<T>(_provider: &T) {}
+    pub fn set_allow_fullscreen(_allow: bool) {}
     pub fn strip_top_caption_line() {}
     pub fn sync_maximized_work_area() {}
 }
@@ -2825,6 +3038,31 @@ impl CineVaultApp {
                         DiscoverUiAction::SetStatus(item, status) => {
                             self.handle_set_discover_status(ctx, &item, status);
                         }
+                        DiscoverUiAction::SetWatchPriority(item, priority) => {
+                            if let Some(ref db) = self.db {
+                                match db.update_watch_priority_by_identity(
+                                    &item.imdb_id,
+                                    item.tmdb_id,
+                                    &item.media_type,
+                                    priority,
+                                ) {
+                                    Ok(Some(saved)) => {
+                                        self.refresh_library();
+                                        self.schedule_google_drive_sync(ctx);
+                                        self.set_toast(
+                                            format!(
+                                                "Marked '{}' as {}",
+                                                saved.title,
+                                                priority.label()
+                                            ),
+                                            false,
+                                        );
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => self.set_toast(e, true),
+                                }
+                            }
+                        }
                         DiscoverUiAction::RemoveFromLibrary(item) => {
                             self.handle_remove_discover_item(ctx, &item);
                         }
@@ -2869,6 +3107,9 @@ impl CineVaultApp {
                     match act {
                         LibraryUiAction::SelectStatusFilter(filter) => {
                             self.library_status_filter = filter;
+                            if filter == Some(WatchStatus::WatchLater) {
+                                self.library_sort = LibrarySort::Priority;
+                            }
                             self.refresh_library();
                         }
                         LibraryUiAction::SearchChanged(q) => {
@@ -2895,14 +3136,53 @@ impl CineVaultApp {
                                     &media_type,
                                     status,
                                 ) {
-                                    Ok(_) => {
+                                    Ok(Some(saved)) => {
+                                        self.refresh_library();
+                                        self.schedule_google_drive_sync(ctx);
+                                        let msg = if status == WatchStatus::Watching
+                                            && saved.status == WatchStatus::WatchLater
+                                        {
+                                            format!(
+                                                "Watching limit ({}) reached — moved '{}' to Watch Later",
+                                                crate::models::MAX_WATCHING_ITEMS,
+                                                saved.title
+                                            )
+                                        } else {
+                                            format!("Updated status to {}.", saved.status.as_str())
+                                        };
+                                        self.set_toast(msg, false);
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => self.set_toast(e, true),
+                                }
+                            }
+                        }
+                        LibraryUiAction::SetWatchPriority {
+                            imdb_id,
+                            tmdb_id,
+                            media_type,
+                            priority,
+                        } => {
+                            if let Some(ref db) = self.db {
+                                match db.update_watch_priority_by_identity(
+                                    &imdb_id,
+                                    tmdb_id,
+                                    &media_type,
+                                    priority,
+                                ) {
+                                    Ok(Some(saved)) => {
                                         self.refresh_library();
                                         self.schedule_google_drive_sync(ctx);
                                         self.set_toast(
-                                            format!("Updated status to {}.", status.as_str()),
+                                            format!(
+                                                "Marked '{}' as {}",
+                                                saved.title,
+                                                priority.label()
+                                            ),
                                             false,
                                         );
                                     }
+                                    Ok(None) => {}
                                     Err(e) => self.set_toast(e, true),
                                 }
                             }
@@ -3120,7 +3400,7 @@ impl eframe::App for CineVaultApp {
 
         if !self.initial_load_started {
             self.initial_load_started = true;
-            win32_frameless::strip_top_caption_line();
+            win32_frameless::register_hwnd_and_install(frame);
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
             self.post_maximize_strip_pending = true;
             self.start_imdb_ratings_sync_if_needed(&ctx);
@@ -3139,6 +3419,7 @@ impl eframe::App for CineVaultApp {
             .active_details
             .as_ref()
             .is_some_and(|d| d.trailer_fullscreen);
+        win32_frameless::set_allow_fullscreen(is_trailer_fullscreen);
 
         let search_id = egui::Id::unique("global_search_input");
         if self.settings_modal.is_none()
@@ -3313,14 +3594,27 @@ impl eframe::App for CineVaultApp {
                                     match db.upsert_entry(&entry) {
                                         Ok(saved) => {
                                             details_state.in_library = true;
+                                            details_state.status = saved.status;
+                                            details_state.paused_at_seconds =
+                                                saved.paused_at_seconds;
+                                            details_state.timestamp_input =
+                                                format_timestamp(saved.paused_at_seconds);
                                             details_state.date_added = saved.date_added;
                                             self.refresh_library();
                                             self.maybe_auto_top_up_discover(&ctx);
                                             self.schedule_google_drive_sync(&ctx);
-                                            self.set_toast(
-                                                format!("Saved '{}' to My Library.", saved.title),
-                                                false,
-                                            );
+                                            let msg = if entry.status == WatchStatus::Watching
+                                                && saved.status == WatchStatus::WatchLater
+                                            {
+                                                format!(
+                                                    "Watching limit ({}) reached — saved '{}' to Watch Later",
+                                                    crate::models::MAX_WATCHING_ITEMS,
+                                                    saved.title
+                                                )
+                                            } else {
+                                                format!("Saved '{}' to My Library.", saved.title)
+                                            };
+                                            self.set_toast(msg, false);
                                         }
                                         Err(e) => self.set_toast(e, true),
                                     }
@@ -3331,6 +3625,7 @@ impl eframe::App for CineVaultApp {
                                     match db.upsert_entry(&entry) {
                                         Ok(saved) => {
                                             details_state.in_library = true;
+                                            details_state.status = saved.status;
                                             details_state.paused_at_seconds =
                                                 saved.paused_at_seconds;
                                             details_state.timestamp_input =
@@ -3339,14 +3634,51 @@ impl eframe::App for CineVaultApp {
                                             self.refresh_library();
                                             self.maybe_auto_top_up_discover(&ctx);
                                             self.schedule_google_drive_sync(&ctx);
-                                            self.set_toast(
+                                            let msg = if entry.status == WatchStatus::Watching
+                                                && saved.status == WatchStatus::WatchLater
+                                            {
+                                                format!(
+                                                    "Watching limit ({}) reached — saved '{}' to Watch Later",
+                                                    crate::models::MAX_WATCHING_ITEMS,
+                                                    saved.title
+                                                )
+                                            } else {
                                                 format!(
                                                     "Saved pause timestamp: {}",
                                                     format_timestamp(saved.paused_at_seconds)
+                                                )
+                                            };
+                                            self.set_toast(msg, false);
+                                        }
+                                        Err(e) => self.set_toast(e, true),
+                                    }
+                                }
+                            }
+                            DetailsViewAction::SetWatchPriority(priority) => {
+                                if let Some(ref db) = self.db {
+                                    match db.update_watch_priority_by_identity(
+                                        &details_state.item.imdb_id,
+                                        details_state.item.tmdb_id,
+                                        &details_state.item.media_type,
+                                        priority,
+                                    ) {
+                                        Ok(Some(saved)) => {
+                                            details_state.watch_priority =
+                                                crate::models::WatchPriority::from_i32(
+                                                    saved.watch_priority,
+                                                );
+                                            self.refresh_library();
+                                            self.schedule_google_drive_sync(&ctx);
+                                            self.set_toast(
+                                                format!(
+                                                    "Marked '{}' as {}",
+                                                    saved.title,
+                                                    priority.label()
                                                 ),
                                                 false,
                                             );
                                         }
+                                        Ok(None) => {}
                                         Err(e) => self.set_toast(e, true),
                                     }
                                 }
@@ -3401,15 +3733,20 @@ impl eframe::App for CineVaultApp {
                     if keep_open {
                         if details_state.trailer_fullscreen {
                             self.trailer_fullscreen_owned = true;
+                            win32_frameless::set_allow_fullscreen(true);
                         } else if self.trailer_fullscreen_owned {
+                            win32_frameless::set_allow_fullscreen(false);
                             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
                             self.trailer_fullscreen_owned = false;
+                            self.post_maximize_strip_pending = true;
                         }
                         self.active_details = Some(details_state);
                     } else {
                         if self.trailer_fullscreen_owned || details_state.trailer_fullscreen {
+                            win32_frameless::set_allow_fullscreen(false);
                             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
                             self.trailer_fullscreen_owned = false;
+                            self.post_maximize_strip_pending = true;
                         }
                         details_state.close_trailer();
                         let artwork_url = Self::details_artwork_url(&details_state.item);
@@ -3424,8 +3761,10 @@ impl eframe::App for CineVaultApp {
                 }
 
                 if self.trailer_fullscreen_owned {
+                    win32_frameless::set_allow_fullscreen(false);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
                     self.trailer_fullscreen_owned = false;
+                    self.post_maximize_strip_pending = true;
                 }
 
                 self.render_main_workspace(&ctx, ui);
@@ -3856,7 +4195,7 @@ mod tests {
         let texts: Vec<&str> = text_rects.iter().map(|(t, _)| t.as_str()).collect();
         assert!(texts.contains(&"CineVault"));
         assert!(texts.contains(&"Discover"));
-        assert!(texts.contains(&"My Library (0)"));
+        assert!(texts.contains(&"My Library"));
         assert!(texts.contains(&"Movies"));
         assert!(texts.contains(&"Web Series"));
         assert!(texts.contains(&"Anime"));
@@ -4253,6 +4592,77 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn win32_frameless_style_and_taskbar_restore_bounds_stay_within_rc_work() {
+        const WS_POPUP: isize = 0x8000_0000_u32 as isize;
+        const WS_CAPTION: isize = 0x00C0_0000;
+        const WS_THICKFRAME: isize = 0x0004_0000;
+        const WS_MAXIMIZEBOX: isize = 0x0001_0000;
+        const WS_MINIMIZEBOX: isize = 0x0002_0000;
+        const WS_SYSMENU: isize = 0x0008_0000;
+
+        let styled = win32_frameless::apply_frameless_window_style(WS_POPUP | WS_CAPTION);
+        assert_eq!(styled & WS_CAPTION, 0, "WS_CAPTION must stay stripped");
+        assert_ne!(styled & WS_THICKFRAME, 0, "WS_THICKFRAME must stay enabled");
+        assert_ne!(styled & WS_MAXIMIZEBOX, 0);
+        assert_ne!(styled & WS_MINIMIZEBOX, 0);
+        assert_ne!(styled & WS_SYSMENU, 0);
+
+        let rc_work = win32_frameless::RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        let mut wp = win32_frameless::WindowPos {
+            hwnd: 1,
+            hwnd_insert_after: 0,
+            x: 0,
+            y: 0,
+            cx: 1920,
+            cy: 1080,
+            flags: 0,
+        };
+        win32_frameless::apply_work_area_window_pos(&mut wp, rc_work);
+        assert_eq!((wp.x, wp.y, wp.cx, wp.cy), (0, 0, 1920, 1032));
+
+        let mut wp_nosize = win32_frameless::WindowPos {
+            hwnd: 1,
+            hwnd_insert_after: 0,
+            x: 10,
+            y: 10,
+            cx: 500,
+            cy: 500,
+            flags: 0x0001, // SWP_NOSIZE
+        };
+        win32_frameless::apply_work_area_window_pos(&mut wp_nosize, rc_work);
+        assert_eq!((wp_nosize.x, wp_nosize.y, wp_nosize.cx, wp_nosize.cy), (10, 10, 500, 500));
+
+        assert!(!win32_frameless::rect_extends_beyond_work_area(
+            rc_work,
+            rc_work
+        ));
+        assert!(win32_frameless::rect_extends_beyond_work_area(
+            win32_frameless::RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            rc_work
+        ));
+        assert!(win32_frameless::rect_extends_beyond_work_area(
+            win32_frameless::RECT {
+                left: -8,
+                top: -8,
+                right: 1928,
+                bottom: 1040,
+            },
+            rc_work
+        ));
+    }
+
     #[test]
     fn directional_page_slide_transition_matches_capsule_direction_and_clips_cleanly() {
         let (mut app, dir) = test_app("page_slide_transition_test");
@@ -4354,7 +4764,7 @@ mod tests {
         assert!(app.page_slide_transition.is_none());
 
         // 3. Click My Library (idx 1) from Movies (idx 2) -> direction == -1.0
-        click_label(&mut app, "My Library (0)", &rects2);
+        click_label(&mut app, "My Library", &rects2);
         assert_eq!(app.current_nav_page_index(), 1);
         {
             let tr = app
@@ -4378,6 +4788,101 @@ mod tests {
         }
         let _ = run_frame(&mut app, vec![]);
         assert!(app.page_slide_transition.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn brand_lockup_renders_circular_logo_left_of_wordmark_and_navigates_home() {
+        let (mut app, dir) = test_app("brand_lockup_logo_test");
+        app.active_tab = ActiveTab::Library;
+        app.category = MediaCategory::Anime;
+
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let search_id = egui::Id::unique("brand_lockup_search");
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+
+        let mut lockup_rect = Rect::NOTHING;
+        let mut text_rects = Vec::new();
+        let mut uploaded_texture = false;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = search_id;
+                    egui::Area::new(egui::Id::unique("brand_lockup_test_area"))
+                        .fixed_pos(Pos2::new(16.0, 10.0))
+                        .show(ui.ctx(), |ui| {
+                            lockup_rect = app.render_brand_wordmark(&ctx, ui).rect;
+                        });
+                },
+            );
+            if !out.textures_delta.set.is_empty() {
+                uploaded_texture = true;
+            }
+            text_rects = collect_text_rects(&out.shapes);
+            out.textures_delta.clear();
+        }
+        let wordmark_rect = text_rects
+            .iter()
+            .find(|(t, _)| t == "CineVault")
+            .expect("expected CineVault wordmark text")
+            .1;
+        // 26px logo + 8px gap sits strictly to the left of the wordmark
+        assert!(
+            lockup_rect.left() + 26.0 + 7.0 <= wordmark_rect.left(),
+            "expected 26px logo + 8px gap to the left of CineVault: lockup={lockup_rect:?}, wordmark={wordmark_rect:?}"
+        );
+        assert!(
+            uploaded_texture,
+            "expected embedded cinevault_logo.png texture upload"
+        );
+
+        // Click directly on the circular logo portion (left 13px of lockup_rect)
+        let logo_click_pos = Pos2::new(lockup_rect.left() + 13.0, lockup_rect.center().y);
+        for (pressed, moved_only) in [(false, true), (true, false), (false, false)] {
+            let events = if moved_only {
+                vec![egui::Event::PointerMoved(logo_click_pos)]
+            } else {
+                vec![
+                    egui::Event::PointerMoved(logo_click_pos),
+                    egui::Event::PointerButton {
+                        pos: logo_click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            };
+            let mut click_out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(viewport),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Area::new(egui::Id::unique("brand_lockup_test_area"))
+                        .fixed_pos(Pos2::new(16.0, 10.0))
+                        .show(ui.ctx(), |ui| {
+                            let _ = app.render_brand_wordmark(&ctx, ui);
+                        });
+                },
+            );
+            click_out.textures_delta.clear();
+        }
+        assert_eq!(app.active_tab, ActiveTab::Discover);
+        assert_eq!(app.category, MediaCategory::All);
+
+        #[cfg(target_os = "windows")]
+        {
+            let (hbig, hsmall) = win32_frameless::get_or_create_app_hicons();
+            assert_ne!(hbig, 0, "expected valid 32x32 HICON");
+            assert_ne!(hsmall, 0, "expected valid 16x16 HICON");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

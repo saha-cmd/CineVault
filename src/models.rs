@@ -4,6 +4,66 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 use std::path::PathBuf;
 
+pub const MAX_WATCHING_ITEMS: usize = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WatchPriority {
+    #[default]
+    Normal = 0,
+    WatchFirst = 1,
+    High = 2,
+    Medium = 3,
+}
+
+impl WatchPriority {
+    pub const ALL: [WatchPriority; 4] = [
+        WatchPriority::WatchFirst,
+        WatchPriority::High,
+        WatchPriority::Medium,
+        WatchPriority::Normal,
+    ];
+
+    pub fn as_i32(self) -> i32 {
+        self as i32
+    }
+
+    pub fn from_i32(v: i32) -> Self {
+        match v {
+            1 => WatchPriority::WatchFirst,
+            2 => WatchPriority::High,
+            3 => WatchPriority::Medium,
+            _ => WatchPriority::Normal,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WatchPriority::WatchFirst => "Watch First",
+            WatchPriority::High => "High",
+            WatchPriority::Medium => "Medium",
+            WatchPriority::Normal => "Normal",
+        }
+    }
+
+    pub fn badge_label(self) -> Option<&'static str> {
+        match self {
+            WatchPriority::WatchFirst => Some("★ WATCH FIRST"),
+            WatchPriority::High => Some("▲ HIGH"),
+            WatchPriority::Medium => Some("● MED"),
+            WatchPriority::Normal => None,
+        }
+    }
+
+    pub fn sort_rank(self) -> u8 {
+        match self {
+            WatchPriority::WatchFirst => 0,
+            WatchPriority::High => 1,
+            WatchPriority::Medium => 2,
+            WatchPriority::Normal => 3,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Default)]
 pub enum WatchStatus {
     #[serde(rename = "Watching")]
@@ -40,6 +100,16 @@ impl WatchStatus {
 
     pub fn from_str_lossy(s: &str) -> Self {
         s.parse::<WatchStatus>().unwrap_or(WatchStatus::WatchLater)
+    }
+
+    pub fn dot_color(self) -> egui::Color32 {
+        match self {
+            WatchStatus::Watching => egui::Color32::from_rgb(0x34, 0xD3, 0x99),
+            WatchStatus::Completed => egui::Color32::from_rgb(0x38, 0xBD, 0xF8),
+            WatchStatus::WatchLater => egui::Color32::from_rgb(0x81, 0x8C, 0xF8),
+            WatchStatus::OnHold => egui::Color32::from_rgb(0xFB, 0xBF, 0x24),
+            WatchStatus::Dropped => egui::Color32::from_rgb(0xFB, 0x71, 0x85),
+        }
     }
 }
 
@@ -302,14 +372,16 @@ impl MediaGenre {
 pub enum LibrarySort {
     #[default]
     DateAdded,
+    Priority,
     ImdbRating,
     PersonalRating,
     Title,
 }
 
 impl LibrarySort {
-    pub const ALL: [LibrarySort; 4] = [
+    pub const ALL: [LibrarySort; 5] = [
         LibrarySort::DateAdded,
+        LibrarySort::Priority,
         LibrarySort::ImdbRating,
         LibrarySort::PersonalRating,
         LibrarySort::Title,
@@ -318,6 +390,7 @@ impl LibrarySort {
     pub fn label(&self) -> &'static str {
         match self {
             LibrarySort::DateAdded => "Recently Added",
+            LibrarySort::Priority => "Watch Priority",
             LibrarySort::ImdbRating => "IMDb Rating",
             LibrarySort::PersonalRating => "Personal Rating",
             LibrarySort::Title => "Title (A-Z)",
@@ -504,6 +577,7 @@ impl MediaItem {
             current_season: 1,
             current_episode: 0,
             paused_at_seconds: 0,
+            watch_priority: 0,
             date_added: String::new(),
             date_updated: String::new(),
         }
@@ -564,6 +638,8 @@ pub struct LibraryEntry {
     pub current_episode: i32,
     #[serde(default)]
     pub paused_at_seconds: i32,
+    #[serde(default)]
+    pub watch_priority: i32,
     #[serde(default)]
     pub date_added: String,
     #[serde(default)]
@@ -1140,5 +1216,32 @@ mod tests {
         unknown.media_type = "tv".to_string();
         unknown.runtime = 0;
         assert_eq!(unknown.episode_duration_seconds(1, 1), 0);
+    }
+
+    #[test]
+    fn watch_priority_mapping_labels_and_sort_rank() {
+        assert_eq!(WatchPriority::from_i32(1), WatchPriority::WatchFirst);
+        assert_eq!(WatchPriority::from_i32(2), WatchPriority::High);
+        assert_eq!(WatchPriority::from_i32(3), WatchPriority::Medium);
+        assert_eq!(WatchPriority::from_i32(0), WatchPriority::Normal);
+        assert_eq!(WatchPriority::from_i32(99), WatchPriority::Normal);
+
+        assert_eq!(WatchPriority::WatchFirst.label(), "Watch First");
+        assert_eq!(WatchPriority::High.label(), "High");
+        assert_eq!(WatchPriority::Medium.label(), "Medium");
+        assert_eq!(WatchPriority::Normal.label(), "Normal");
+
+        assert_eq!(WatchPriority::WatchFirst.badge_label(), Some("★ WATCH FIRST"));
+        assert_eq!(WatchPriority::High.badge_label(), Some("▲ HIGH"));
+        assert_eq!(WatchPriority::Medium.badge_label(), Some("● MED"));
+        assert_eq!(WatchPriority::Normal.badge_label(), None);
+
+        let mut ranks: Vec<u8> = WatchPriority::ALL.iter().map(|p| p.sort_rank()).collect();
+        assert_eq!(ranks, vec![0, 1, 2, 3]);
+        ranks.sort();
+        assert_eq!(ranks, vec![0, 1, 2, 3]);
+
+        assert!(LibrarySort::ALL.contains(&LibrarySort::Priority));
+        assert_eq!(LibrarySort::Priority.label(), "Watch Priority");
     }
 }
