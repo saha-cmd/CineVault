@@ -507,7 +507,7 @@ fn paint_hero_banner_surface(
     ui.painter()
         .add(Shape::Rect(active_shadow.as_shape(rect, rounding)));
     ui.painter()
-        .rect_filled(rect, rounding, theme::BG_WINDOW);
+        .rect_filled(rect, rounding, Color32::from_rgba_unmultiplied(8, 10, 15, 255));
 
     let backdrop_trimmed = item.backdrop_path.trim();
     let poster_trimmed = item.poster_path.trim();
@@ -1013,6 +1013,7 @@ fn render_stacked_hero_deck(
                 );
             }
             if details_resp.clicked() {
+                crate::ui::details_modal::record_details_origin_rect(ui.ctx(), active_rect);
                 action = Some(DiscoverUiAction::OpenDetails(item.clone()));
             }
 
@@ -1225,6 +1226,12 @@ fn render_stacked_hero_deck(
         );
         let out_alpha = 1.0 - eased;
         if out_alpha > 0.01 {
+            // Paint opaque dark card backing before outgoing translucent layer so background cards/icons never bleed through
+            ui.painter().with_clip_rect(row_rect).rect_filled(
+                outgoing_rect,
+                CornerRadius::same(16),
+                Color32::from_rgba_unmultiplied(8, 10, 15, (out_alpha * 255.0).round() as u8),
+            );
             let mut out_ui = ui.new_child(egui::UiBuilder::new().max_rect(row_rect));
             out_ui.set_clip_rect(row_rect);
             out_ui.multiply_opacity(out_alpha);
@@ -1608,6 +1615,10 @@ fn render_continue_watching_row(
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
                     if card_resp.clicked() && !plus_clicked {
+                        crate::ui::details_modal::record_details_origin_rect(
+                            ui.ctx(),
+                            card_resp.rect,
+                        );
                         action = Some(DiscoverUiAction::OpenDetails(entry.to_media_item()));
                     }
                 }

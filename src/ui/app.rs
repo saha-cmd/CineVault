@@ -73,6 +73,12 @@ struct PageSlideTransition {
     outgoing: OutgoingPageSnapshot,
 }
 
+struct DetailsExitAnim {
+    target_rect: Option<Rect>,
+    artwork_url: String,
+    started_at: Instant,
+}
+
 pub struct CineVaultApp {
     config: AppConfig,
     db: Option<Database>,
@@ -123,7 +129,7 @@ pub struct CineVaultApp {
 
     // Inline details page & modals
     active_details: Option<DetailsViewState>,
-    details_exit_started: Option<std::time::Instant>,
+    details_exit_anim: Option<DetailsExitAnim>,
     page_slide_transition: Option<PageSlideTransition>,
     trailer_fullscreen_owned: bool,
     details_req_id: u64,
@@ -243,7 +249,7 @@ impl CineVaultApp {
             genres_popover_open: false,
             spotlight_enriched_keys: HashSet::new(),
             active_details: None,
-            details_exit_started: None,
+            details_exit_anim: None,
             page_slide_transition: None,
             trailer_fullscreen_owned: false,
             details_req_id: 0,
@@ -618,16 +624,33 @@ impl CineVaultApp {
         });
     }
 
+    fn details_artwork_url(item: &MediaItem) -> String {
+        if !item.poster_path.trim().is_empty() {
+            item.poster_path.trim().to_string()
+        } else {
+            item.backdrop_path.trim().to_string()
+        }
+    }
+
     fn close_active_details(&mut self) {
         if let Some(mut details) = self.active_details.take() {
             details.close_trailer();
-            self.details_exit_started = Some(Instant::now());
+            let artwork_url = Self::details_artwork_url(&details.item);
+            self.details_exit_anim = Some(DetailsExitAnim {
+                target_rect: details.origin_rect,
+                artwork_url,
+                started_at: Instant::now(),
+            });
         }
     }
 
     fn open_details(&mut self, ctx: &egui::Context, item: MediaItem) {
         self.close_active_details();
-        self.details_exit_started = None;
+        self.details_exit_anim = None;
+        let origin_rect = crate::ui::details_modal::take_details_origin_rect(ctx).or_else(|| {
+            ctx.input(|i| i.pointer.latest_pos())
+                .map(|pos| Rect::from_center_size(pos, vec2(190.0, 272.0)))
+        });
         let existing = self.db.as_ref().and_then(|db| {
             db.get_by_identity(&item.imdb_id, item.tmdb_id, &item.media_type)
                 .ok()
@@ -635,6 +658,7 @@ impl CineVaultApp {
         });
 
         let mut details = DetailsViewState::from_media_item(item.clone(), existing.as_ref());
+        details.origin_rect = origin_rect;
 
         let Some(service) = self.media_service.clone() else {
             details.is_loading_details = false;
@@ -2361,6 +2385,10 @@ impl CineVaultApp {
                                 self.autocomplete_selected = Some(idx);
                             }
                             if row_resp.clicked() {
+                                crate::ui::details_modal::record_details_origin_rect(
+                                    ctx,
+                                    row_resp.rect,
+                                );
                                 clicked_item = Some(item.clone());
                             }
                         }
@@ -3197,6 +3225,34 @@ impl eframe::App for CineVaultApp {
             )
             .show(ui, |ui| {
                 if let Some(mut details_state) = self.active_details.take() {
+                    let now = Instant::now();
+                    let entry_progress = details_state.transition_progress(now);
+                    let entry_complete = details_state.is_transition_complete(now);
+                    if !entry_complete {
+                        let bg_rect = ui.max_rect();
+                        let mut bg_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .scope_id(egui::Id::unique("details_entry_bg"))
+                                .max_rect(bg_rect)
+                                .sense(Sense::hover()),
+                        );
+                        bg_ui.set_clip_rect(bg_rect);
+                        self.render_main_workspace(&ctx, &mut bg_ui);
+                        let scrim_alpha = (entry_progress * 246.0).round() as u8;
+                        if scrim_alpha > 0 {
+                            let scrim = Color32::from_rgba_unmultiplied(
+                                theme::BG_WINDOW.r(),
+                                theme::BG_WINDOW.g(),
+                                theme::BG_WINDOW.b(),
+                                scrim_alpha,
+                            );
+                            ui.painter().rect_filled(bg_rect, 0.0, scrim);
+                        }
+                    } else if !is_trailer_fullscreen {
+                        ui.painter()
+                            .rect_filled(ui.max_rect(), CornerRadius::ZERO, theme::BG_WINDOW);
+                    }
+
                     let source_tab_label = match self.active_tab {
                         ActiveTab::Discover => "Discover",
                         ActiveTab::Library => "My Library",
@@ -3215,17 +3271,36 @@ impl eframe::App for CineVaultApp {
                     } else {
                         Some(&*frame)
                     };
-                    let details_action = render_details_view(
-                        ui,
-                        webview_frame,
-                        &mut details_state,
-                        source_tab_label,
-                        &self.config.region,
-                        allow_escape,
-                        &mut self.image_cache,
-                        &self.runtime,
-                        &self.tx,
-                    );
+                    let details_action = if !entry_complete {
+                        let mut fg_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .scope_id(egui::Id::unique("details_entry_fg"))
+                                .max_rect(ui.max_rect()),
+                        );
+                        render_details_view(
+                            &mut fg_ui,
+                            webview_frame,
+                            &mut details_state,
+                            source_tab_label,
+                            &self.config.region,
+                            allow_escape,
+                            &mut self.image_cache,
+                            &self.runtime,
+                            &self.tx,
+                        )
+                    } else {
+                        render_details_view(
+                            ui,
+                            webview_frame,
+                            &mut details_state,
+                            source_tab_label,
+                            &self.config.region,
+                            allow_escape,
+                            &mut self.image_cache,
+                            &self.runtime,
+                            &self.tx,
+                        )
+                    };
 
                     let mut keep_open = true;
                     if let Some(act) = details_action {
@@ -3337,7 +3412,12 @@ impl eframe::App for CineVaultApp {
                             self.trailer_fullscreen_owned = false;
                         }
                         details_state.close_trailer();
-                        self.details_exit_started = Some(Instant::now());
+                        let artwork_url = Self::details_artwork_url(&details_state.item);
+                        self.details_exit_anim = Some(DetailsExitAnim {
+                            target_rect: details_state.origin_rect,
+                            artwork_url,
+                            started_at: Instant::now(),
+                        });
                         ctx.request_repaint();
                     }
                     return;
@@ -3350,25 +3430,81 @@ impl eframe::App for CineVaultApp {
 
                 self.render_main_workspace(&ctx, ui);
 
-                if let Some(started) = self.details_exit_started {
-                    let exit_t = (Instant::now()
-                        .saturating_duration_since(started)
+                if let Some(exit) = self.details_exit_anim.take() {
+                    let raw_t = (Instant::now()
+                        .saturating_duration_since(exit.started_at)
                         .as_secs_f32()
-                        / 0.15)
+                        / 0.18)
                         .clamp(0.0, 1.0);
-                    if exit_t >= 1.0 {
-                        self.details_exit_started = None;
-                    } else {
-                        let alpha = ((1.0 - theme::ease_out_cubic(exit_t)) * 220.0).round() as u8;
-                        if alpha > 0 {
-                            let scrim = Color32::from_rgba_unmultiplied(
-                                theme::BG_WINDOW.r(),
-                                theme::BG_WINDOW.g(),
-                                theme::BG_WINDOW.b(),
-                                alpha,
-                            );
-                            ui.painter().rect_filled(ui.clip_rect(), 0.0, scrim);
+                    if raw_t < 1.0 {
+                        let eased = theme::ease_out_cubic(raw_t);
+                        let panel_rect = ui.max_rect();
+                        ui.set_clip_rect(panel_rect);
+
+                        let target_rect = exit.target_rect.unwrap_or_else(|| {
+                            Rect::from_center_size(panel_rect.center(), panel_rect.size() * 0.25)
+                        });
+                        let morph_rect = Rect::from_min_max(
+                            panel_rect.min.lerp(target_rect.min, eased),
+                            panel_rect.max.lerp(target_rect.max, eased),
+                        );
+                        let collapse_rounding = CornerRadius::same(12);
+
+                        let card_alpha = ((1.0 - eased) * 245.0).round() as u8;
+                        let card_fill = Color32::from_rgba_unmultiplied(
+                            theme::BG_WINDOW.r(),
+                            theme::BG_WINDOW.g(),
+                            theme::BG_WINDOW.b(),
+                            card_alpha,
+                        );
+                        let exit_painter = ui.painter().with_clip_rect(morph_rect.intersect(panel_rect));
+                        exit_painter.rect_filled(morph_rect, collapse_rounding, card_fill);
+
+                        if !exit.artwork_url.is_empty() {
+                            let tid_opt = self
+                                .image_cache
+                                .get_cached("w500", &exit.artwork_url)
+                                .or_else(|| self.image_cache.get_cached("w342", &exit.artwork_url))
+                                .or_else(|| {
+                                    self.image_cache.get_cached("hero_wide", &exit.artwork_url)
+                                })
+                                .or_else(|| {
+                                    self.image_cache.get_cached("w780", &exit.artwork_url)
+                                });
+                            if let Some(tid) = tid_opt {
+                                let tex_alpha = ((1.0 - eased) * 230.0).round() as u8;
+                                let uv = crate::ui::details_modal::cover_uv_rect(
+                                    &ctx,
+                                    tid,
+                                    morph_rect,
+                                );
+                                exit_painter.add(egui::Shape::Rect(
+                                    egui::epaint::RectShape::filled(
+                                        morph_rect,
+                                        collapse_rounding,
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, tex_alpha),
+                                    )
+                                    .with_texture(tid, uv),
+                                ));
+                            }
                         }
+
+                        let border_alpha = ((1.0 - eased) * 200.0).round() as u8;
+                        ui.painter().rect_stroke(
+                            morph_rect,
+                            collapse_rounding,
+                            Stroke::new(
+                                1.0,
+                                Color32::from_rgba_unmultiplied(
+                                    theme::BORDER_SUBTLE.r(),
+                                    theme::BORDER_SUBTLE.g(),
+                                    theme::BORDER_SUBTLE.b(),
+                                    border_alpha,
+                                ),
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                        self.details_exit_anim = Some(exit);
                         ctx.request_repaint();
                     }
                 }
@@ -3608,7 +3744,7 @@ mod tests {
             library_search_query: String::new(),
             library_sort: LibrarySort::DateAdded,
             active_details: None,
-            details_exit_started: None,
+            details_exit_anim: None,
             page_slide_transition: None,
             trailer_fullscreen_owned: false,
             details_req_id: 0,

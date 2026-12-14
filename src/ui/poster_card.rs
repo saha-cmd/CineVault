@@ -649,6 +649,10 @@ pub fn draw_discover_poster_card(
         StrokeKind::Inside,
     );
 
+    if matches!(action, Some(PosterCardAction::OpenDetails)) {
+        crate::ui::details_modal::record_details_origin_rect(ui.ctx(), card_rect);
+    }
+
     action
 }
 
@@ -1025,6 +1029,10 @@ pub fn draw_poster_card(
         border_stroke,
         StrokeKind::Inside,
     );
+
+    if matches!(action, Some(PosterCardAction::OpenDetails)) {
+        crate::ui::details_modal::record_details_origin_rect(ui.ctx(), lib_card_rect);
+    }
 
     action
 }

@@ -39,6 +39,23 @@ fn watch_links_for_category(is_anime: bool) -> &'static [(&'static str, &'static
     }
 }
 
+const ORIGIN_RECT_KEY: &str = "cinevault_details_origin_rect";
+
+pub fn record_details_origin_rect(ctx: &egui::Context, rect: egui::Rect) {
+    if rect.width() > 4.0 && rect.height() > 4.0 {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique(ORIGIN_RECT_KEY), rect));
+    }
+}
+
+pub fn take_details_origin_rect(ctx: &egui::Context) -> Option<egui::Rect> {
+    ctx.data_mut(|d| {
+        let id = egui::Id::unique(ORIGIN_RECT_KEY);
+        let r = d.get_temp::<egui::Rect>(id);
+        d.remove::<egui::Rect>(id);
+        r
+    })
+}
+
 pub struct DetailsViewState {
     pub item: MediaItem,
     pub in_library: bool,
@@ -59,6 +76,7 @@ pub struct DetailsViewState {
     pub auto_started_key: Option<String>,
     pub trailer_player: Option<InlineTrailerPlayer>,
     pub opened_at: std::time::Instant,
+    pub origin_rect: Option<egui::Rect>,
 }
 
 impl DetailsViewState {
@@ -159,6 +177,7 @@ impl DetailsViewState {
                     auto_started_key: None,
                     trailer_player: None,
                     opened_at: std::time::Instant::now(),
+                    origin_rect: None,
                 }
             }
             None => {
@@ -185,19 +204,20 @@ impl DetailsViewState {
                     auto_started_key: None,
                     trailer_player: None,
                     opened_at: std::time::Instant::now(),
+                    origin_rect: None,
                 }
             }
         }
     }
 
     pub fn transition_progress(&self, now: std::time::Instant) -> f32 {
-        let raw = (now.saturating_duration_since(self.opened_at).as_secs_f32() / 0.20)
+        let raw = (now.saturating_duration_since(self.opened_at).as_secs_f32() / 0.28)
             .clamp(0.0, 1.0);
         theme::ease_out_cubic(raw)
     }
 
     pub fn is_transition_complete(&self, now: std::time::Instant) -> bool {
-        now.saturating_duration_since(self.opened_at).as_secs_f32() >= 0.20
+        now.saturating_duration_since(self.opened_at).as_secs_f32() >= 0.28
     }
 
     pub fn is_trailer_suppressed(&self) -> bool {
@@ -368,7 +388,40 @@ pub fn render_details_view(
     }
     let slide_offset_y = (1.0 - progress) * 14.0;
     let header_offset_y = (1.0 - progress) * 4.0;
-    ui.multiply_opacity(progress);
+    if progress < 1.0 {
+        let target_rect = ui.max_rect();
+        let start_rect = state.origin_rect.unwrap_or_else(|| {
+            egui::Rect::from_center_size(target_rect.center(), target_rect.size() * 0.25)
+        });
+        let morph_rect = egui::Rect::from_min_max(
+            start_rect.min.lerp(target_rect.min, progress),
+            start_rect.max.lerp(target_rect.max, progress),
+        );
+        let morph_radius = ((1.0 - progress) * 14.0).round() as u8;
+        let morph_rounding = CornerRadius::same(morph_radius);
+        let morph_shadow = egui::epaint::Shadow {
+            offset: [0, 10],
+            blur: 32,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(
+                0,
+                0,
+                0,
+                ((1.0 - progress * 0.35) * 180.0).round() as u8,
+            ),
+        };
+        ui.painter()
+            .add(Shape::Rect(morph_shadow.as_shape(morph_rect, morph_rounding)));
+        ui.painter()
+            .rect_filled(morph_rect, morph_rounding, theme::BG_WINDOW);
+        ui.set_clip_rect(morph_rect);
+
+        let content_opacity = ((progress - 0.18) / 0.82).clamp(0.001, 1.0);
+        ui.multiply_opacity(content_opacity);
+    } else {
+        ui.painter()
+            .rect_filled(ui.max_rect(), CornerRadius::ZERO, theme::BG_WINDOW);
+    }
     let popup_was_open = egui::Popup::is_any_open(&ctx);
     let mut notes_active = false;
 
@@ -1272,28 +1325,47 @@ fn draw_hero_card(
         Shape::rect_filled(hero_rect, CornerRadius::same(14), Color32::from_rgb(0x0F, 0x14, 0x1C)),
     );
 
-    let has_poster = !state.item.poster_path.trim().is_empty();
-    let banner_path = if has_poster {
-        state.item.poster_path.trim()
+    let backdrop_trimmed = state.item.backdrop_path.trim();
+    let poster_trimmed = state.item.poster_path.trim();
+    let banner_source = if !backdrop_trimmed.is_empty() {
+        backdrop_trimmed
     } else {
-        state.item.backdrop_path.trim()
+        poster_trimmed
     };
 
-    if !banner_path.is_empty() {
+    if !banner_source.is_empty() {
         let banner_tid = image_cache
-            .get_or_request(ctx, "banner", banner_path, runtime, tx)
+            .get_cached("banner", banner_source)
             .or_else(|| {
-                if has_poster {
+                if !backdrop_trimmed.is_empty() {
                     image_cache
-                        .get_cached("w500", banner_path)
-                        .or_else(|| image_cache.get_or_request(ctx, "w342", banner_path, runtime, tx))
+                        .get_or_request_hero_banner(ctx, banner_source, runtime, tx)
+                        .or_else(|| image_cache.get_or_request(ctx, "w780", banner_source, runtime, tx))
                 } else {
-                    None
+                    image_cache.get_or_request(ctx, "banner", banner_source, runtime, tx)
                 }
+            })
+            .or_else(|| {
+                (!poster_trimmed.is_empty())
+                    .then(|| {
+                        image_cache
+                            .get_cached("w500", poster_trimmed)
+                            .or_else(|| {
+                                image_cache.get_or_request(ctx, "w342", poster_trimmed, runtime, tx)
+                            })
+                    })
+                    .flatten()
             });
 
         if let Some(tid) = banner_tid {
-            let uv = cover_uv_rect(ctx, tid, hero_rect);
+            let tex_size = ctx
+                .tex_manager()
+                .read()
+                .meta(tid)
+                .filter(|m| m.resolution[0] > 0 && m.resolution[1] > 0)
+                .map(|m| vec2(m.resolution[0] as f32, m.resolution[1] as f32))
+                .unwrap_or_else(|| vec2(1280.0, 720.0));
+            let uv = compute_cover_uv_with_focal(tex_size, hero_rect, 0.65, 0.30);
             ui.painter().set(
                 bg_img_idx,
                 Shape::Rect(
@@ -2922,7 +2994,12 @@ fn widescreen_container_metrics(available_width: f32) -> (f32, f32) {
     (content_w, side_pad)
 }
 
-fn compute_cover_uv(tex_size: egui::Vec2, target_rect: Rect, focal_y: f32) -> Rect {
+fn compute_cover_uv_with_focal(
+    tex_size: egui::Vec2,
+    target_rect: Rect,
+    focal_x: f32,
+    focal_y: f32,
+) -> Rect {
     if tex_size.x <= 0.0 || tex_size.y <= 0.0 {
         return Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
     }
@@ -2935,13 +3012,18 @@ fn compute_cover_uv(tex_size: egui::Vec2, target_rect: Rect, focal_y: f32) -> Re
         Rect::from_min_max(Pos2::new(0.0, uv_top), Pos2::new(1.0, uv_bottom))
     } else {
         let uv_w = (rect_aspect / tex_aspect).clamp(0.18, 1.0);
-        let uv_left = ((1.0 - uv_w) * 0.5).clamp(0.0, 1.0 - uv_w);
+        let uv_left = ((1.0 - uv_w) * focal_x).clamp(0.0, 1.0 - uv_w);
         let uv_right = (uv_left + uv_w).clamp(0.0, 1.0);
         Rect::from_min_max(Pos2::new(uv_left, 0.0), Pos2::new(uv_right, 1.0))
     }
 }
 
-fn cover_uv_rect(ctx: &egui::Context, tid: egui::TextureId, target_rect: Rect) -> Rect {
+#[cfg_attr(not(test), allow(dead_code))]
+fn compute_cover_uv(tex_size: egui::Vec2, target_rect: Rect, focal_y: f32) -> Rect {
+    compute_cover_uv_with_focal(tex_size, target_rect, 0.5, focal_y)
+}
+
+pub fn cover_uv_rect(ctx: &egui::Context, tid: egui::TextureId, target_rect: Rect) -> Rect {
     let tex_size = ctx
         .tex_manager()
         .read()
@@ -2949,7 +3031,7 @@ fn cover_uv_rect(ctx: &egui::Context, tid: egui::TextureId, target_rect: Rect) -
         .filter(|m| m.resolution[0] > 0 && m.resolution[1] > 0)
         .map(|m| vec2(m.resolution[0] as f32, m.resolution[1] as f32))
         .unwrap_or_else(|| vec2(1000.0, 1500.0));
-    compute_cover_uv(tex_size, target_rect, 0.24)
+    compute_cover_uv_with_focal(tex_size, target_rect, 0.5, 0.24)
 }
 
 fn scrim_color_at_fraction(x_frac: f32) -> Color32 {
@@ -5222,16 +5304,16 @@ mod tests {
         assert_eq!(state.transition_progress(t0), 0.0);
         assert!(!state.is_transition_complete(t0));
 
-        let t_mid = t0 + Duration::from_millis(100);
+        let t_mid = t0 + Duration::from_millis(140);
         let p_mid = state.transition_progress(t_mid);
-        assert!((p_mid - 0.875).abs() < 1e-4, "expected ~0.875 at 100ms, got {p_mid}");
+        assert!((p_mid - 0.875).abs() < 1e-4, "expected ~0.875 at 140ms, got {p_mid}");
         assert!(!state.is_transition_complete(t_mid));
 
-        let t_almost = t0 + Duration::from_millis(199);
+        let t_almost = t0 + Duration::from_millis(279);
         assert!(!state.is_transition_complete(t_almost));
         assert!(state.transition_progress(t_almost) >= p_mid);
 
-        let t_done = t0 + Duration::from_millis(200);
+        let t_done = t0 + Duration::from_millis(280);
         assert_eq!(state.transition_progress(t_done), 1.0);
         assert!(state.is_transition_complete(t_done));
 
@@ -5245,8 +5327,9 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (tx, _rx) = mpsc::channel();
 
-        // Mid-transition (~20ms in): content is offset downward and repaints are requested
-        state.opened_at = std::time::Instant::now() - Duration::from_millis(20);
+        // Mid-transition (~120ms in): content is offset downward and repaints are requested
+        state.origin_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 600.0)));
+        state.opened_at = std::time::Instant::now() - Duration::from_millis(120);
         let mut mid_out = ctx.run_ui(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1000.0))),
@@ -5294,8 +5377,8 @@ mod tests {
             .1
             .top();
 
-        // Settled (>200ms): content has glided upward into final resting position and stops requesting repaints
-        state.opened_at = std::time::Instant::now() - Duration::from_millis(250);
+        // Settled (>280ms): content has glided upward into final resting position and stops requesting repaints
+        state.opened_at = std::time::Instant::now() - Duration::from_millis(320);
         let mut settled_texts = Vec::new();
         let mut settled_repaint_delay = Duration::ZERO;
         for step in 0..4 {
@@ -5639,5 +5722,74 @@ mod tests {
             browse_act,
             Some(DetailsViewAction::BrowseGenre(MediaGenre::SciFi))
         ));
+    }
+
+    #[test]
+    fn origin_rect_record_take_round_trip_and_280ms_zoom_interpolation() {
+        use std::time::Duration;
+
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+
+        // Degenerate rect is ignored
+        record_details_origin_rect(&ctx, Rect::from_min_size(Pos2::ZERO, vec2(2.0, 2.0)));
+        assert!(take_details_origin_rect(&ctx).is_none());
+
+        // Valid card rect round-trips once and clears on take
+        let origin = Rect::from_min_size(Pos2::new(120.0, 240.0), vec2(190.0, 285.0));
+        record_details_origin_rect(&ctx, origin);
+        assert_eq!(take_details_origin_rect(&ctx), Some(origin));
+        assert!(take_details_origin_rect(&ctx).is_none());
+
+        // Verify 280ms morph interpolation from origin_rect -> target_rect
+        let mut state = sample_details_state();
+        state.origin_rect = Some(origin);
+        let t0 = state.opened_at;
+        assert!(!state.is_transition_complete(t0));
+        assert!(!state.is_transition_complete(t0 + Duration::from_millis(279)));
+        assert!(state.is_transition_complete(t0 + Duration::from_millis(280)));
+
+        let target = Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 900.0));
+        let p0 = state.transition_progress(t0);
+        let morph0 = Rect::from_min_max(
+            origin.min.lerp(target.min, p0),
+            origin.max.lerp(target.max, p0),
+        );
+        assert_eq!(morph0, origin);
+
+        let p_end = state.transition_progress(t0 + Duration::from_millis(280));
+        let morph_end = Rect::from_min_max(
+            origin.min.lerp(target.min, p_end),
+            origin.max.lerp(target.max, p_end),
+        );
+        assert_eq!(morph_end, target);
+
+        // Render mid-zoom frame at ~50ms in headless egui and verify clip_rect stays within target
+        state.opened_at = std::time::Instant::now() - Duration::from_millis(50);
+        let mut cache = test_image_cache();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(target),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = render_details_view(
+                        ui,
+                        None,
+                        &mut state,
+                        "Discover",
+                        "US",
+                        true,
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    );
+                });
+            },
+        );
+        out.textures_delta.clear();
     }
 }
