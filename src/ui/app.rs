@@ -3750,6 +3750,10 @@ impl eframe::App for CineVaultApp {
                                         Ok(saved) => {
                                             details_state.in_library = true;
                                             details_state.status = saved.status;
+                                            details_state.watch_priority =
+                                                crate::models::WatchPriority::from_i32(
+                                                    saved.watch_priority,
+                                                );
                                             details_state.paused_at_seconds =
                                                 saved.paused_at_seconds;
                                             details_state.timestamp_input =
@@ -3781,6 +3785,10 @@ impl eframe::App for CineVaultApp {
                                         Ok(saved) => {
                                             details_state.in_library = true;
                                             details_state.status = saved.status;
+                                            details_state.watch_priority =
+                                                crate::models::WatchPriority::from_i32(
+                                                    saved.watch_priority,
+                                                );
                                             details_state.paused_at_seconds =
                                                 saved.paused_at_seconds;
                                             details_state.timestamp_input =

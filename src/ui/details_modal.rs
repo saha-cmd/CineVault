@@ -435,7 +435,13 @@ pub fn render_details_view(
         ui.painter()
             .rect_filled(ui.max_rect(), CornerRadius::ZERO, theme::BG_WINDOW);
     }
-    let popup_was_open = egui::Popup::is_any_open(&ctx);
+    let watch_menu_state_id = egui::Id::unique("details_watch_status_menu_open");
+    let popup_was_open = egui::Popup::is_any_open(&ctx)
+        || ctx.data(|d| {
+            d.get_temp::<Option<String>>(watch_menu_state_id)
+                .flatten()
+                .is_some()
+        });
     let mut notes_active = false;
 
     // Immediately destroy any trailer state & player for Anime & Web Series
@@ -911,6 +917,9 @@ pub fn render_details_view(
         if state.trailer_fullscreen {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
+        ctx.data_mut(|d| {
+            d.remove::<Option<String>>(watch_menu_state_id);
+        });
         state.close_trailer();
     }
 
@@ -2422,8 +2431,13 @@ fn draw_watchlist_card(
                     ui.set_width(inner_w);
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
 
-                    let dropdown_id = ui.make_persistent_id("details_watch_status_dropdown");
-                    let is_open = egui::Popup::is_id_open(ui.ctx(), dropdown_id);
+                    let menu_state_id = egui::Id::unique("details_watch_status_menu_open");
+                    let menu_key = state.item.unique_key();
+                    let mut open_key = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<Option<String>>(menu_state_id).unwrap_or(None));
+                    let is_open = open_key.as_deref() == Some(menu_key.as_str());
+
                     let (trigger_rect, trigger_resp) =
                         ui.allocate_exact_size(vec2(176.0, 34.0), Sense::click());
                     let trigger_resp = trigger_resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -2438,7 +2452,9 @@ fn draw_watchlist_card(
                         },
                         Stroke::new(
                             1.0,
-                            if trigger_hov {
+                            if is_open {
+                                theme::BORDER_HOVER
+                            } else if trigger_resp.hovered() {
                                 Color32::from_rgb(0x3B, 0x47, 0x5E)
                             } else {
                                 Color32::from_rgb(0x2A, 0x33, 0x44)
@@ -2461,74 +2477,171 @@ fn draw_watchlist_card(
                         Pos2::new(trigger_rect.right() - 12.0 - 3.5, trigger_rect.center().y),
                         Color32::from_rgb(0x9C, 0xA3, 0xAF),
                     );
+
+                    let mut toggled_this_frame = false;
                     if trigger_resp.clicked() {
-                        egui::Popup::toggle_id(ui.ctx(), dropdown_id);
+                        open_key = if is_open {
+                            None
+                        } else {
+                            Some(menu_key.clone())
+                        };
+                        toggled_this_frame = true;
                     }
 
-                    egui::Popup::menu(&trigger_resp)
-                        .id(dropdown_id)
-                        .show(|ui| {
-                            ui.visuals_mut().window_fill = Color32::from_rgb(0x12, 0x16, 0x20);
-                            ui.visuals_mut().window_stroke =
-                                Stroke::new(1.0, Color32::from_rgb(0x2A, 0x33, 0x44));
-                            ui.visuals_mut().window_corner_radius = CornerRadius::same(10);
-                            let inner_w = 164.0_f32;
-                            ui.set_width(inner_w);
-                            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                            for st in WatchStatus::ALL {
-                                let is_selected = st == state.status;
-                                let (row_rect, row_resp) =
-                                    ui.allocate_exact_size(vec2(inner_w, 30.0), Sense::click());
-                                let row_resp = row_resp.on_hover_cursor(CursorIcon::PointingHand);
-                                if is_selected {
-                                    ui.painter().rect(
-                                        row_rect,
-                                        CornerRadius::same(7),
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 18),
-                                        Stroke::new(
-                                            1.0,
-                                            Color32::from_rgba_unmultiplied(255, 255, 255, 28),
-                                        ),
-                                        StrokeKind::Inside,
-                                    );
-                                } else if row_resp.hovered() {
-                                    ui.painter().rect_filled(
-                                        row_rect,
-                                        CornerRadius::same(7),
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 11),
-                                    );
-                                }
-                                theme::paint_status_dot(
-                                    ui.painter(),
-                                    Pos2::new(row_rect.left() + 10.0 + 3.5, row_rect.center().y),
-                                    st,
-                                );
-                                ui.painter().text(
-                                    Pos2::new(row_rect.left() + 25.0, row_rect.center().y),
-                                    egui::Align2::LEFT_CENTER,
-                                    st.as_str(),
-                                    egui::FontId::new(13.0, egui::FontFamily::Proportional),
-                                    if is_selected {
-                                        Color32::WHITE
-                                    } else {
-                                        Color32::from_rgb(0xE2, 0xE8, 0xF0)
-                                    },
-                                );
-                                if is_selected {
-                                    ui.painter().text(
-                                        Pos2::new(row_rect.right() - 10.0, row_rect.center().y),
-                                        egui::Align2::RIGHT_CENTER,
-                                        "✓",
-                                        egui::FontId::new(12.0, egui::FontFamily::Proportional),
-                                        Color32::from_rgb(0xCB, 0xD5, 0xE1),
-                                    );
-                                }
-                                if row_resp.clicked() {
-                                    state.status = st;
-                                    ui.close();
-                                }
+                    if open_key.as_deref() == Some(menu_key.as_str()) {
+                        let ctx = ui.ctx().clone();
+                        let menu_w = 176.0_f32;
+                        let inner_w = 164.0_f32;
+                        let menu_est_h = 5.0 * 30.0 + 4.0 * 2.0 + 12.0;
+                        let screen = ctx.viewport_rect();
+
+                        let pos_x = trigger_rect
+                            .left()
+                            .clamp(8.0, (screen.right() - menu_w - 8.0).max(8.0));
+                        let below_y = trigger_rect.bottom() + 6.0;
+                        let pos_y = if below_y + menu_est_h > screen.bottom() - 8.0
+                            && trigger_rect.top() - 6.0 - menu_est_h >= 8.0
+                        {
+                            trigger_rect.top() - 6.0 - menu_est_h
+                        } else {
+                            below_y.clamp(8.0, (screen.bottom() - menu_est_h - 8.0).max(8.0))
+                        };
+
+                        let mut esc_pressed = false;
+                        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+                            open_key = None;
+                            esc_pressed = true;
+                        }
+
+                        if !esc_pressed {
+                            let area_resp =
+                                egui::Area::new(egui::Id::unique("details_watch_status_popup"))
+                                    .order(egui::Order::Foreground)
+                                    .fixed_pos(Pos2::new(pos_x, pos_y))
+                                    .show(&ctx, |ui| {
+                                        egui::Frame::new()
+                                            .fill(Color32::from_rgb(0x12, 0x16, 0x20))
+                                            .stroke(Stroke::new(
+                                                1.0,
+                                                Color32::from_rgb(0x2A, 0x33, 0x44),
+                                            ))
+                                            .corner_radius(CornerRadius::same(10))
+                                            .inner_margin(Margin::same(6))
+                                            .show(ui, |ui| {
+                                                ui.set_width(inner_w);
+                                                ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                                                for st in WatchStatus::ALL {
+                                                    let is_selected = st == state.status;
+                                                    let (row_rect, row_resp) =
+                                                        ui.allocate_exact_size(
+                                                            vec2(inner_w, 30.0),
+                                                            Sense::click(),
+                                                        );
+                                                    let row_resp = row_resp
+                                                        .on_hover_cursor(CursorIcon::PointingHand);
+                                                    if is_selected {
+                                                        ui.painter().rect(
+                                                            row_rect,
+                                                            CornerRadius::same(7),
+                                                            Color32::from_rgba_unmultiplied(
+                                                                255, 255, 255, 18,
+                                                            ),
+                                                            Stroke::new(
+                                                                1.0,
+                                                                Color32::from_rgba_unmultiplied(
+                                                                    255, 255, 255, 28,
+                                                                ),
+                                                            ),
+                                                            StrokeKind::Inside,
+                                                        );
+                                                    } else if row_resp.hovered() {
+                                                        ui.painter().rect_filled(
+                                                            row_rect,
+                                                            CornerRadius::same(7),
+                                                            Color32::from_rgba_unmultiplied(
+                                                                255, 255, 255, 11,
+                                                            ),
+                                                        );
+                                                    }
+                                                    theme::paint_status_dot(
+                                                        ui.painter(),
+                                                        Pos2::new(
+                                                            row_rect.left() + 10.0 + 3.5,
+                                                            row_rect.center().y,
+                                                        ),
+                                                        st,
+                                                    );
+                                                    ui.painter().text(
+                                                        Pos2::new(
+                                                            row_rect.left() + 25.0,
+                                                            row_rect.center().y,
+                                                        ),
+                                                        egui::Align2::LEFT_CENTER,
+                                                        st.as_str(),
+                                                        egui::FontId::new(
+                                                            13.0,
+                                                            egui::FontFamily::Proportional,
+                                                        ),
+                                                        if is_selected {
+                                                            Color32::WHITE
+                                                        } else {
+                                                            Color32::from_rgb(0xE2, 0xE8, 0xF0)
+                                                        },
+                                                    );
+                                                    if is_selected {
+                                                        ui.painter().text(
+                                                            Pos2::new(
+                                                                row_rect.right() - 10.0,
+                                                                row_rect.center().y,
+                                                            ),
+                                                            egui::Align2::RIGHT_CENTER,
+                                                            "✓",
+                                                            egui::FontId::new(
+                                                                12.0,
+                                                                egui::FontFamily::Proportional,
+                                                            ),
+                                                            Color32::from_rgb(0xCB, 0xD5, 0xE1),
+                                                        );
+                                                    }
+                                                    if row_resp.clicked() {
+                                                        state.status = st;
+                                                        open_key = None;
+                                                        if st == WatchStatus::Completed {
+                                                            state.paused_at_seconds = 0;
+                                                            state.timestamp_input =
+                                                                "00:00".to_string();
+                                                        }
+                                                        if st != WatchStatus::WatchLater {
+                                                            state.watch_priority =
+                                                                WatchPriority::Normal;
+                                                        }
+                                                        if state.in_library {
+                                                            action =
+                                                                Some(DetailsViewAction::SaveEntry(
+                                                                    state.to_library_entry(),
+                                                                ));
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                    });
+
+                            if !toggled_this_frame
+                                && open_key.is_some()
+                                && ctx.input(|i| i.pointer.any_pressed())
+                                && let Some(pointer_pos) =
+                                    ctx.input(|i| i.pointer.interact_pos())
+                                && !area_resp.response.rect.contains(pointer_pos)
+                                && !trigger_rect.contains(pointer_pos)
+                            {
+                                open_key = None;
                             }
-                        });
+                        }
+                    }
+
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(menu_state_id, open_key));
+
                     if state.status == WatchStatus::Completed && state.paused_at_seconds != 0 {
                         state.paused_at_seconds = 0;
                         state.timestamp_input = "00:00".to_string();
@@ -6014,5 +6127,186 @@ mod tests {
                 "Watch Later Priority row must be hidden for {other_status:?}"
             );
         }
+    }
+
+    #[test]
+    fn details_watch_status_dropdown_opens_saves_dismisses_and_handles_escape() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let cache_dir = std::env::temp_dir().join(format!(
+            "cinevault_details_status_dropdown_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let mut cache = ImageCache::new(cache_dir.clone()).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = mpsc::channel();
+
+        let mut state = sample_details_state();
+        state.opened_at = std::time::Instant::now() - std::time::Duration::from_secs(2);
+        state.in_library = false;
+        state.status = WatchStatus::WatchLater;
+        state.watch_priority = WatchPriority::High;
+
+        let mut render = |state: &mut DetailsViewState,
+                          events: Vec<egui::Event>|
+         -> (Vec<(String, Rect)>, Option<DetailsViewAction>) {
+            let mut act = None;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 960.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    act = render_details_view(
+                        ui,
+                        None,
+                        state,
+                        "Discover",
+                        "US",
+                        true,
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    );
+                },
+            );
+            let texts = collect_text_rects(&out.shapes);
+            out.textures_delta.clear();
+            (texts, act)
+        };
+
+        // Click helper
+        let click_at = |state: &mut DetailsViewState,
+                        pos: Pos2,
+                        r: &mut dyn FnMut(&mut DetailsViewState, Vec<egui::Event>) -> (Vec<(String, Rect)>, Option<DetailsViewAction>)| {
+            let _ = r(state, vec![egui::Event::PointerMoved(pos)]);
+            let _ = r(
+                state,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            r(
+                state,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            )
+        };
+
+        // 1. Unsaved title: click trigger -> opens 5-status popup without Remove from Library
+        let (texts, _) = render(&mut state, vec![]);
+        let trigger_pos = texts
+            .iter()
+            .find(|(t, _)| t == "Watch Later")
+            .expect("missing Watch Later trigger")
+            .1
+            .center();
+        let _ = click_at(&mut state, trigger_pos, &mut render);
+        let (open_texts, _) = render(&mut state, vec![]);
+        for st in WatchStatus::ALL {
+            assert!(
+                open_texts.iter().any(|(t, _)| t == st.as_str()),
+                "missing status '{}' in dropdown",
+                st.as_str()
+            );
+        }
+        assert!(
+            !open_texts.iter().any(|(t, _)| t == "Remove from Library"),
+            "Details status dropdown must not render Remove from Library"
+        );
+
+        // 2. Click "Watching" (unsaved) -> updates state.status, hides priority row, does not emit SaveEntry
+        let watching_pos = open_texts
+            .iter()
+            .find(|(t, _)| t == "Watching")
+            .unwrap()
+            .1
+            .center();
+        let (_, act_unsaved) = click_at(&mut state, watching_pos, &mut render);
+        assert_eq!(state.status, WatchStatus::Watching);
+        assert_eq!(state.watch_priority, WatchPriority::Normal);
+        assert!(act_unsaved.is_none());
+        let (after_texts, _) = render(&mut state, vec![]);
+        assert!(!after_texts.iter().any(|(t, _)| t == "Watch Later Priority:"));
+        assert!(!after_texts.iter().any(|(t, _)| t == "Dropped"));
+
+        // 3. Saved title: open dropdown and click "Completed" -> immediately emits SaveEntry
+        state.in_library = true;
+        let trigger_pos = after_texts
+            .iter()
+            .find(|(t, _)| t == "Watching")
+            .unwrap()
+            .1
+            .center();
+        let _ = click_at(&mut state, trigger_pos, &mut render);
+        let (open_texts, _) = render(&mut state, vec![]);
+        let completed_pos = open_texts
+            .iter()
+            .find(|(t, _)| t == "Completed")
+            .unwrap()
+            .1
+            .center();
+        let (_, act_saved) = click_at(&mut state, completed_pos, &mut render);
+        assert_eq!(state.status, WatchStatus::Completed);
+        assert!(matches!(
+            act_saved,
+            Some(DetailsViewAction::SaveEntry(ref e)) if e.status == WatchStatus::Completed
+        ));
+
+        // 4. Open dropdown and press Escape -> closes dropdown ONLY (no Close action)
+        let (texts, _) = render(&mut state, vec![]);
+        let trigger_pos = texts
+            .iter()
+            .find(|(t, _)| t == "Completed")
+            .unwrap()
+            .1
+            .center();
+        let _ = click_at(&mut state, trigger_pos, &mut render);
+        let (_, esc_act) = render(
+            &mut state,
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(esc_act.is_none(), "Escape must close only dropdown, not Details View");
+        let (after_esc_texts, _) = render(&mut state, vec![]);
+        assert!(!after_esc_texts.iter().any(|(t, _)| t == "Dropped"));
+
+        // 5. Open dropdown and click outside -> closes cleanly
+        let _ = click_at(&mut state, trigger_pos, &mut render);
+        let (open_texts, _) = render(&mut state, vec![]);
+        assert!(open_texts.iter().any(|(t, _)| t == "Dropped"));
+        let _ = click_at(&mut state, Pos2::new(20.0, 20.0), &mut render);
+        let (after_outside_texts, _) = render(&mut state, vec![]);
+        assert!(!after_outside_texts.iter().any(|(t, _)| t == "Dropped"));
+
+        // 6. Open dropdown and click trigger a second time -> toggles closed cleanly
+        let _ = click_at(&mut state, trigger_pos, &mut render);
+        let (open_texts, _) = render(&mut state, vec![]);
+        assert!(open_texts.iter().any(|(t, _)| t == "Dropped"));
+        let _ = click_at(&mut state, trigger_pos, &mut render);
+        let (after_toggle_texts, _) = render(&mut state, vec![]);
+        assert!(!after_toggle_texts.iter().any(|(t, _)| t == "Dropped"));
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 }
