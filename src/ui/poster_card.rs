@@ -15,10 +15,12 @@ pub const INNER_WIDTH: f32 = 192.0;
 pub const POSTER_WIDTH: f32 = 192.0;
 pub const POSTER_HEIGHT: f32 = 272.0;
 pub const SPACING: f32 = 16.0;
-pub const TRENDING_SPACING: f32 = 14.0;
+pub const TRENDING_SPACING: f32 = 24.0;
+pub const TRENDING_ROW_SPACING: f32 = 26.0;
 pub const TITLE_HEIGHT: f32 = 36.0;
 pub const DISCOVER_CARD_RADIUS: u8 = 12;
-pub const DISCOVER_NARROW_BREAKPOINT: f32 = 900.0;
+pub const DISCOVER_HOVER_ZOOM_SCALE: f32 = 1.06;
+pub const DISCOVER_NARROW_BREAKPOINT: f32 = 980.0;
 
 pub fn grid_columns(available_width: f32) -> usize {
     let available = (available_width - 32.0).max(CARD_WIDTH);
@@ -28,7 +30,7 @@ pub fn grid_columns(available_width: f32) -> usize {
 }
 
 /// Computes `(columns, card_width, use_horizontal_strip)` for the Trending / Discover grid.
-/// Uses a responsive 6-column layout with `14.0` px spacing on standard viewports and switches
+/// Uses a responsive 6-column layout with `24.0` px spacing on standard viewports and switches
 /// to a horizontal strip on narrow windows so poster cards never become cramped.
 pub fn discover_grid_layout(available_width: f32) -> (usize, f32, bool) {
     if available_width < DISCOVER_NARROW_BREAKPOINT {
@@ -603,6 +605,316 @@ pub fn draw_discover_poster_card(
     )
 }
 
+pub struct DeferredDiscoverCard<'a> {
+    pub id_salt: String,
+    pub base_rect: Rect,
+    pub item: &'a MediaItem,
+    pub hover_t: f32,
+    pub this_active: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_discover_poster_card_visual(
+    ui: &mut egui::Ui,
+    _id_salt: &str,
+    base_rect: Rect,
+    item: &MediaItem,
+    hover_t: f32,
+    this_active: bool,
+    image_cache: &mut ImageCache,
+    runtime: &tokio::runtime::Runtime,
+    tx: &mpsc::Sender<AppEvent>,
+) {
+    let eased = theme::ease_out_cubic(hover_t);
+    let scale = 1.0 + (DISCOVER_HOVER_ZOOM_SCALE - 1.0) * eased;
+    let draw_rect = Rect::from_center_size(base_rect.center(), base_rect.size() * scale);
+    let scaled_radius = (DISCOVER_CARD_RADIUS as f32 * scale).round() as u8;
+    let rounding = CornerRadius::same(scaled_radius);
+
+    // Soft elevation drop shadow behind zoomed card
+    if eased > 0.01 {
+        let shadow = egui::epaint::Shadow {
+            offset: [0, (10.0 * eased).round() as i8],
+            blur: (24.0 * eased).round() as u8,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, (175.0 * eased).round() as u8),
+        };
+        ui.painter()
+            .add(egui::Shape::Rect(shadow.as_shape(draw_rect, rounding)));
+    }
+
+    // Poster artwork scaled seamlessly across draw_rect
+    paint_poster_artwork(
+        ui,
+        draw_rect,
+        &item.poster_path,
+        rounding,
+        image_cache,
+        runtime,
+        tx,
+    );
+
+    if hover_t > 0.01 {
+        let base_w = base_rect.width();
+        let base_h = base_rect.height();
+        let overlay_painter = ui.painter().with_clip_rect(draw_rect.intersect(ui.clip_rect()));
+
+        // 1. Dark translucent scrim
+        overlay_painter.rect_filled(
+            draw_rect,
+            rounding,
+            Color32::from_rgba_unmultiplied(10, 12, 16, (168.0 * hover_t) as u8),
+        );
+
+        // 2. Centered white circular play button (scaled with card)
+        let play_r = (base_w * 0.135).clamp(20.0, 26.0) * scale;
+        let play_center =
+            Pos2::new(draw_rect.center().x, draw_rect.center().y - (base_h * 0.07) * scale);
+        overlay_painter.circle_filled(
+            play_center,
+            play_r,
+            Color32::from_rgba_unmultiplied(255, 255, 255, (250.0 * hover_t) as u8),
+        );
+        let tri_center_x = play_center.x + play_r * 0.08;
+        let tri_half_h = play_r * 0.42;
+        let tri_w = play_r * 0.72;
+        let tri_left_x = tri_center_x - tri_w * 0.5;
+        let tri_right_x = tri_center_x + tri_w * 0.5;
+        let triangle = vec![
+            Pos2::new(tri_left_x, play_center.y - tri_half_h),
+            Pos2::new(tri_right_x, play_center.y),
+            Pos2::new(tri_left_x, play_center.y + tri_half_h),
+        ];
+        overlay_painter.add(egui::Shape::convex_polygon(
+            triangle,
+            Color32::from_rgba_unmultiplied(11, 13, 18, (255.0 * hover_t) as u8),
+            Stroke::NONE,
+        ));
+
+        // 3. Uppercase bold title (directly below play circle, up to 2 lines with ellipsis, scaled)
+        let pad_x = 12.0_f32 * scale;
+        let text_max_w = (draw_rect.width() - pad_x * 2.0).max(80.0);
+        let upper_title = item.title.trim().to_uppercase();
+        let title_font = egui::FontId::new(
+            (base_w * 0.078).clamp(12.5, 14.5) * scale,
+            egui::FontFamily::Proportional,
+        );
+        let title_color = Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * hover_t) as u8);
+        let mut title_job = egui::text::LayoutJob {
+            halign: Align::Center,
+            wrap: egui::text::TextWrapping {
+                max_width: text_max_w,
+                max_rows: 2,
+                break_anywhere: false,
+                overflow_character: Some('…'),
+            },
+            ..Default::default()
+        };
+        title_job.append(
+            &upper_title,
+            0.0,
+            egui::TextFormat {
+                font_id: title_font,
+                color: title_color,
+                ..Default::default()
+            },
+        );
+        let title_galley = overlay_painter.layout_job(title_job);
+        let title_top_y = play_center.y + play_r + 14.0 * scale;
+        let title_bottom_y = title_top_y + title_galley.size().y;
+        overlay_painter.galley(
+            Pos2::new(draw_rect.center().x, title_top_y),
+            title_galley,
+            Color32::WHITE,
+        );
+
+        // 4. Release year + gold star rating line (directly below title, scaled)
+        let year = item.release_year.trim();
+        let rating = item.primary_rating().map(|(_, r)| r).filter(|&r| r > 0.0);
+        if !year.is_empty() || rating.is_some() {
+            let meta_font = egui::FontId::new(
+                (base_w * 0.068).clamp(11.5, 13.0) * scale,
+                egui::FontFamily::Proportional,
+            );
+            let mut meta_job = egui::text::LayoutJob {
+                halign: Align::Center,
+                ..Default::default()
+            };
+            let year_color =
+                Color32::from_rgba_unmultiplied(0xE5, 0xE7, 0xEB, (255.0 * hover_t) as u8);
+            let gold_color = Color32::from_rgba_unmultiplied(
+                theme::GOLD_RATING.r(),
+                theme::GOLD_RATING.g(),
+                theme::GOLD_RATING.b(),
+                (255.0 * hover_t) as u8,
+            );
+            let score_color =
+                Color32::from_rgba_unmultiplied(0xF8, 0xFA, 0xFC, (255.0 * hover_t) as u8);
+
+            if !year.is_empty() {
+                meta_job.append(
+                    year,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: meta_font.clone(),
+                        color: year_color,
+                        ..Default::default()
+                    },
+                );
+            }
+            if !year.is_empty() && rating.is_some() {
+                meta_job.append(
+                    "   ",
+                    0.0,
+                    egui::TextFormat {
+                        font_id: meta_font.clone(),
+                        color: year_color,
+                        ..Default::default()
+                    },
+                );
+            }
+            if let Some(r) = rating {
+                meta_job.append(
+                    "★ ",
+                    0.0,
+                    egui::TextFormat {
+                        font_id: meta_font.clone(),
+                        color: gold_color,
+                        ..Default::default()
+                    },
+                );
+                meta_job.append(
+                    &format!("{r:.1}"),
+                    0.0,
+                    egui::TextFormat {
+                        font_id: meta_font,
+                        color: score_color,
+                        ..Default::default()
+                    },
+                );
+            }
+
+            let meta_galley = overlay_painter.layout_job(meta_job);
+            let meta_top_y = title_bottom_y + 6.0 * scale;
+            overlay_painter.galley(
+                Pos2::new(draw_rect.center().x, meta_top_y),
+                meta_galley,
+                Color32::WHITE,
+            );
+        }
+
+        // Outer soft gold glow scaled by eased hover progress
+        ui.painter().rect_stroke(
+            draw_rect,
+            rounding,
+            Stroke::new(
+                2.0,
+                Color32::from_rgba_unmultiplied(0xE8, 0xB0, 0x4B, (36.0 * eased).round() as u8),
+            ),
+            StrokeKind::Outside,
+        );
+    }
+
+    // 5. Subtle border (interpolated resting -> hovered)
+    let border_color = if this_active || eased > 0.01 {
+        let rest_b = theme::BORDER_CARD;
+        let hov_b = theme::BORDER_HOVER;
+        let lerp_u8 = |a: u8, b: u8, t: f32| -> u8 {
+            (a as f32 + (b as f32 - a as f32) * t)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        Color32::from_rgba_unmultiplied(
+            lerp_u8(rest_b.r(), hov_b.r(), eased),
+            lerp_u8(rest_b.g(), hov_b.g(), eased),
+            lerp_u8(rest_b.b(), hov_b.b(), eased),
+            lerp_u8(rest_b.a(), hov_b.a(), eased),
+        )
+    } else {
+        theme::BORDER_CARD
+    };
+    ui.painter().rect_stroke(
+        draw_rect,
+        rounding,
+        Stroke::new(1.0, border_color),
+        StrokeKind::Inside,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn layout_discover_poster_card<'a>(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    card_width: f32,
+    item: &'a MediaItem,
+    _saved_status: Option<WatchStatus>,
+    _saved_priority: WatchPriority,
+    hovered_card_id: &mut Option<String>,
+    image_cache: &mut ImageCache,
+    runtime: &tokio::runtime::Runtime,
+    tx: &mpsc::Sender<AppEvent>,
+) -> (Option<PosterCardAction>, Option<DeferredDiscoverCard<'a>>) {
+    let mut action: Option<PosterCardAction> = None;
+    let item_key = item.unique_key();
+    let poster_h = (card_width * 1.5).round();
+
+    // Allocate exact unscaled 2:3 slot; all hit-testing uses base_rect so edges never oscillate
+    let (base_rect, poster_resp) =
+        ui.allocate_exact_size(vec2(card_width, poster_h), Sense::click());
+
+    if poster_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let this_active =
+        ui.rect_contains_pointer(base_rect) || poster_resp.hovered() || poster_resp.has_focus();
+
+    if this_active {
+        *hovered_card_id = Some(item_key);
+    } else if hovered_card_id.as_deref() == Some(item_key.as_str()) {
+        *hovered_card_id = None;
+    }
+
+    let hover_t = ui.ctx().animate_bool_with_time(
+        ui.make_persistent_id(format!("disc_hover_anim_{id_salt}")),
+        this_active,
+        0.14,
+    );
+
+    if poster_resp.clicked() {
+        let eased = theme::ease_out_cubic(hover_t);
+        let scale = 1.0 + (DISCOVER_HOVER_ZOOM_SCALE - 1.0) * eased;
+        let draw_rect = Rect::from_center_size(base_rect.center(), base_rect.size() * scale);
+        crate::ui::details_modal::record_details_origin_rect(ui.ctx(), draw_rect);
+        action = Some(PosterCardAction::OpenDetails);
+    }
+
+    let deferred = if hover_t > 0.01 {
+        Some(DeferredDiscoverCard {
+            id_salt: id_salt.to_string(),
+            base_rect,
+            item,
+            hover_t,
+            this_active,
+        })
+    } else {
+        paint_discover_poster_card_visual(
+            ui,
+            id_salt,
+            base_rect,
+            item,
+            hover_t,
+            this_active,
+            image_cache,
+            runtime,
+            tx,
+        );
+        None
+    };
+
+    (action, deferred)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_discover_poster_card_with_priority(
     ui: &mut egui::Ui,
@@ -616,276 +928,31 @@ pub fn draw_discover_poster_card_with_priority(
     runtime: &tokio::runtime::Runtime,
     tx: &mpsc::Sender<AppEvent>,
 ) -> Option<PosterCardAction> {
-    let mut action: Option<PosterCardAction> = None;
-    let item_key = item.unique_key();
-    let poster_h = (card_width * 1.5).round();
-    let footer_pad_x = 10.0_f32;
-    let footer_pad_y = 10.0_f32;
-    let inner_w = (card_width - footer_pad_x * 2.0).max(100.0);
-    let secondary_tmdb =
-        (item.imdb_rating > 0.0 && item.tmdb_rating > 0.0).then_some(item.tmdb_rating);
-
-    let status_menu_state_id = egui::Id::unique("poster_status_menu_open");
-    let mut open_status_menu = ui
-        .ctx()
-        .data(|d| d.get_temp::<Option<String>>(status_menu_state_id).unwrap_or(None));
-    let status_menu_open = open_status_menu.as_deref() == Some(id_salt);
-    let mut pill_btn_rect: Option<Rect> = None;
-
-    let is_active = hovered_card_id.as_deref() == Some(item_key.as_str()) || status_menu_open;
-
-    let mut focus_hit = false;
-
-    let frame = egui::Frame::new()
-        .fill(if is_active {
-            theme::BG_CARD_HOVER
-        } else {
-            theme::BG_CARD
-        })
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(DISCOVER_CARD_RADIUS))
-        .inner_margin(Margin::ZERO);
-
-    let frame_resp = frame.show(ui, |ui| {
-        ui.set_width(card_width);
-        ui.set_max_width(card_width);
-
-        ui.vertical(|ui| {
-            ui.set_width(card_width);
-            ui.set_max_width(card_width);
-            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-
-            // 1. Poster artwork (2:3 aspect ratio, top corners rounded 12px) + floating top-right rating pill
-            let (poster_rect, poster_resp) =
-                ui.allocate_exact_size(vec2(card_width, poster_h), Sense::click());
-            paint_poster_artwork(
-                ui,
-                poster_rect,
-                &item.poster_path,
-                CornerRadius {
-                    nw: DISCOVER_CARD_RADIUS,
-                    ne: DISCOVER_CARD_RADIUS,
-                    sw: 0,
-                    se: 0,
-                },
-                image_cache,
-                runtime,
-                tx,
-            );
-            paint_floating_rating_badge(
-                ui,
-                poster_rect,
-                item.primary_rating(),
-                secondary_tmdb,
-                &poster_resp,
-            );
-            if saved_status == Some(WatchStatus::WatchLater) {
-                paint_watch_priority_badge(ui, poster_rect, saved_priority);
-            }
-            if poster_resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            if poster_resp.clicked() {
-                action = Some(PosterCardAction::OpenDetails);
-            }
-            if poster_resp.has_focus() {
-                focus_hit = true;
-            }
-
-            // 2. Left-Aligned Footer (10px horizontal & vertical padding)
-            egui::Frame::new()
-                .fill(Color32::TRANSPARENT)
-                .inner_margin(Margin::symmetric(footer_pad_x as i8, footer_pad_y as i8))
-                .show(ui, |ui| {
-                    ui.set_width(inner_w);
-                    ui.set_max_width(inner_w);
-                    ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-
-                    // Title (Left-aligned 13.5px bold #F8FAFC, single-line ellipsis)
-                    ui.allocate_ui_with_layout(
-                        vec2(inner_w, 18.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.set_max_width(inner_w);
-                            let title_resp = ui.add(
-                                egui::Label::new(
-                                    RichText::new(&item.title)
-                                        .size(13.5)
-                                        .strong()
-                                        .color(theme::TEXT_PRIMARY),
-                                )
-                                .truncate()
-                                .selectable(false)
-                                .sense(Sense::click()),
-                            );
-                            if title_resp.hovered() {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                            }
-                            if title_resp.clicked() {
-                                action = Some(PosterCardAction::OpenDetails);
-                            }
-                            if title_resp.has_focus() {
-                                focus_hit = true;
-                            }
-                        },
-                    );
-
-                    // Release Year (Left-aligned 12.0px #9CA3AF, 2.0px gap)
-                    let year_text = if !item.release_year.trim().is_empty() {
-                        item.release_year.trim()
-                    } else {
-                        "—"
-                    };
-                    ui.allocate_ui_with_layout(
-                        vec2(inner_w, 16.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.set_max_width(inner_w);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(year_text)
-                                        .size(12.0)
-                                        .color(theme::TEXT_MUTED),
-                                )
-                                .truncate()
-                                .selectable(false),
-                            );
-                        },
-                    );
-
-                    // 8.0px top gap (2.0 from item_spacing + 6.0) above 28.0px bottom status slot
-                    ui.add_space(6.0);
-
-                    let pill_h = 28.0;
-                    if let Some(status) = saved_status {
-                        let pill_resp = draw_status_pill_trigger(
-                            ui,
-                            vec2(inner_w, pill_h),
-                            CornerRadius::same(8),
-                            status,
-                            11.5,
-                            status_menu_open,
-                        );
-                        pill_btn_rect = Some(pill_resp.rect);
-                        if pill_resp.has_focus() {
-                            focus_hit = true;
-                        }
-                        if pill_resp.clicked() {
-                            open_status_menu = if status_menu_open {
-                                None
-                            } else {
-                                Some(id_salt.to_string())
-                            };
-                        }
-                    } else if is_active {
-                        let add_btn = egui::Button::new(
-                            RichText::new("+ Add to Library")
-                                .size(11.5)
-                                .color(if status_menu_open {
-                                    Color32::WHITE
-                                } else {
-                                    Color32::from_rgb(0xCB, 0xD5, 0xE1)
-                                }),
-                        )
-                        .fill(if status_menu_open {
-                            Color32::from_rgb(0x28, 0x31, 0x42)
-                        } else {
-                            Color32::from_rgb(0x20, 0x26, 0x32)
-                        })
-                        .stroke(Stroke::new(
-                            1.0,
-                            if status_menu_open {
-                                theme::BORDER_HOVER
-                            } else {
-                                theme::GOLD_BORDER_SUBTLE
-                            },
-                        ))
-                        .corner_radius(CornerRadius::same(8))
-                        .min_size(vec2(inner_w, pill_h));
-
-                        let add_resp = ui
-                            .add(add_btn)
-                            .on_hover_cursor(CursorIcon::PointingHand);
-                        pill_btn_rect = Some(add_resp.rect);
-                        if add_resp.has_focus() {
-                            focus_hit = true;
-                        }
-                        if add_resp.clicked() {
-                            open_status_menu = if status_menu_open {
-                                None
-                            } else {
-                                Some(id_salt.to_string())
-                            };
-                        }
-                    } else {
-                        // Clean empty dark footer space at rest while reserving uniform 28.0px slot height
-                        ui.allocate_space(vec2(inner_w, pill_h));
-                    }
-                });
-        });
-    });
-
-    if let Some(anchor_rect) = pill_btn_rect
-        && let Some(choice) = render_status_picker_popup_with_priority(
-            ui.ctx(),
-            &format!("poster_status_popup_{id_salt}"),
-            anchor_rect,
-            &mut open_status_menu,
-            id_salt,
-            saved_status,
-            Some(saved_priority),
-        )
-    {
-        action = Some(match choice {
-            StatusPickerChoice::SetStatus(st) => PosterCardAction::SetStatus(st),
-            StatusPickerChoice::SetWatchPriority(p) => PosterCardAction::SetWatchPriority(p),
-            StatusPickerChoice::RemoveFromLibrary => PosterCardAction::RemoveFromLibrary,
-        });
-    }
-    let status_menu_still_open = open_status_menu.as_deref() == Some(id_salt);
-    ui.ctx()
-        .data_mut(|d| d.insert_temp(status_menu_state_id, open_status_menu));
-
-    let card_rect = Rect::from_min_size(
-        frame_resp.response.rect.min,
-        vec2(card_width, frame_resp.response.rect.height()),
+    let (action, deferred) = layout_discover_poster_card(
+        ui,
+        id_salt,
+        card_width,
+        item,
+        saved_status,
+        saved_priority,
+        hovered_card_id,
+        image_cache,
+        runtime,
+        tx,
     );
-    let pointer_in_card = ui.rect_contains_pointer(card_rect);
-    let this_active = pointer_in_card || focus_hit || status_menu_still_open;
-
-    if this_active {
-        *hovered_card_id = Some(item_key);
-    } else if hovered_card_id.as_deref() == Some(item_key.as_str()) {
-        *hovered_card_id = None;
-    }
-
-    let border_stroke = Stroke::new(
-        1.0,
-        if this_active {
-            theme::BORDER_HOVER
-        } else {
-            theme::BORDER_CARD
-        },
-    );
-    if this_active {
-        ui.painter().rect_stroke(
-            card_rect,
-            CornerRadius::same(DISCOVER_CARD_RADIUS),
-            Stroke::new(2.0, Color32::from_rgba_unmultiplied(0xE8, 0xB0, 0x4B, 28)),
-            StrokeKind::Outside,
+    if let Some(d) = deferred {
+        paint_discover_poster_card_visual(
+            ui,
+            &d.id_salt,
+            d.base_rect,
+            d.item,
+            d.hover_t,
+            d.this_active,
+            image_cache,
+            runtime,
+            tx,
         );
     }
-    ui.painter().rect_stroke(
-        card_rect,
-        CornerRadius::same(DISCOVER_CARD_RADIUS),
-        border_stroke,
-        StrokeKind::Inside,
-    );
-
-    if matches!(action, Some(PosterCardAction::OpenDetails)) {
-        crate::ui::details_modal::record_details_origin_rect(ui.ctx(), card_rect);
-    }
-
     action
 }
 
@@ -1435,12 +1502,14 @@ mod tests {
 
     #[test]
     fn discover_grid_layout_is_6_columns_and_horizontal_on_narrow() {
-        let (cols_narrow, card_narrow, strip_narrow) = discover_grid_layout(760.0);
-        assert!(strip_narrow);
-        assert_eq!(cols_narrow, 1);
-        assert!(card_narrow >= 140.0);
+        for narrow_w in [760.0_f32, 960.0, 979.0] {
+            let (cols_narrow, card_narrow, strip_narrow) = discover_grid_layout(narrow_w);
+            assert!(strip_narrow, "expected strip below 980px for width={narrow_w}");
+            assert_eq!(cols_narrow, 1);
+            assert!(card_narrow >= 140.0);
+        }
 
-        for width in [960.0_f32, 1024.0, 1324.0, 1480.0] {
+        for width in [980.0_f32, 1024.0, 1280.0, 1324.0, 1480.0] {
             let (cols, card_w, strip) = discover_grid_layout(width);
             assert!(!strip);
             assert_eq!(cols, 6);
@@ -1450,10 +1519,12 @@ mod tests {
                 "width={width} exceeded by total_used={total_used}"
             );
         }
+        assert_eq!(TRENDING_SPACING, 24.0);
+        assert_eq!(TRENDING_ROW_SPACING, 26.0);
     }
 
     #[test]
-    fn discover_cards_vertical_portrait_and_status_pills() {
+    fn discover_cards_are_poster_only_at_rest_and_reveal_hover_overlay() {
         let ctx = egui::Context::default();
         theme::apply_theme(&ctx);
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1465,7 +1536,7 @@ mod tests {
             2,
             "tv",
             false,
-            "A Remarkably Long Web Series Title That Truncates Single Line Cleanly",
+            "A Remarkably Long Web Series Title That Truncates At Two Lines Cleanly",
         );
 
         let mut short_rect = Rect::NOTHING;
@@ -1473,328 +1544,176 @@ mod tests {
         let mut hovered_id: Option<String> = None;
         let mut shapes = Vec::new();
 
-        for _ in 0..2 {
-            shapes = run_headless_frame(&ctx, vec2(1024.0, 680.0), |ui| {
-                ui.horizontal_top(|ui| {
-                    let r1 = ui.scope(|ui| {
-                        draw_discover_poster_card(
-                            ui,
-                            "d1",
-                            180.0,
-                            &short_item,
-                            None,
-                            &mut hovered_id,
-                            &mut cache,
-                            &rt,
-                            &tx,
-                        );
-                    });
-                    short_rect = r1.response.rect;
+        // 1. Resting state: exact 2:3 poster-only tiles, no title/year/rating/status text
+        for step in 0..2 {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 680.0))),
+                    time: Some(step as f64 * 0.2),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.horizontal_top(|ui| {
+                        let r1 = ui.scope(|ui| {
+                            draw_discover_poster_card(
+                                ui,
+                                "d1",
+                                180.0,
+                                &short_item,
+                                None,
+                                &mut hovered_id,
+                                &mut cache,
+                                &rt,
+                                &tx,
+                            );
+                        });
+                        short_rect = r1.response.rect;
 
-                    let r2 = ui.scope(|ui| {
-                        draw_discover_poster_card(
-                            ui,
-                            "d2",
-                            180.0,
-                            &long_item,
-                            Some(WatchStatus::Watching),
-                            &mut hovered_id,
-                            &mut cache,
-                            &rt,
-                            &tx,
-                        );
+                        let r2 = ui.scope(|ui| {
+                            draw_discover_poster_card(
+                                ui,
+                                "d2",
+                                180.0,
+                                &long_item,
+                                Some(WatchStatus::Watching),
+                                &mut hovered_id,
+                                &mut cache,
+                                &rt,
+                                &tx,
+                            );
+                        });
+                        long_rect = r2.response.rect;
                     });
-                    long_rect = r2.response.rect;
-                });
-            });
+                },
+            );
+            shapes = out.shapes;
+            out.textures_delta.clear();
         }
 
-        // Exact width, 2:3 portrait orientation, equal heights regardless of title length
+        // Exact width and 2:3 height (180 x 270)
         assert!((short_rect.width() - 180.0).abs() < 0.5, "short={short_rect:?}");
+        assert!((short_rect.height() - 270.0).abs() < 0.5, "short={short_rect:?}");
         assert!((long_rect.width() - 180.0).abs() < 0.5, "long={long_rect:?}");
-        assert!(short_rect.height() > short_rect.width());
+        assert!((long_rect.height() - 270.0).abs() < 0.5, "long={long_rect:?}");
+
+        let resting_texts = collect_text_rects(&shapes);
+        assert!(!resting_texts.iter().any(|(t, _)| t.to_uppercase().contains("DUNE")));
+        assert!(!resting_texts.iter().any(|(t, _)| t.contains("2026")));
+        assert!(!resting_texts.iter().any(|(t, _)| t.contains("★")));
+        assert!(!resting_texts.iter().any(|(t, _)| t == "Watching"));
+        assert!(!resting_texts.iter().any(|(t, _)| t == "+ Add to Library"));
+
+        // 2. Hover short card and advance RawInput::time past 0.14s animation duration
+        let hover_pos = short_rect.center();
+        let mut hover_rect = Rect::NOTHING;
+        let mut hover_shapes = Vec::new();
+        for t in [1.0_f64, 1.25] {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 680.0))),
+                    time: Some(t),
+                    events: vec![egui::Event::PointerMoved(hover_pos)],
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.horizontal_top(|ui| {
+                        let r1 = ui.scope(|ui| {
+                            draw_discover_poster_card(
+                                ui,
+                                "d1",
+                                180.0,
+                                &short_item,
+                                None,
+                                &mut hovered_id,
+                                &mut cache,
+                                &rt,
+                                &tx,
+                            );
+                        });
+                        hover_rect = r1.response.rect;
+                    });
+                },
+            );
+            hover_shapes = out.shapes;
+            out.textures_delta.clear();
+        }
+
+        // Zero layout shift on hover (slot stays exactly 180 x 270)
+        assert!((hover_rect.width() - 180.0).abs() < 0.5);
+        assert!((hover_rect.height() - 270.0).abs() < 0.5);
+        assert_eq!(hovered_id.as_deref(), Some(short_item.unique_key().as_str()));
+
+        // Painted card rect scales to ~1.06x centered on base_rect.center()
+        let expected_zoom_w = 180.0 * DISCOVER_HOVER_ZOOM_SCALE;
+        let expected_zoom_h = 270.0 * DISCOVER_HOVER_ZOOM_SCALE;
+        let mut zoomed_rect: Option<Rect> = None;
+        fn find_largest_rect(s: &egui::Shape, best: &mut Option<Rect>) {
+            match s {
+                egui::Shape::Rect(rs)
+                    if rs.fill == Color32::from_rgb(0x16, 0x1C, 0x29)
+                        && rs.rect.width() > 185.0
+                        && rs.rect.width() < 210.0 =>
+                {
+                    if best.map_or(true, |b| rs.rect.area() > b.area()) {
+                        *best = Some(rs.rect);
+                    }
+                }
+                egui::Shape::Vec(v) => {
+                    for ch in v {
+                        find_largest_rect(ch, best);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &hover_shapes {
+            find_largest_rect(&cs.shape, &mut zoomed_rect);
+        }
+        let zrect = zoomed_rect.expect("expected zoomed ~1.06x painted rect on hover");
         assert!(
-            (short_rect.height() - long_rect.height()).abs() < 0.5,
-            "short_h={} long_h={}",
-            short_rect.height(),
-            long_rect.height()
+            (zrect.width() - expected_zoom_w).abs() < 1.0
+                && (zrect.height() - expected_zoom_h).abs() < 1.0,
+            "zoomed rect {zrect:?} != expected {expected_zoom_w}x{expected_zoom_h}"
+        );
+        assert!(
+            (zrect.center().x - hover_rect.center().x).abs() < 0.5
+                && (zrect.center().y - hover_rect.center().y).abs() < 0.5,
+            "zoomed rect center {:?} != base center {:?}",
+            zrect.center(),
+            hover_rect.center()
         );
 
-        let texts = collect_text_rects(&shapes);
-        // Untracked card footer is clean/empty at rest; tracked card shows "Watching"
-        assert!(!texts
-            .iter()
-            .any(|(t, r)| t == "+ Add to Library" && short_rect.contains(r.center())));
-        assert!(texts
-            .iter()
-            .any(|(t, r)| t == "Watching" && long_rect.contains(r.center())));
-        // Redundant category badges are removed from grid cards
-        assert!(!texts
-            .iter()
-            .any(|(t, r)| t == "Web Series" && long_rect.contains(r.center())));
+        let hover_texts = collect_text_rects(&hover_shapes);
+        assert!(hover_texts.iter().any(|(t, _)| t == "DUNE"));
+        assert!(hover_texts.iter().any(|(t, _)| t.contains("2026")));
+        assert!(hover_texts.iter().any(|(t, _)| t.contains("★ 8.4")));
 
-        // Verify floating rating badge, left-aligned year, title, and poster stack cleanly
-        let title_rect = texts
-            .iter()
-            .find(|(t, r)| t == "Dune" && short_rect.contains(r.center()))
-            .expect("missing Dune title")
-            .1;
-        let short_year_rect = texts
-            .iter()
-            .find(|(t, r)| t == "2026" && short_rect.contains(r.center()))
-            .expect("missing 2026 in short card")
-            .1;
-        assert!((title_rect.left() - short_year_rect.left()).abs() < 2.0);
-        assert!(title_rect.left() < short_rect.left() + 18.0);
-
-        let year_rect = texts
-            .iter()
-            .find(|(t, r)| t == "2026" && long_rect.contains(r.center()))
-            .unwrap_or_else(|| panic!("missing 2026 in long card {long_rect:?}; texts={texts:?}"))
-            .1;
-        let rating_rect = texts
-            .iter()
-            .find(|(t, r)| t == "★ 8.4" && long_rect.contains(r.center()))
-            .unwrap_or_else(|| panic!("missing rating in long card {long_rect:?}; texts={texts:?}"))
-            .1;
-        let poster_label = texts
-            .iter()
-            .find(|(t, r)| t == "No Poster" && long_rect.contains(r.center()))
-            .expect("missing poster placeholder in long card")
-            .1;
-
-        assert!(rating_rect.top() < poster_label.top());
-        assert!(rating_rect.right() <= long_rect.right());
-        assert!(poster_label.bottom() < year_rect.top());
-
-        // Hovering untracked card reveals "+ Add to Library" without changing card height
-        hovered_id = Some(short_item.unique_key());
-        let hovered_shapes = run_headless_frame(&ctx, vec2(1024.0, 680.0), |ui| {
-            hovered_id = Some(short_item.unique_key());
-            draw_discover_poster_card(
-                ui,
-                "d1",
-                180.0,
-                &short_item,
-                None,
-                &mut hovered_id,
-                &mut cache,
-                &rt,
-                &tx,
-            );
-        });
-        let hovered_texts = collect_text_rects(&hovered_shapes);
-        assert!(hovered_texts
-            .iter()
-            .any(|(t, r)| t == "+ Add to Library" && short_rect.contains(r.center())));
-    }
-
-    #[test]
-    fn hover_card_add_button_opens_6_status_picker_and_selects_status() {
-        let ctx = egui::Context::default();
-        theme::apply_theme(&ctx);
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let (tx, _rx) = mpsc::channel();
-        let mut cache = test_image_cache();
-        let item = sample_media_item(99, "tv", false, "Andor");
-        let mut hovered_id: Option<String> = Some(item.unique_key());
-
-        // Frame 1: reveal "+ Add to Library" and locate its center
-        let mut shapes = run_headless_frame(&ctx, vec2(1024.0, 680.0), |ui| {
-            hovered_id = Some(item.unique_key());
-            draw_discover_poster_card(
-                ui,
-                "p_add_test",
-                180.0,
-                &item,
-                None,
-                &mut hovered_id,
-                &mut cache,
-                &rt,
-                &tx,
-            );
-        });
-        let add_pos = collect_text_rects(&shapes)
-            .into_iter()
-            .find(|(t, _)| t == "+ Add to Library")
-            .expect("missing + Add to Library")
-            .1
-            .center();
-
-        // Hover over the card at add_pos for 2 frames so "+ Add to Library" is rendered and registered for hit-testing
-        for _ in 0..2 {
-            let mut out = ctx.run_ui(
-                RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 680.0))),
-                    events: vec![egui::Event::PointerMoved(add_pos)],
-                    ..Default::default()
-                },
-                |ui| {
-                    draw_discover_poster_card(
-                        ui,
-                        "p_add_test",
-                        180.0,
-                        &item,
-                        None,
-                        &mut hovered_id,
-                        &mut cache,
-                        &rt,
-                        &tx,
-                    );
-                },
-            );
-            out.textures_delta.clear();
-        }
-
-        // Click "+ Add to Library"
-        for pressed in [true, false] {
-            let mut out = ctx.run_ui(
-                RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 680.0))),
-                    events: vec![
-                        egui::Event::PointerMoved(add_pos),
-                        egui::Event::PointerButton {
-                            pos: add_pos,
-                            button: egui::PointerButton::Primary,
-                            pressed,
-                            modifiers: egui::Modifiers::NONE,
-                        },
-                    ],
-                    ..Default::default()
-                },
-                |ui| {
-                    draw_discover_poster_card(
-                        ui,
-                        "p_add_test",
-                        180.0,
-                        &item,
-                        None,
-                        &mut hovered_id,
-                        &mut cache,
-                        &rt,
-                        &tx,
-                    );
-                },
-            );
-            out.textures_delta.clear();
-        }
-        // Settle two frames for Area sizing
-        for _ in 0..2 {
-            shapes = run_headless_frame(&ctx, vec2(1024.0, 680.0), |ui| {
-                draw_discover_poster_card(
-                    ui,
-                    "p_add_test",
-                    180.0,
-                    &item,
-                    None,
-                    &mut hovered_id,
-                    &mut cache,
-                    &rt,
-                    &tx,
-                );
-            });
-        }
-
-        let menu_texts = collect_text_rects(&shapes);
-        for status in WatchStatus::ALL {
-            assert!(
-                menu_texts.iter().any(|(t, _)| t == status.as_str()),
-                "missing status '{}' in popup menu: {menu_texts:?}",
-                status.as_str()
-            );
-        }
-
-        // Click "Watching" option inside popup
-        let watching_pos = menu_texts
-            .iter()
-            .find(|(t, _)| t == "Watching")
-            .unwrap()
-            .1
-            .center();
-        let mut picked_action: Option<PosterCardAction> = None;
-        for pressed in [true, false] {
-            let mut out = ctx.run_ui(
-                RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 680.0))),
-                    events: vec![
-                        egui::Event::PointerMoved(watching_pos),
-                        egui::Event::PointerButton {
-                            pos: watching_pos,
-                            button: egui::PointerButton::Primary,
-                            pressed,
-                            modifiers: egui::Modifiers::NONE,
-                        },
-                    ],
-                    ..Default::default()
-                },
-                |ui| {
-                    if let Some(act) = draw_discover_poster_card(
-                        ui,
-                        "p_add_test",
-                        180.0,
-                        &item,
-                        None,
-                        &mut hovered_id,
-                        &mut cache,
-                        &rt,
-                        &tx,
-                    ) {
-                        picked_action = Some(act);
+        // Verify white play circle is painted (Color32 stores premultiplied RGBA, so alpha=250 -> RGB=250)
+        let has_play_circle = hover_shapes.iter().any(|cs| {
+            fn find_circle(s: &egui::Shape) -> bool {
+                match s {
+                    egui::Shape::Circle(c) => {
+                        c.fill.r() >= 240 && c.fill.g() >= 240 && c.fill.b() >= 240 && c.radius >= 20.0
                     }
-                },
-            );
-            out.textures_delta.clear();
-        }
-        assert!(matches!(
-            picked_action,
-            Some(PosterCardAction::SetStatus(WatchStatus::Watching))
-        ));
-    }
+                    egui::Shape::Vec(v) => v.iter().any(find_circle),
+                    _ => false,
+                }
+            }
+            find_circle(&cs.shape)
+        });
+        assert!(has_play_circle, "expected white circular play button on hover");
 
-    #[test]
-    fn saved_discover_card_status_pill_opens_picker_and_switches_status() {
-        let ctx = egui::Context::default();
-        theme::apply_theme(&ctx);
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let (tx, _rx) = mpsc::channel();
-        let mut cache = test_image_cache();
-        let item = sample_media_item(404, "movie", false, "Saved Title");
-        let mut hovered_id: Option<String> = None;
-
-        // 1. Render saved card at rest with Watching status
-        let mut shapes = Vec::new();
-        for _ in 0..2 {
-            shapes = run_headless_frame(&ctx, vec2(1024.0, 680.0), |ui| {
-                draw_discover_poster_card(
-                    ui,
-                    "p_saved_test",
-                    180.0,
-                    &item,
-                    Some(WatchStatus::Watching),
-                    &mut hovered_id,
-                    &mut cache,
-                    &rt,
-                    &tx,
-                );
-            });
-        }
-        let texts = collect_text_rects(&shapes);
-        let pill_pos = texts
-            .iter()
-            .find(|(t, _)| t == "Watching")
-            .expect("missing saved Watching pill")
-            .1
-            .center();
-
-        // 2. Click saved status pill -> opens 6-status foreground popup + Remove from Library
-        for pressed in [true, false] {
+        // 3. Clicking hovered card returns OpenDetails and records zoomed draw_rect as origin
+        let mut clicked_action: Option<PosterCardAction> = None;
+        for (idx, pressed) in [true, false].into_iter().enumerate() {
             let mut out = ctx.run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 680.0))),
+                    time: Some(1.3 + idx as f64 * 0.05),
                     events: vec![
-                        egui::Event::PointerMoved(pill_pos),
+                        egui::Event::PointerMoved(hover_pos),
                         egui::Event::PointerButton {
-                            pos: pill_pos,
+                            pos: hover_pos,
                             button: egui::PointerButton::Primary,
                             pressed,
                             modifiers: egui::Modifiers::NONE,
@@ -1803,11 +1722,52 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
+                    ui.horizontal_top(|ui| {
+                        ui.scope(|ui| {
+                            if let Some(act) = draw_discover_poster_card(
+                                ui,
+                                "d1",
+                                180.0,
+                                &short_item,
+                                None,
+                                &mut hovered_id,
+                                &mut cache,
+                                &rt,
+                                &tx,
+                            ) {
+                                clicked_action = Some(act);
+                            }
+                        });
+                    });
+                },
+            );
+            out.textures_delta.clear();
+        }
+        assert!(matches!(clicked_action, Some(PosterCardAction::OpenDetails)));
+        let recorded_origin = crate::ui::details_modal::take_details_origin_rect(&ctx)
+            .expect("expected zoomed draw_rect recorded as details origin");
+        assert!(
+            (recorded_origin.width() - expected_zoom_w).abs() < 1.0
+                && (recorded_origin.height() - expected_zoom_h).abs() < 1.0,
+            "origin rect {recorded_origin:?} != zoomed {expected_zoom_w}x{expected_zoom_h}"
+        );
+
+        // 4. Long title truncates to 2 lines with ellipsis on hover
+        let mut long_hover_shapes = Vec::new();
+        for t in [2.0_f64, 2.25] {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 680.0))),
+                    time: Some(t),
+                    events: vec![egui::Event::PointerMoved(Pos2::new(90.0, 135.0))],
+                    ..Default::default()
+                },
+                |ui| {
                     draw_discover_poster_card(
                         ui,
-                        "p_saved_test",
+                        "d2_long",
                         180.0,
-                        &item,
+                        &long_item,
                         Some(WatchStatus::Watching),
                         &mut hovered_id,
                         &mut cache,
@@ -1816,78 +1776,25 @@ mod tests {
                     );
                 },
             );
+            long_hover_shapes = out.shapes;
             out.textures_delta.clear();
         }
-        // Settle frame so popup Area paints
-        shapes = run_headless_frame(&ctx, vec2(1024.0, 680.0), |ui| {
-            draw_discover_poster_card(
-                ui,
-                "p_saved_test",
-                180.0,
-                &item,
-                Some(WatchStatus::Watching),
-                &mut hovered_id,
-                &mut cache,
-                &rt,
-                &tx,
-            );
+        let long_texts = collect_text_rects(&long_hover_shapes);
+        assert!(
+            long_texts.iter().any(|(t, _)| t.contains("A REMARKABLY LONG")),
+            "expected uppercase long title on hover: {long_texts:?}"
+        );
+        let has_ellipsis_row = long_hover_shapes.iter().any(|cs| {
+            fn check_galley(s: &egui::Shape) -> bool {
+                match s {
+                    egui::Shape::Text(ts) => ts.galley.rows.len() <= 2 && ts.galley.elided,
+                    egui::Shape::Vec(v) => v.iter().any(check_galley),
+                    _ => false,
+                }
+            }
+            check_galley(&cs.shape)
         });
-
-        let menu_texts = collect_text_rects(&shapes);
-        for status in WatchStatus::ALL {
-            assert!(
-                menu_texts.iter().any(|(t, _)| t == status.as_str()),
-                "missing status '{}' in saved picker menu: {menu_texts:?}",
-                status.as_str()
-            );
-        }
-        assert!(menu_texts.iter().any(|(t, _)| t == "Remove from Library"));
-
-        // 3. Click "Completed" in popup -> emits SetStatus(Completed)
-        let completed_pos = menu_texts
-            .iter()
-            .find(|(t, _)| t == "Completed")
-            .unwrap()
-            .1
-            .center();
-        let mut picked_action: Option<PosterCardAction> = None;
-        for pressed in [true, false] {
-            let mut out = ctx.run_ui(
-                RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 680.0))),
-                    events: vec![
-                        egui::Event::PointerMoved(completed_pos),
-                        egui::Event::PointerButton {
-                            pos: completed_pos,
-                            button: egui::PointerButton::Primary,
-                            pressed,
-                            modifiers: egui::Modifiers::NONE,
-                        },
-                    ],
-                    ..Default::default()
-                },
-                |ui| {
-                    if let Some(act) = draw_discover_poster_card(
-                        ui,
-                        "p_saved_test",
-                        180.0,
-                        &item,
-                        Some(WatchStatus::Watching),
-                        &mut hovered_id,
-                        &mut cache,
-                        &rt,
-                        &tx,
-                    ) {
-                        picked_action = Some(act);
-                    }
-                },
-            );
-            out.textures_delta.clear();
-        }
-        assert!(matches!(
-            picked_action,
-            Some(PosterCardAction::SetStatus(WatchStatus::Completed))
-        ));
+        assert!(has_ellipsis_row, "expected long hover title to elide at <= 2 rows");
     }
 
     #[test]
@@ -2015,6 +1922,7 @@ mod tests {
                                 active_query: "",
                                 items: &items,
                                 watching_entries: &[],
+                                recommendation_shelves: &[],
                                 hero_index: &mut hero_index,
                                 hovered_card_id: &mut hovered_card_id,
                                 page: 1,
@@ -2031,12 +1939,33 @@ mod tests {
                     });
             });
 
-            let texts = collect_text_rects(&shapes);
-            for (label, rect) in &texts {
-                assert!(
-                    rect.right() <= win_w - 8.0,
-                    "text '{label}' clipped right at {win_w}x{win_h}: rect={rect:?}"
-                );
+            for cs in &shapes {
+                fn walk_visible(
+                    shape: &egui::Shape,
+                    clip: Rect,
+                    win_w: f32,
+                    win_h: f32,
+                ) {
+                    match shape {
+                        egui::Shape::Vec(children) => {
+                            for ch in children {
+                                walk_visible(ch, clip, win_w, win_h);
+                            }
+                        }
+                        egui::Shape::Text(ts) if !ts.galley.text().is_empty() => {
+                            let visible = Rect::from_min_size(ts.pos, ts.galley.size()).intersect(clip);
+                            if visible.is_positive() {
+                                assert!(
+                                    visible.right() <= win_w - 8.0,
+                                    "text '{}' clipped right at {win_w}x{win_h}: visible={visible:?}",
+                                    ts.galley.text()
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                walk_visible(&cs.shape, cs.clip_rect, win_w, win_h);
             }
         }
     }

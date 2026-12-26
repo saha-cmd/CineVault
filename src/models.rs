@@ -995,6 +995,19 @@ pub struct DecodedImage {
     pub rgba: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecommendationShelf {
+    pub anchor_key: String,
+    pub anchor_title: String,
+    pub genre: MediaGenre,
+    pub heading: String,
+    pub items: Vec<MediaItem>,
+}
+
+pub fn format_recommendation_heading(genre: MediaGenre, anchor_title: &str) -> String {
+    format!("More {} Like {}", genre.label(), anchor_title.trim())
+}
+
 #[derive(Debug)]
 pub enum AppEvent {
     DiscoverLoaded {
@@ -1019,6 +1032,10 @@ pub enum AppEvent {
     },
     SpotlightEnriched {
         item: MediaItem,
+    },
+    RecommendationsLoaded {
+        signature: String,
+        shelves: Vec<RecommendationShelf>,
     },
     ImageReady {
         cache_key: String,
@@ -1118,6 +1135,15 @@ mod tests {
             Some(MediaGenre::Fantasy)
         );
         assert_eq!(MediaGenre::from_name("unknown-tag"), None);
+
+        assert_eq!(
+            format_recommendation_heading(MediaGenre::SciFi, "Dune"),
+            "More Sci-Fi Like Dune"
+        );
+        assert_eq!(
+            format_recommendation_heading(MediaGenre::Crime, "The Mentalist"),
+            "More Crime Like The Mentalist"
+        );
 
         let scifi_movie = dummy_item_with_genres(&["Science Fiction", "Drama"], false);
         assert!(MediaGenre::All.matches_item(&scifi_movie));

@@ -133,6 +133,7 @@ pub fn status_accent(status: WatchStatus) -> Color32 {
 }
 
 /// Returns `(fill_bg, border_stroke, text_color)` for bottom status pills on grid cards.
+#[allow(dead_code)]
 pub fn status_pill_colors(status: WatchStatus) -> (Color32, Color32, Color32) {
     match status {
         WatchStatus::Watching => (

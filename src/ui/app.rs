@@ -4,8 +4,8 @@ use crate::google_drive;
 use crate::image_cache::ImageCache;
 use crate::media_service::{hydrate_items_from_ratings_db, MediaService};
 use crate::models::{
-    format_timestamp, AppEvent, LibraryEntry, LibrarySort, MediaCategory, MediaGenre, MediaItem,
-    WatchStatus,
+    format_recommendation_heading, format_timestamp, AppEvent, LibraryEntry, LibrarySort,
+    MediaCategory, MediaGenre, MediaItem, RecommendationShelf, WatchStatus,
 };
 use crate::ui::boot_splash::{self, eval_boot_frame, BootConfig};
 use crate::ui::details_modal::{
@@ -53,6 +53,7 @@ enum OutgoingPageSnapshot {
         active_query: String,
         items: Vec<MediaItem>,
         watching_entries: Vec<LibraryEntry>,
+        recommendation_shelves: Vec<RecommendationShelf>,
         hero_index: usize,
     },
     Library {
@@ -126,6 +127,10 @@ pub struct CineVaultApp {
     hovered_card_id: Option<String>,
     genres_popover_open: bool,
     spotlight_enriched_keys: HashSet<String>,
+    recommendation_shelves: Vec<RecommendationShelf>,
+    loaded_rec_signature: String,
+    pending_rec_signature: Option<String>,
+    rec_genre_lookup_attempted: HashSet<String>,
 
     // Inline details page & modals
     active_details: Option<DetailsViewState>,
@@ -312,6 +317,10 @@ impl CineVaultApp {
             hovered_card_id: None,
             genres_popover_open: false,
             spotlight_enriched_keys: HashSet::new(),
+            recommendation_shelves: Vec::new(),
+            loaded_rec_signature: String::new(),
+            pending_rec_signature: None,
+            rec_genre_lookup_attempted: HashSet::new(),
             active_details: None,
             details_exit_anim: None,
             page_slide_transition: None,
@@ -883,6 +892,27 @@ impl CineVaultApp {
                         }
                     }
                 }
+                AppEvent::RecommendationsLoaded { signature, shelves } => {
+                    if self.pending_rec_signature.as_deref() == Some(signature.as_str())
+                        || self.pending_rec_signature.is_none()
+                    {
+                        self.pending_rec_signature = None;
+                        self.recommendation_shelves = shelves;
+                        let current_anchors = derive_recommendation_anchors(
+                            &self.continue_watching_entries,
+                            &self.discover_items,
+                            &self.library_status_index,
+                            self.hero_index,
+                            self.category,
+                        );
+                        let current_sig = compute_rec_signature(&current_anchors, self.category);
+                        self.loaded_rec_signature = if current_sig.is_empty() {
+                            signature
+                        } else {
+                            current_sig
+                        };
+                    }
+                }
                 AppEvent::ImageReady { cache_key, result } => {
                     self.image_cache.on_image_ready(ctx, cache_key, result);
                 }
@@ -1218,6 +1248,7 @@ impl CineVaultApp {
                 active_query: self.active_search_query.clone(),
                 items: self.discover_items.clone(),
                 watching_entries: self.continue_watching_entries.clone(),
+                recommendation_shelves: self.recommendation_shelves.clone(),
                 hero_index: self.hero_index,
             },
             ActiveTab::Library => OutgoingPageSnapshot::Library {
@@ -1332,6 +1363,118 @@ impl CineVaultApp {
                 ctx_clone.request_repaint();
             });
         }
+    }
+
+    fn maybe_refresh_recommendations(&mut self, ctx: &egui::Context) {
+        if self.active_tab != ActiveTab::Discover
+            || !self.active_search_query.trim().is_empty()
+            || self.selected_genre != MediaGenre::All
+        {
+            return;
+        }
+
+        let anchors = derive_recommendation_anchors(
+            &self.continue_watching_entries,
+            &self.discover_items,
+            &self.library_status_index,
+            self.hero_index,
+            self.category,
+        );
+
+        if anchors.is_empty() {
+            if !self.discover_loading {
+                self.recommendation_shelves.clear();
+                self.loaded_rec_signature.clear();
+                self.pending_rec_signature = None;
+            }
+            return;
+        }
+
+        let signature = compute_rec_signature(&anchors, self.category);
+        if signature == self.loaded_rec_signature
+            || self.pending_rec_signature.as_deref() == Some(signature.as_str())
+        {
+            return;
+        }
+
+        let Some(service) = self.media_service.clone() else {
+            return;
+        };
+
+        let mut plan: Vec<(MediaItem, Option<MediaGenre>, bool)> = Vec::with_capacity(anchors.len());
+        let mut any_work = false;
+        for anchor in anchors {
+            let resolved = resolve_anchor_genre(&anchor);
+            let key = anchor.unique_key();
+            let should_lookup = if resolved.is_none() && !self.rec_genre_lookup_attempted.contains(&key) {
+                self.rec_genre_lookup_attempted.insert(key);
+                true
+            } else {
+                false
+            };
+            if resolved.is_some() || should_lookup {
+                any_work = true;
+            }
+            plan.push((anchor, resolved, should_lookup));
+        }
+
+        if !any_work {
+            self.recommendation_shelves.clear();
+            self.loaded_rec_signature = signature;
+            self.pending_rec_signature = None;
+            return;
+        }
+
+        self.pending_rec_signature = Some(signature.clone());
+        let tmdb_key = self.config.tmdb_api_key.clone();
+        let omdb_key = self.config.omdb_api_key.clone();
+        let db_path = self.config.db_path.clone();
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+
+        self.runtime.spawn(async move {
+            let mut shelves = Vec::new();
+            for (anchor, initial_genre, should_lookup) in plan {
+                let (resolved_anchor, genre_opt) = if let Some(g) = initial_genre {
+                    (anchor, Some(g))
+                } else if should_lookup {
+                    let enriched = service
+                        .resolve_anchor_genres(anchor, &tmdb_key, &omdb_key, &db_path)
+                        .await;
+                    let g = resolve_anchor_genre(&enriched);
+                    if !enriched.genres.is_empty() {
+                        let _ = tx.send(AppEvent::SpotlightEnriched {
+                            item: enriched.clone(),
+                        });
+                    }
+                    (enriched, g)
+                } else {
+                    (anchor, None)
+                };
+
+                let Some(genre) = genre_opt else {
+                    continue;
+                };
+
+                if let Ok(items) = service
+                    .fetch_related_set(&resolved_anchor, genre, &tmdb_key, &db_path)
+                    .await
+                {
+                    if !items.is_empty() {
+                        shelves.push(RecommendationShelf {
+                            anchor_key: resolved_anchor.unique_key(),
+                            anchor_title: resolved_anchor.title.clone(),
+                            genre,
+                            heading: format_recommendation_heading(genre, &resolved_anchor.title),
+                            items,
+                        });
+                    }
+                }
+            }
+
+            let _ = tx.send(AppEvent::RecommendationsLoaded { signature, shelves });
+            ctx_clone.request_repaint();
+        });
     }
 
     fn render_brand_wordmark(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) -> egui::Response {
@@ -2976,6 +3119,7 @@ impl CineVaultApp {
         match self.active_tab {
             ActiveTab::Discover => {
                 self.maybe_enrich_spotlight_hero(ctx);
+                self.maybe_refresh_recommendations(ctx);
                 let act = render_discover_view(
                     ui,
                     DiscoverViewState {
@@ -2984,6 +3128,7 @@ impl CineVaultApp {
                         active_query: &self.active_search_query,
                         items: &self.discover_items,
                         watching_entries: &self.continue_watching_entries,
+                        recommendation_shelves: &self.recommendation_shelves,
                         hero_index: &mut self.hero_index,
                         hovered_card_id: &mut self.hovered_card_id,
                         page: self.discover_page,
@@ -3009,6 +3154,14 @@ impl CineVaultApp {
                             self.hero_index = 0;
                             self.discover_page = 1;
                             self.discover_items.clear();
+                            self.start_discover_or_search(ctx, 1, false);
+                        }
+                        DiscoverUiAction::BrowseGenre(genre) => {
+                            self.selected_genre = genre;
+                            self.hero_index = 0;
+                            self.discover_page = 1;
+                            self.discover_items.clear();
+                            self.autocomplete_visible = false;
                             self.start_discover_or_search(ctx, 1, false);
                         }
                         DiscoverUiAction::LoadMore => {
@@ -3241,6 +3394,7 @@ impl CineVaultApp {
                 active_query,
                 items,
                 watching_entries,
+                recommendation_shelves,
                 hero_index,
             } => {
                 let flag_id = egui::Id::unique("page_slide_outgoing_active");
@@ -3255,6 +3409,7 @@ impl CineVaultApp {
                         active_query,
                         items,
                         watching_entries,
+                        recommendation_shelves,
                         hero_index: &mut out_hero_idx,
                         hovered_card_id: &mut out_hovered,
                         page: 1,
@@ -4020,6 +4175,72 @@ impl eframe::App for CineVaultApp {
     }
 }
 
+fn resolve_anchor_genre(anchor: &MediaItem) -> Option<MediaGenre> {
+    for g in &anchor.genres {
+        if let Some(mapped) = MediaGenre::from_name(g) {
+            if mapped != MediaGenre::All {
+                return Some(mapped);
+            }
+        }
+    }
+    if anchor.is_anime {
+        Some(MediaGenre::Animation)
+    } else {
+        None
+    }
+}
+
+fn derive_recommendation_anchors(
+    watching_entries: &[LibraryEntry],
+    discover_items: &[MediaItem],
+    library_statuses: &LibraryStatusIndex,
+    hero_index: usize,
+    category: MediaCategory,
+) -> Vec<MediaItem> {
+    let mut watching: Vec<&LibraryEntry> = watching_entries
+        .iter()
+        .filter(|e| category == MediaCategory::All || e.badge_category() == category)
+        .collect();
+    watching.sort_by(|a, b| b.date_updated.cmp(&a.date_updated));
+
+    if !watching.is_empty() {
+        return watching
+            .into_iter()
+            .take(2)
+            .map(LibraryEntry::to_media_item)
+            .collect();
+    }
+
+    let visible: Vec<&MediaItem> = discover_items
+        .iter()
+        .filter(|it| !library_statuses.is_completed(it))
+        .collect();
+    if visible.is_empty() {
+        return Vec::new();
+    }
+    let idx = hero_index.min(visible.len().saturating_sub(1));
+    vec![visible[idx].clone()]
+}
+
+fn compute_rec_signature(anchors: &[MediaItem], category: MediaCategory) -> String {
+    let cat_slug = match category {
+        MediaCategory::All => "all",
+        MediaCategory::Movies => "movies",
+        MediaCategory::WebSeries => "tv",
+        MediaCategory::Anime => "anime",
+    };
+    anchors
+        .iter()
+        .map(|a| {
+            let g_slug = resolve_anchor_genre(a)
+                .map(|g| g.slug())
+                .unwrap_or("none");
+            format!("{}:{}:{}", a.unique_key(), g_slug, cat_slug)
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
 fn format_sync_timestamp_for_ui(iso: &str) -> String {
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(iso.trim()) {
         dt.with_timezone(&chrono::Local)
@@ -4101,6 +4322,10 @@ mod tests {
             hovered_card_id: None,
             genres_popover_open: false,
             spotlight_enriched_keys: HashSet::new(),
+            recommendation_shelves: Vec::new(),
+            loaded_rec_signature: String::new(),
+            pending_rec_signature: None,
+            rec_genre_lookup_attempted: HashSet::new(),
             drive_connected: false,
             drive_connecting: false,
             drive_sync_in_progress: false,
@@ -4885,5 +5110,73 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recommendation_anchors_and_signature_respect_watching_hero_fallback_and_completed_filter() {
+        let mut w1 = sample_series("tt5000001", "The Mentalist");
+        w1.genres = vec!["Crime".to_string(), "Mystery".to_string()];
+        let mut e1 = w1.to_library_entry(WatchStatus::Watching);
+        e1.date_updated = "2026-12-25T10:00:00Z".to_string();
+
+        let mut w2 = sample_series("tt5000002", "Dune");
+        w2.media_type = "movie".to_string();
+        w2.genres = vec!["Science Fiction".to_string()];
+        let mut e2 = w2.to_library_entry(WatchStatus::Watching);
+        e2.date_updated = "2026-12-26T10:00:00Z".to_string();
+
+        let mut w3 = sample_series("tt5000003", "Dark");
+        w3.genres = vec!["Mystery".to_string()];
+        let mut e3 = w3.to_library_entry(WatchStatus::Watching);
+        e3.date_updated = "2026-12-24T10:00:00Z".to_string();
+
+        let mut hero = sample_series("tt5000004", "Interstellar");
+        hero.media_type = "movie".to_string();
+        hero.genres = vec!["Science Fiction".to_string()];
+        let statuses = LibraryStatusIndex::default();
+
+        // 1. Watching has 3 items -> picks 2 most recently updated (Dune, The Mentalist)
+        let anchors = derive_recommendation_anchors(
+            &[e1.clone(), e3, e2.clone()],
+            &[hero.clone()],
+            &statuses,
+            0,
+            MediaCategory::All,
+        );
+        assert_eq!(anchors.len(), 2);
+        assert_eq!(anchors[0].title, "Dune");
+        assert_eq!(anchors[1].title, "The Mentalist");
+        assert_eq!(resolve_anchor_genre(&anchors[0]), Some(MediaGenre::SciFi));
+        assert_eq!(resolve_anchor_genre(&anchors[1]), Some(MediaGenre::Crime));
+
+        let sig_all = compute_rec_signature(&anchors, MediaCategory::All);
+        let sig_movies = compute_rec_signature(&anchors, MediaCategory::Movies);
+        assert_ne!(sig_all, sig_movies);
+        assert_eq!(
+            sig_all,
+            "imdb:tt5000002:sci-fi:all|imdb:tt5000001:crime:all"
+        );
+
+        // 2. Watching has 1 item -> leaves it to 1 shelf
+        let one_anchor = derive_recommendation_anchors(
+            &[e1],
+            &[hero.clone()],
+            &statuses,
+            0,
+            MediaCategory::All,
+        );
+        assert_eq!(one_anchor.len(), 1);
+        assert_eq!(one_anchor[0].title, "The Mentalist");
+
+        // 3. Watching is empty -> falls back to active Hero Spotlight item
+        let hero_fallback = derive_recommendation_anchors(
+            &[],
+            &[hero],
+            &statuses,
+            0,
+            MediaCategory::All,
+        );
+        assert_eq!(hero_fallback.len(), 1);
+        assert_eq!(hero_fallback[0].title, "Interstellar");
     }
 }

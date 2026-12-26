@@ -1546,6 +1546,11 @@ pub fn discover_cache_key_for_genre(
     format!("discover:{cat_slug}:{}:page:{}", genre.slug(), page.max(1))
 }
 
+/// Isolated cache key in `discover_cache` for genre-based recommendation shelves.
+pub fn related_cache_key(genre: MediaGenre) -> String {
+    format!("related:{}:v1", genre.slug())
+}
+
 /// Canonical cache key for SQLite `discover_cache`.
 #[allow(dead_code)]
 pub fn discover_cache_key(category: MediaCategory, page: u32) -> String {
@@ -1612,12 +1617,9 @@ fn load_discover_cache_on_conn(
     }
 }
 
-/// Persist a successful Discover response for offline/slow-network fallback.
-pub fn save_discover_cache_at_path(
+fn save_discover_cache_by_key_at_path(
     db_path: &Path,
-    category: MediaCategory,
-    genre: MediaGenre,
-    page: u32,
+    cache_key: &str,
     items: &[MediaItem],
 ) -> Result<(), String> {
     if items.is_empty() {
@@ -1633,8 +1635,32 @@ pub fn save_discover_cache_at_path(
         .map_err(|e| format!("Failed opening SQLite for discover cache save: {e}"))?;
     let _ = conn.pragma_update(None, "journal_mode", "WAL");
     let _ = conn.busy_timeout(std::time::Duration::from_secs(3));
+    save_discover_cache_on_conn(&conn, cache_key, items)
+}
+
+fn load_discover_cache_by_key_at_path(
+    db_path: &Path,
+    cache_key: &str,
+) -> Result<Option<Vec<MediaItem>>, String> {
+    if !db_path.exists() {
+        return Ok(None);
+    }
+    let conn = Connection::open(db_path)
+        .map_err(|e| format!("Failed opening SQLite for discover cache read: {e}"))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(3));
+    load_discover_cache_on_conn(&conn, cache_key)
+}
+
+/// Persist a successful Discover response for offline/slow-network fallback.
+pub fn save_discover_cache_at_path(
+    db_path: &Path,
+    category: MediaCategory,
+    genre: MediaGenre,
+    page: u32,
+    items: &[MediaItem],
+) -> Result<(), String> {
     let key = discover_cache_key_for_genre(category, genre, page);
-    save_discover_cache_on_conn(&conn, &key, items)
+    save_discover_cache_by_key_at_path(db_path, &key, items)
 }
 
 /// Load the last cached Discover items for `(category, genre, page)` if present.
@@ -1644,14 +1670,27 @@ pub fn load_discover_cache_at_path(
     genre: MediaGenre,
     page: u32,
 ) -> Result<Option<Vec<MediaItem>>, String> {
-    if !db_path.exists() {
-        return Ok(None);
-    }
-    let conn = Connection::open(db_path)
-        .map_err(|e| format!("Failed opening SQLite for discover cache read: {e}"))?;
-    let _ = conn.busy_timeout(std::time::Duration::from_secs(3));
     let key = discover_cache_key_for_genre(category, genre, page);
-    load_discover_cache_on_conn(&conn, &key)
+    load_discover_cache_by_key_at_path(db_path, &key)
+}
+
+/// Persist a recommendation shelf feed under an isolated `related:{genre}:v1` key.
+pub fn save_related_cache_at_path(
+    db_path: &Path,
+    genre: MediaGenre,
+    items: &[MediaItem],
+) -> Result<(), String> {
+    let key = related_cache_key(genre);
+    save_discover_cache_by_key_at_path(db_path, &key, items)
+}
+
+/// Load cached recommendation shelf items under `related:{genre}:v1`.
+pub fn load_related_cache_at_path(
+    db_path: &Path,
+    genre: MediaGenre,
+) -> Result<Option<Vec<MediaItem>>, String> {
+    let key = related_cache_key(genre);
+    load_discover_cache_by_key_at_path(db_path, &key)
 }
 
 /// Fast read-only batch lookup helper for async background tasks.
@@ -3515,5 +3554,44 @@ mod tests {
         let completed = db.upsert_entry(&high_entry).unwrap();
         assert_eq!(completed.status, WatchStatus::Completed);
         assert_eq!(completed.watch_priority, 0);
+    }
+
+    #[test]
+    fn related_cache_uses_isolated_key_without_overwriting_discover_cache() {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "cinevault_related_cache_test_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp_path);
+
+        assert_eq!(related_cache_key(MediaGenre::SciFi), "related:sci-fi:v1");
+        let discover_items = vec![sample_imdb_movie("tt0111161", "Discover Item", 9.0)];
+        let related_items = vec![sample_imdb_movie("tt1160419", "Related Sci-Fi Item", 8.0)];
+
+        save_discover_cache_at_path(
+            &tmp_path,
+            MediaCategory::All,
+            MediaGenre::SciFi,
+            1,
+            &discover_items,
+        )
+        .unwrap();
+        save_related_cache_at_path(&tmp_path, MediaGenre::SciFi, &related_items).unwrap();
+
+        assert_eq!(
+            load_discover_cache_at_path(&tmp_path, MediaCategory::All, MediaGenre::SciFi, 1)
+                .unwrap(),
+            Some(discover_items)
+        );
+        assert_eq!(
+            load_related_cache_at_path(&tmp_path, MediaGenre::SciFi).unwrap(),
+            Some(related_items)
+        );
+        assert_eq!(
+            load_related_cache_at_path(&tmp_path, MediaGenre::Crime).unwrap(),
+            None
+        );
+
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

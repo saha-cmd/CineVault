@@ -430,6 +430,24 @@ impl TmdbClient {
         }
         crate::imdb::assemble_season_episode_data(&records)
     }
+
+    pub async fn fetch_recommendations(
+        &self,
+        api_key: &str,
+        media_type: &str,
+        tmdb_id: i64,
+    ) -> Result<Vec<MediaItem>, String> {
+        if tmdb_id <= 0 {
+            return Ok(Vec::new());
+        }
+        let normalized_type = if media_type == "tv" { "tv" } else { "movie" };
+        let path = format!("/{normalized_type}/{tmdb_id}/recommendations");
+        let val = self
+            .get_json(api_key, &path, &[("page", "1".to_string())])
+            .await?;
+        let parsed = parse_paginated_list(&val, Some(normalized_type), false)?;
+        Ok(parsed.items)
+    }
 }
 
 pub fn parse_tmdb_season_episodes_json(val: &Value) -> Vec<(i32, i32)> {
@@ -1092,5 +1110,34 @@ mod tests {
             parse_tmdb_season_episodes_json(&season_json),
             vec![(1, 2820), (2, 4680)]
         );
+    }
+
+    #[test]
+    fn recommendations_payload_filters_out_person_entries() {
+        let payload = json!({
+            "page": 1,
+            "total_pages": 1,
+            "results": [
+                {
+                    "id": 99,
+                    "media_type": "person",
+                    "name": "Denis Villeneuve"
+                },
+                {
+                    "id": 329865,
+                    "media_type": "movie",
+                    "title": "Arrival",
+                    "release_date": "2016-11-10",
+                    "genre_ids": [18, 878, 9648],
+                    "original_language": "en",
+                    "vote_average": 7.6
+                }
+            ]
+        });
+
+        let parsed = parse_paginated_list(&payload, Some("movie"), false).unwrap();
+        assert_eq!(parsed.items.len(), 1);
+        assert_eq!(parsed.items[0].title, "Arrival");
+        assert_eq!(parsed.items[0].media_type, "movie");
     }
 }

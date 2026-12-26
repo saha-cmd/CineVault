@@ -1,19 +1,19 @@
 use crate::db::{
-    load_discover_cache_at_path, load_library_item_at_path, lookup_imdb_ratings_at_path,
-    save_discover_cache_at_path,
+    load_discover_cache_at_path, load_library_item_at_path, load_related_cache_at_path,
+    lookup_imdb_ratings_at_path, save_discover_cache_at_path, save_related_cache_at_path,
 };
 use crate::imdb::{
     fetch_anilist_banner, fetch_imdb_episode_runtimes, fetch_jikan_anime_details,
     fetch_jikan_discover_by_genre, fetch_jikan_search, fetch_omdb_episode_runtimes,
     fetch_tvmaze_details, fetch_wikidata_episode_runtime_minutes, fetch_wikipedia_synopsis,
-    round_one_decimal, ImdbClient,
+    genre_anime_titles, genre_movie_titles, genre_series_titles, round_one_decimal, ImdbClient,
 };
 use crate::models::{AppEvent, MediaCategory, MediaGenre, MediaItem, PaginatedResults};
 use crate::tmdb::{install_rustls_provider, TmdbClient};
 use crate::trailer_player::{
     fetch_keyless_youtube_trailer, playable_trailer_video_id, supports_inline_trailer,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -178,6 +178,223 @@ impl MediaService {
         };
 
         finalize_discover_with_cache(live_result, category, genre, page, db_path).await
+    }
+
+    /// Keyless-first recommendation shelf fetcher for an anchor title & resolved genre.
+    /// Uses TMDB `/recommendations` when configured with a `tmdb_id`, supplements with
+    /// keyless `discover_with_genre` + extra genre/anchor seeds when fewer than 12 items
+    /// (or in keyless mode), filters out the anchor itself, deduplicates, and caches
+    /// under isolated `related:{genre.slug()}:v1` keys.
+    pub async fn fetch_related_set(
+        &self,
+        anchor: &MediaItem,
+        genre: MediaGenre,
+        tmdb_api_key: &str,
+        db_path: &Path,
+    ) -> Result<Vec<MediaItem>, String> {
+        let mut collected: Vec<MediaItem> = Vec::new();
+        let mut last_err: Option<String> = None;
+        let tmdb_key = tmdb_api_key.trim();
+
+        // 1. Optional TMDB /recommendations when API key & tmdb_id are available
+        if !tmdb_key.is_empty() && anchor.tmdb_id > 0 {
+            let mtype = if anchor.media_type == "tv" {
+                "tv"
+            } else {
+                "movie"
+            };
+            match self
+                .tmdb
+                .fetch_recommendations(tmdb_key, mtype, anchor.tmdb_id)
+                .await
+            {
+                Ok(mut recs) if !recs.is_empty() => {
+                    self.resolve_missing_imdb_ids(&mut recs).await;
+                    hydrate_items_from_ratings_db(&mut recs, db_path);
+                    collected.extend(recs);
+                }
+                Ok(_) => {}
+                Err(e) => last_err = Some(e),
+            }
+        }
+
+        // 2. Keyless-first (or when TMDB returned < 12 items) mixed-category genre set
+        let dedup_count = deduplicate_and_exclude_anchor(collected.clone(), anchor).len();
+        if tmdb_key.is_empty() || anchor.tmdb_id <= 0 || dedup_count < 12 {
+            match self
+                .discover_with_genre(MediaCategory::All, genre, 1, tmdb_key, db_path)
+                .await
+            {
+                Ok(res) => collected.extend(res.items),
+                Err(e) => {
+                    if last_err.is_none() {
+                        last_err = Some(e);
+                    }
+                }
+            }
+
+            // Query extended seed lists (`genre_*_titles`) & secondary `anchor.genres`
+            // so newly added titles and multi-genre anchors enrich the shelf.
+            let mut extra_seeds: Vec<(String, MediaCategory)> = Vec::new();
+            for &title in genre_movie_titles(genre).iter().skip(6) {
+                extra_seeds.push((title.to_string(), MediaCategory::Movies));
+            }
+            for &title in genre_series_titles(genre).iter().skip(6) {
+                extra_seeds.push((title.to_string(), MediaCategory::WebSeries));
+            }
+            for &title in genre_anime_titles(genre).iter().skip(6) {
+                extra_seeds.push((title.to_string(), MediaCategory::Anime));
+            }
+
+            for raw_genre in &anchor.genres {
+                if let Some(sec_genre) = MediaGenre::from_name(raw_genre) {
+                    if sec_genre != MediaGenre::All && sec_genre != genre {
+                        if let Some(&t) = genre_movie_titles(sec_genre).first() {
+                            extra_seeds.push((t.to_string(), MediaCategory::Movies));
+                        }
+                        if let Some(&t) = genre_series_titles(sec_genre).first() {
+                            extra_seeds.push((t.to_string(), MediaCategory::WebSeries));
+                        }
+                        if let Some(&t) = genre_anime_titles(sec_genre).first() {
+                            extra_seeds.push((t.to_string(), MediaCategory::Anime));
+                        }
+                    }
+                }
+            }
+
+            if !extra_seeds.is_empty() {
+                let mut handles = Vec::with_capacity(extra_seeds.len());
+                for (seed, cat) in extra_seeds {
+                    let imdb = self.imdb.clone();
+                    handles.push(tokio::spawn(async move {
+                        let res = imdb.fetch_suggestion_items(&seed, cat).await;
+                        (res, cat)
+                    }));
+                }
+
+                let mut extra_items = Vec::new();
+                for handle in handles {
+                    if let Ok((Ok(items), cat)) = handle.await {
+                        if let Some(mut first) =
+                            items.into_iter().find(|it| !it.poster_path.trim().is_empty())
+                        {
+                            if cat == MediaCategory::Anime {
+                                first.is_anime = true;
+                            }
+                            if first.genres.is_empty() && genre != MediaGenre::All {
+                                first.genres.push(genre.label().to_string());
+                            }
+                            extra_items.push(first);
+                        }
+                    }
+                }
+                hydrate_items_from_ratings_db(&mut extra_items, db_path);
+                collected.extend(extra_items);
+            }
+        }
+
+        // 3. Exclude anchor title itself and deduplicate
+        let mut final_items = deduplicate_and_exclude_anchor(collected, anchor);
+
+        if !final_items.is_empty() {
+            let db_path_owned = db_path.to_path_buf();
+            let to_cache = final_items.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = save_related_cache_at_path(&db_path_owned, genre, &to_cache);
+            })
+            .await;
+            return Ok(final_items);
+        }
+
+        // 4. Offline / error fallback to isolated `related:{genre.slug()}:v1` cache
+        let db_path_owned = db_path.to_path_buf();
+        if let Ok(Ok(Some(mut cached))) = tokio::task::spawn_blocking(move || {
+            load_related_cache_at_path(&db_path_owned, genre)
+        })
+        .await
+        {
+            hydrate_items_from_ratings_db(&mut cached, db_path);
+            final_items = deduplicate_and_exclude_anchor(cached, anchor);
+            if !final_items.is_empty() {
+                return Ok(final_items);
+            }
+        }
+
+        if let Some(err) = last_err {
+            Err(err)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Lightweight metadata lookup used once when an anchor title has empty `genres`.
+    pub async fn resolve_anchor_genres(
+        &self,
+        mut item: MediaItem,
+        tmdb_api_key: &str,
+        omdb_api_key: &str,
+        db_path: &Path,
+    ) -> MediaItem {
+        if !item.genres.is_empty() {
+            return item;
+        }
+        if let Some(saved) =
+            load_library_item_at_path(db_path, &item.imdb_id, item.tmdb_id, &item.media_type)
+        {
+            fill_missing_imdb_details(&mut item, &saved);
+        }
+        if item.genres.is_empty() && item.is_anime {
+            if let Some(jikan) =
+                fetch_jikan_anime_details(self.imdb.http_client(), &item.title, &item.release_year)
+                    .await
+            {
+                fill_missing_imdb_details(&mut item, &jikan);
+            }
+        } else if item.genres.is_empty() && item.media_type == "tv" {
+            if let Some(tvm) =
+                fetch_tvmaze_details(self.imdb.http_client(), &item.imdb_id, &item.title).await
+            {
+                fill_missing_imdb_details(&mut item, &tvm);
+            }
+        }
+        if item.genres.is_empty() && item.imdb_id.trim().starts_with("tt") {
+            if !omdb_api_key.trim().is_empty() {
+                if let Ok(imdb_full) = self
+                    .imdb
+                    .fetch_imdb_details(&item.imdb_id, omdb_api_key, db_path)
+                    .await
+                {
+                    merge_imdb_details(&mut item, &imdb_full);
+                }
+            }
+            if item.genres.is_empty() {
+                if let Some(json_ld) = self.imdb.fetch_imdb_json_ld_details(&item.imdb_id).await {
+                    fill_missing_imdb_details(&mut item, &json_ld);
+                }
+            }
+        }
+        let tmdb_key = tmdb_api_key.trim();
+        if item.genres.is_empty() && !tmdb_key.is_empty() {
+            let prefer_tv = item.media_type == "tv";
+            let target = if item.tmdb_id > 0 {
+                Some((item.media_type.clone(), item.tmdb_id))
+            } else if !item.imdb_id.trim().is_empty() {
+                self.tmdb
+                    .find_by_imdb_id_for_type(tmdb_key, &item.imdb_id, prefer_tv)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|(mtype, tid, _)| (mtype, tid))
+            } else {
+                None
+            };
+            if let Some((mtype, tid)) = target {
+                if let Ok(tmdb_full) = self.tmdb.details(tmdb_key, &mtype, tid, "US").await {
+                    merge_tmdb_secondary_assets(&mut item, &tmdb_full);
+                }
+            }
+        }
+        item
     }
 
     async fn resolve_missing_imdb_ids(&self, items: &mut [MediaItem]) {
@@ -905,6 +1122,49 @@ pub(crate) async fn finalize_discover_with_cache(
     }
 }
 
+pub fn deduplicate_and_exclude_anchor(items: Vec<MediaItem>, anchor: &MediaItem) -> Vec<MediaItem> {
+    let anchor_imdb = anchor.imdb_id.trim().to_ascii_lowercase();
+    let anchor_title = anchor.title.trim().to_ascii_lowercase();
+    let anchor_type = anchor.media_type.trim().to_ascii_lowercase();
+
+    let mut seen_imdb: HashSet<String> = HashSet::new();
+    let mut seen_tmdb: HashSet<(i64, String)> = HashSet::new();
+    let mut seen_titles: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(items.len());
+
+    for item in items {
+        let item_imdb = item.imdb_id.trim().to_ascii_lowercase();
+        let item_title = item.title.trim().to_ascii_lowercase();
+        let item_type = item.media_type.trim().to_ascii_lowercase();
+
+        if !anchor_imdb.is_empty() && !item_imdb.is_empty() && item_imdb == anchor_imdb {
+            continue;
+        }
+        if anchor.tmdb_id > 0
+            && item.tmdb_id == anchor.tmdb_id
+            && item_type == anchor_type
+        {
+            continue;
+        }
+        if !anchor_title.is_empty() && !item_title.is_empty() && item_title == anchor_title {
+            continue;
+        }
+
+        if !item_imdb.is_empty() && !seen_imdb.insert(item_imdb) {
+            continue;
+        }
+        if item.tmdb_id > 0 && !seen_tmdb.insert((item.tmdb_id, item_type)) {
+            continue;
+        }
+        if !item_title.is_empty() && !seen_titles.insert(item_title) {
+            continue;
+        }
+        out.push(item);
+    }
+
+    out
+}
+
 pub fn hydrate_items_from_ratings_db(items: &mut [MediaItem], db_path: &Path) {
     let ids: Vec<String> = items
         .iter()
@@ -1628,5 +1888,79 @@ mod tests {
 
         show.season_episode_runtimes = vec![vec![2580, 2580, 2580, 2580]];
         assert!(!has_missing_episode_runtimes(&show));
+    }
+
+    #[test]
+    fn deduplicate_and_exclude_anchor_removes_anchor_by_id_or_title_and_deduplicates() {
+        let anchor = MediaItem {
+            imdb_id: "tt1160419".to_string(),
+            tmdb_id: 438631,
+            media_type: "movie".to_string(),
+            is_anime: false,
+            title: "Dune".to_string(),
+            original_title: String::new(),
+            tagline: String::new(),
+            overview: String::new(),
+            release_year: "2021".to_string(),
+            poster_path: "https://example.com/dune.jpg".to_string(),
+            backdrop_path: String::new(),
+            imdb_rating: 8.0,
+            tmdb_rating: 7.8,
+            data_source: "IMDb".to_string(),
+            genres: vec!["Science Fiction".to_string()],
+            runtime: 155,
+            total_seasons: 0,
+            total_episodes: 0,
+            season_episode_counts: Vec::new(),
+            season_episode_runtimes: Vec::new(),
+            cast: Vec::new(),
+            trailer_url: None,
+            watch_providers: None,
+            rotten_tomatoes: None,
+            metacritic_score: None,
+        };
+
+        let mut same_imdb = anchor.clone();
+        same_imdb.tmdb_id = 0;
+        same_imdb.title = "Dune: Part One".to_string();
+
+        let mut same_tmdb = anchor.clone();
+        same_tmdb.imdb_id = String::new();
+        same_tmdb.title = "Dune (2021)".to_string();
+
+        let mut same_title_case = anchor.clone();
+        same_title_case.imdb_id = "tt9999999".to_string();
+        same_title_case.tmdb_id = 999999;
+        same_title_case.title = "  dune ".to_string();
+
+        let mut arrival = anchor.clone();
+        arrival.imdb_id = "tt2543164".to_string();
+        arrival.tmdb_id = 329865;
+        arrival.title = "Arrival".to_string();
+
+        let arrival_dup = arrival.clone();
+
+        let mut br2049 = anchor.clone();
+        br2049.imdb_id = String::new();
+        br2049.tmdb_id = 335984;
+        br2049.title = "Blade Runner 2049".to_string();
+
+        let mut br2049_dup_tmdb = br2049.clone();
+        br2049_dup_tmdb.title = "Blade Runner 2049 Alt".to_string();
+
+        let result = deduplicate_and_exclude_anchor(
+            vec![
+                same_imdb,
+                same_tmdb,
+                same_title_case,
+                arrival,
+                arrival_dup,
+                br2049,
+                br2049_dup_tmdb,
+            ],
+            &anchor,
+        );
+        let titles: Vec<&str> = result.iter().map(|it| it.title.as_str()).collect();
+        assert_eq!(titles, vec!["Arrival", "Blade Runner 2049"]);
     }
 }

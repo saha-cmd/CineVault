@@ -60,7 +60,7 @@ const DISCOVER_ANIME_SEEDS: &[&str] = &[
     "fullmetal alchemist",
 ];
 
-fn genre_movie_titles(genre: MediaGenre) -> &'static [&'static str] {
+pub(crate) fn genre_movie_titles(genre: MediaGenre) -> &'static [&'static str] {
     match genre {
         MediaGenre::All => DISCOVER_MOVIE_SEEDS,
         MediaGenre::Action => &[
@@ -106,6 +106,7 @@ fn genre_movie_titles(genre: MediaGenre) -> &'static [&'static str] {
         MediaGenre::SciFi => &[
             "dune", "interstellar", "blade runner 2049", "inception", "arrival",
             "the matrix", "ex machina", "alien", "the martian", "dune part two",
+            "project hail mary", "edge of tomorrow", "annihilation", "minority report", "the thing",
         ],
         MediaGenre::Thriller => &[
             "parasite", "no country for old men", "sicario", "prisoners", "nightcrawler",
@@ -114,7 +115,7 @@ fn genre_movie_titles(genre: MediaGenre) -> &'static [&'static str] {
     }
 }
 
-fn genre_series_titles(genre: MediaGenre) -> &'static [&'static str] {
+pub(crate) fn genre_series_titles(genre: MediaGenre) -> &'static [&'static str] {
     match genre {
         MediaGenre::All => DISCOVER_SERIES_SEEDS,
         MediaGenre::Action => &[
@@ -160,6 +161,7 @@ fn genre_series_titles(genre: MediaGenre) -> &'static [&'static str] {
         MediaGenre::SciFi => &[
             "severance", "dark", "silo", "black mirror", "fallout",
             "stranger things", "the expanse", "andor", "westworld", "foundation",
+            "for all mankind", "devs", "scavengers reign", "altered carbon", "from",
         ],
         MediaGenre::Thriller => &[
             "squid game", "severance", "ozark", "mindhunter", "mr robot",
@@ -168,7 +170,7 @@ fn genre_series_titles(genre: MediaGenre) -> &'static [&'static str] {
     }
 }
 
-fn genre_anime_titles(genre: MediaGenre) -> &'static [&'static str] {
+pub(crate) fn genre_anime_titles(genre: MediaGenre) -> &'static [&'static str] {
     match genre {
         MediaGenre::All => DISCOVER_ANIME_SEEDS,
         MediaGenre::Action => &[
@@ -211,6 +213,7 @@ fn genre_anime_titles(genre: MediaGenre) -> &'static [&'static str] {
         MediaGenre::SciFi => &[
             "steins gate", "cyberpunk edgerunners", "cowboy bebop", "psycho-pass", "code geass",
             "neon genesis evangelion", "ghost in the shell", "dr stone", "86", "trigun",
+            "pluto", "parasyte", "summer time rendering", "planetes", "heavenly delusion",
         ],
         MediaGenre::Thriller => &[
             "death note", "attack on titan", "monster", "steins gate", "erased",
@@ -3604,5 +3607,47 @@ mod tests {
             (2400..=2760).contains(&s3e16_secs),
             "expected ~43 min (2400..=2760s), got {s3e16_secs}s"
         );
+    }
+
+    #[test]
+    fn scifi_seed_sets_preserve_existing_and_include_expanded_titles() {
+        let movies = genre_movie_titles(MediaGenre::SciFi);
+        for title in [
+            "dune",
+            "interstellar",
+            "project hail mary",
+            "edge of tomorrow",
+            "annihilation",
+            "minority report",
+            "the thing",
+        ] {
+            assert!(movies.contains(&title), "missing Sci-Fi movie seed '{title}'");
+        }
+
+        let series = genre_series_titles(MediaGenre::SciFi);
+        for title in [
+            "severance",
+            "dark",
+            "for all mankind",
+            "devs",
+            "scavengers reign",
+            "altered carbon",
+            "from",
+        ] {
+            assert!(series.contains(&title), "missing Sci-Fi series seed '{title}'");
+        }
+
+        let anime = genre_anime_titles(MediaGenre::SciFi);
+        for title in [
+            "steins gate",
+            "cowboy bebop",
+            "pluto",
+            "parasyte",
+            "summer time rendering",
+            "planetes",
+            "heavenly delusion",
+        ] {
+            assert!(anime.contains(&title), "missing Sci-Fi anime seed '{title}'");
+        }
     }
 }

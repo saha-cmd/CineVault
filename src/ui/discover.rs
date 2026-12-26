@@ -2,11 +2,12 @@ use crate::db::LibraryStatusIndex;
 use crate::image_cache::ImageCache;
 use crate::models::{
     format_timestamp, AppEvent, LibraryEntry, MediaCategory, MediaGenre, MediaItem,
-    WatchPriority, WatchStatus,
+    RecommendationShelf, WatchPriority, WatchStatus,
 };
 use crate::ui::poster_card::{
-    discover_grid_layout, draw_discover_poster_card_with_priority, draw_status_pill_trigger,
-    render_status_picker_popup, PosterCardAction, StatusPickerChoice, TRENDING_SPACING,
+    discover_grid_layout, layout_discover_poster_card, paint_discover_poster_card_visual,
+    render_status_picker_popup, DeferredDiscoverCard, PosterCardAction, StatusPickerChoice,
+    TRENDING_ROW_SPACING, TRENDING_SPACING,
 };
 use crate::ui::theme;
 use egui::{
@@ -24,6 +25,7 @@ pub enum DiscoverUiAction {
     Refresh,
     LoadMore,
     ClearGenre,
+    BrowseGenre(MediaGenre),
     OpenSettings,
     SwitchToLibrary,
     OpenDetails(MediaItem),
@@ -43,6 +45,7 @@ pub struct DiscoverViewState<'a> {
     pub active_query: &'a str,
     pub items: &'a [MediaItem],
     pub watching_entries: &'a [LibraryEntry],
+    pub recommendation_shelves: &'a [RecommendationShelf],
     pub hero_index: &'a mut usize,
     pub hovered_card_id: &'a mut Option<String>,
     pub page: u32,
@@ -173,7 +176,35 @@ pub fn render_discover_view(
                             ) {
                                 action = Some(cw_act);
                             }
-                            ui.add_space(18.0);
+                            ui.add_space(26.0);
+                        }
+                    }
+
+                    // 2a-bis. "Because You're Watching [Title] · [Genre]" Recommendation Shelves
+                    if !is_searching && state.selected_genre == MediaGenre::All {
+                        for shelf in state.recommendation_shelves {
+                            let visible_shelf_items: Vec<&MediaItem> = shelf
+                                .items
+                                .iter()
+                                .filter(|item| !state.library_statuses.is_completed(item))
+                                .collect();
+                            if visible_shelf_items.is_empty() {
+                                continue;
+                            }
+
+                            if let Some(rec_act) = render_recommendation_shelf_row(
+                                ui,
+                                shelf,
+                                &visible_shelf_items,
+                                state.hovered_card_id,
+                                state.library_statuses,
+                                image_cache,
+                                runtime,
+                                tx,
+                            ) {
+                                action = Some(rec_act);
+                            }
+                            ui.add_space(26.0);
                         }
                     }
 
@@ -225,26 +256,29 @@ pub fn render_discover_view(
                         return;
                     }
 
-                    // 2c. 6-Column "Trending This Week" Grid (14.0px gap) + floating right-edge chevron
+                    // 2c. 6-Column "Trending This Week" Grid (24.0px col / 26.0px row gap) + floating right-edge chevron
                     let grid_w = ui.available_width();
                     let (cols, card_w, use_strip) = discover_grid_layout(grid_w);
                     let mut first_row_rect: Option<Rect> = None;
 
                     if use_strip {
-                        let strip_resp = ScrollArea::horizontal()
-                            .id_salt("trending_narrow_strip")
-                            .vscroll(false)
-                            .show(ui, |ui| {
+                        let strip_resp = show_hidden_hscroll_shelf(
+                            ui,
+                            ScrollArea::horizontal().id_salt("trending_narrow_strip"),
+                            |ui| {
+                                let mut deferred_cards: Vec<DeferredDiscoverCard<'_>> = Vec::new();
+                                ui.add_space(12.0);
                                 ui.horizontal_top(|ui| {
+                                    ui.add_space(6.0);
                                     ui.spacing_mut().item_spacing =
-                                        vec2(TRENDING_SPACING, TRENDING_SPACING);
+                                        vec2(TRENDING_SPACING, 0.0);
                                     for &item in &visible_items {
                                         let saved_status =
                                             state.library_statuses.get_for_item(item);
                                         let saved_priority =
                                             state.library_statuses.get_priority_for_item(item);
                                         let salt = format!("disc_{}", item.unique_key());
-                                        if let Some(card_act) = draw_discover_poster_card_with_priority(
+                                        let (card_act, deferred) = layout_discover_poster_card(
                                             ui,
                                             &salt,
                                             card_w,
@@ -255,18 +289,41 @@ pub fn render_discover_view(
                                             image_cache,
                                             runtime,
                                             tx,
-                                        ) {
-                                            map_card_action(item, card_act, &mut action);
+                                        );
+                                        if let Some(act) = card_act {
+                                            map_card_action(item, act, &mut action);
+                                        }
+                                        if let Some(d) = deferred {
+                                            deferred_cards.push(d);
                                         }
                                     }
+                                    ui.add_space(6.0);
                                 });
+                                deferred_cards.sort_by(|a, b| a.hover_t.total_cmp(&b.hover_t));
+                                for d in deferred_cards {
+                                    paint_discover_poster_card_visual(
+                                        ui,
+                                        &d.id_salt,
+                                        d.base_rect,
+                                        d.item,
+                                        d.hover_t,
+                                        d.this_active,
+                                        image_cache,
+                                        runtime,
+                                        tx,
+                                    );
+                                }
+                                ui.add_space(12.0);
                             });
                         first_row_rect = Some(strip_resp.inner_rect);
                     } else {
+                        let mut deferred_cards: Vec<DeferredDiscoverCard<'_>> = Vec::new();
                         ui.scope(|ui| {
-                            ui.spacing_mut().item_spacing =
-                                vec2(TRENDING_SPACING, TRENDING_SPACING);
+                            ui.spacing_mut().item_spacing = vec2(TRENDING_SPACING, 0.0);
                             for (row_idx, chunk) in visible_items.chunks(cols).enumerate() {
+                                if row_idx > 0 {
+                                    ui.add_space(TRENDING_ROW_SPACING);
+                                }
                                 let row_resp = ui.horizontal_top(|ui| {
                                     for &item in chunk {
                                         let saved_status =
@@ -274,7 +331,7 @@ pub fn render_discover_view(
                                         let saved_priority =
                                             state.library_statuses.get_priority_for_item(item);
                                         let salt = format!("disc_{}", item.unique_key());
-                                        if let Some(card_act) = draw_discover_poster_card_with_priority(
+                                        let (card_act, deferred) = layout_discover_poster_card(
                                             ui,
                                             &salt,
                                             card_w,
@@ -285,8 +342,12 @@ pub fn render_discover_view(
                                             image_cache,
                                             runtime,
                                             tx,
-                                        ) {
-                                            map_card_action(item, card_act, &mut action);
+                                        );
+                                        if let Some(act) = card_act {
+                                            map_card_action(item, act, &mut action);
+                                        }
+                                        if let Some(d) = deferred {
+                                            deferred_cards.push(d);
                                         }
                                     }
                                 });
@@ -295,6 +356,20 @@ pub fn render_discover_view(
                                 }
                             }
                         });
+                        deferred_cards.sort_by(|a, b| a.hover_t.total_cmp(&b.hover_t));
+                        for d in deferred_cards {
+                            paint_discover_poster_card_visual(
+                                ui,
+                                &d.id_salt,
+                                d.base_rect,
+                                d.item,
+                                d.hover_t,
+                                d.this_active,
+                                image_cache,
+                                runtime,
+                                tx,
+                            );
+                        }
                     }
 
                     // Subtle translucent diamond/chevron next-page button floating at right edge of poster row
@@ -987,139 +1062,194 @@ fn render_stacked_hero_deck(
         }
         content_ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
 
-        // 4. Hero Action Buttons (bottommost, anchored 28.0px above fg_rect.bottom(), explicit 38px row height)
+        // 4. Hero Action Buttons (bottommost, anchored above fg_rect.bottom(), explicit 44x44 circular icons)
         let mut details_center_y: Option<f32> = None;
+        let btn_diam = 44.0_f32;
+        let btn_r = btn_diam * 0.5;
         let action_row_resp = content_ui
             .allocate_ui_with_layout(
-                vec2(content_rect.width(), 38.0),
+                vec2(content_rect.width(), btn_diam),
                 Layout::left_to_right(Align::Center),
                 |ui| {
-            ui.spacing_mut().item_spacing = vec2(12.0, 0.0);
-            ui.spacing_mut().button_padding = vec2(20.0, 8.0);
+                    ui.spacing_mut().item_spacing = vec2(12.0, 0.0);
 
-            let details_btn = egui::Button::new(
-                RichText::new("▶  View Details")
-                    .size(13.5)
-                    .strong()
-                    .color(theme::PRIMARY_TEXT),
+                    // Left: Solid Gold Play / View Details Circle (44x44)
+                    let (details_rect, details_resp) =
+                        ui.allocate_exact_size(vec2(btn_diam, btn_diam), Sense::click());
+                    let details_resp = details_resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("View Details");
+                    details_center_y = Some(details_rect.center().y);
+
+                    let play_center = details_rect.center();
+                    if details_resp.hovered() {
+                        ui.painter().circle_stroke(
+                            play_center,
+                            btn_r + 2.5,
+                            Stroke::new(3.0, Color32::from_rgba_unmultiplied(0xE8, 0xB0, 0x4B, 52)),
+                        );
+                    }
+                    ui.painter().circle_filled(
+                        play_center,
+                        btn_r,
+                        if details_resp.hovered() {
+                            theme::PRIMARY_HOVER
+                        } else {
+                            theme::PRIMARY
+                        },
+                    );
+
+                    // Centered rounded dark play triangle (shifted right 2.0px optically)
+                    let icon_color = theme::PRIMARY_TEXT;
+                    let tri_cx = play_center.x + 2.0;
+                    let tri_cy = play_center.y;
+                    let tri_verts = vec![
+                        Pos2::new(tri_cx - 6.5, tri_cy - 7.5),
+                        Pos2::new(tri_cx + 6.5, tri_cy),
+                        Pos2::new(tri_cx - 6.5, tri_cy + 7.5),
+                    ];
+                    ui.painter().add(Shape::convex_polygon(
+                        tri_verts.clone(),
+                        icon_color,
+                        Stroke::new(2.2, icon_color),
+                    ));
+                    for &v in &tri_verts {
+                        ui.painter().circle_filled(v, 1.1, icon_color);
+                    }
+
+                    if details_resp.clicked() {
+                        crate::ui::details_modal::record_details_origin_rect(ui.ctx(), active_rect);
+                        action = Some(DiscoverUiAction::OpenDetails(item.clone()));
+                    }
+
+                    // Right: Add to Library / Status Circle (44x44)
+                    let hero_menu_state_id = egui::Id::unique("hero_status_menu_open");
+                    let hero_item_key = item.unique_key();
+                    let mut open_hero_menu = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<Option<String>>(hero_menu_state_id).unwrap_or(None));
+                    let hero_menu_open = open_hero_menu.as_deref() == Some(hero_item_key.as_str());
+
+                    let (status_rect, status_resp) =
+                        ui.allocate_exact_size(vec2(btn_diam, btn_diam), Sense::click());
+                    let status_tip = match saved_status {
+                        Some(st) => format!("{} — Change status", st.as_str()),
+                        None => "Add to Library".to_string(),
+                    };
+                    let status_anchor_resp = status_resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(status_tip);
+                    let status_active = status_anchor_resp.hovered() || hero_menu_open;
+                    let status_center = status_rect.center();
+
+                    if let Some(status) = saved_status {
+                        let dot = status.dot_color();
+                        let fill = if status_active {
+                            Color32::from_rgba_unmultiplied(
+                                ((20u16 * 195 + dot.r() as u16 * 60) / 255) as u8,
+                                ((24u16 * 195 + dot.g() as u16 * 60) / 255) as u8,
+                                ((32u16 * 195 + dot.b() as u16 * 60) / 255) as u8,
+                                235,
+                            )
+                        } else {
+                            Color32::from_rgba_unmultiplied(
+                                ((20u16 * 223 + dot.r() as u16 * 32) / 255) as u8,
+                                ((24u16 * 223 + dot.g() as u16 * 32) / 255) as u8,
+                                ((32u16 * 223 + dot.b() as u16 * 32) / 255) as u8,
+                                225,
+                            )
+                        };
+                        let ring_alpha = if status_active { 230 } else { 175 };
+                        let ring_color =
+                            Color32::from_rgba_unmultiplied(dot.r(), dot.g(), dot.b(), ring_alpha);
+                        ui.painter().circle(
+                            status_center,
+                            btn_r - 0.625,
+                            fill,
+                            Stroke::new(1.25, ring_color),
+                        );
+
+                        // Vector checkmark (2 joined segments with rounded caps/joint)
+                        let check_color = Color32::from_rgb(
+                            dot.r().saturating_add(16),
+                            dot.g().saturating_add(16),
+                            dot.b().saturating_add(16),
+                        );
+                        let p0 = Pos2::new(status_center.x - 6.5, status_center.y + 0.5);
+                        let p1 = Pos2::new(status_center.x - 2.0, status_center.y + 5.0);
+                        let p2 = Pos2::new(status_center.x + 7.0, status_center.y - 4.5);
+                        let check_stroke = Stroke::new(2.3, check_color);
+                        ui.painter().line_segment([p0, p1], check_stroke);
+                        ui.painter().line_segment([p1, p2], check_stroke);
+                        for pt in [p0, p1, p2] {
+                            ui.painter().circle_filled(pt, 1.15, check_color);
+                        }
+                    } else {
+                        let fill = if status_active {
+                            Color32::from_rgba_unmultiplied(36, 40, 48, 235)
+                        } else {
+                            Color32::from_rgba_unmultiplied(20, 24, 32, 220)
+                        };
+                        let ring_color = if status_active {
+                            theme::GOLD_BORDER_SUBTLE
+                        } else {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 62)
+                        };
+                        ui.painter().circle(
+                            status_center,
+                            btn_r - 0.625,
+                            fill,
+                            Stroke::new(1.25, ring_color),
+                        );
+
+                        // Vector "+" icon (2 perpendicular segments with rounded caps)
+                        let plus_color = Color32::from_rgb(0xF8, 0xFA, 0xFC);
+                        let half_len = 7.5_f32;
+                        let plus_stroke = Stroke::new(2.2, plus_color);
+                        let h0 = Pos2::new(status_center.x - half_len, status_center.y);
+                        let h1 = Pos2::new(status_center.x + half_len, status_center.y);
+                        let v0 = Pos2::new(status_center.x, status_center.y - half_len);
+                        let v1 = Pos2::new(status_center.x, status_center.y + half_len);
+                        ui.painter().line_segment([h0, h1], plus_stroke);
+                        ui.painter().line_segment([v0, v1], plus_stroke);
+                        for pt in [h0, h1, v0, v1] {
+                            ui.painter().circle_filled(pt, 1.1, plus_color);
+                        }
+                    }
+
+                    if status_anchor_resp.clicked() {
+                        open_hero_menu = if hero_menu_open {
+                            None
+                        } else {
+                            Some(hero_item_key.clone())
+                        };
+                    }
+
+                    if let Some(choice) = render_status_picker_popup(
+                        ui.ctx(),
+                        "hero_status_popup",
+                        status_anchor_resp.rect,
+                        &mut open_hero_menu,
+                        &hero_item_key,
+                        saved_status,
+                    ) {
+                        action = Some(match choice {
+                            StatusPickerChoice::SetStatus(chosen_status) => {
+                                DiscoverUiAction::SetStatus(item.clone(), chosen_status)
+                            }
+                            StatusPickerChoice::SetWatchPriority(p) => {
+                                DiscoverUiAction::SetWatchPriority(item.clone(), p)
+                            }
+                            StatusPickerChoice::RemoveFromLibrary => {
+                                DiscoverUiAction::RemoveFromLibrary(item.clone())
+                            }
+                        });
+                    }
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(hero_menu_state_id, open_hero_menu));
+                },
             )
-            .fill(theme::PRIMARY)
-            .stroke(Stroke::new(
-                1.0,
-                Color32::from_rgba_unmultiplied(0xF3, 0xC3, 0x68, 90),
-            ))
-            .corner_radius(CornerRadius::same(19))
-            .min_size(vec2(0.0, 38.0));
-
-            let details_resp = ui
-                .add(details_btn)
-                .on_hover_cursor(CursorIcon::PointingHand);
-            details_center_y = Some(details_resp.rect.center().y);
-            if details_resp.hovered() {
-                ui.painter().rect_stroke(
-                    details_resp.rect,
-                    CornerRadius::same(19),
-                    Stroke::new(1.5, theme::PRIMARY_HOVER),
-                    egui::StrokeKind::Outside,
-                );
-            }
-            if details_resp.clicked() {
-                crate::ui::details_modal::record_details_origin_rect(ui.ctx(), active_rect);
-                action = Some(DiscoverUiAction::OpenDetails(item.clone()));
-            }
-
-            let hero_menu_state_id = egui::Id::unique("hero_status_menu_open");
-            let hero_item_key = item.unique_key();
-            let mut open_hero_menu = ui
-                .ctx()
-                .data(|d| d.get_temp::<Option<String>>(hero_menu_state_id).unwrap_or(None));
-            let hero_menu_open = open_hero_menu.as_deref() == Some(hero_item_key.as_str());
-
-            let hero_status_anchor = if let Some(status) = saved_status {
-                let status_resp = draw_status_pill_trigger(
-                    ui,
-                    vec2(0.0, 38.0),
-                    CornerRadius::same(19),
-                    status,
-                    13.5,
-                    hero_menu_open,
-                );
-                if status_resp.clicked() {
-                    open_hero_menu = if hero_menu_open {
-                        None
-                    } else {
-                        Some(hero_item_key.clone())
-                    };
-                }
-                status_resp.rect
-            } else {
-                let add_btn = egui::Button::new(
-                    RichText::new("+ Add to Library")
-                        .size(13.5)
-                        .color(Color32::from_rgb(0xF1, 0xF5, 0xF9)),
-                )
-                .fill(Color32::from_rgba_unmultiplied(24, 30, 42, 190))
-                .stroke(Stroke::new(
-                    1.0,
-                    if hero_menu_open {
-                        theme::GOLD_BORDER_SUBTLE
-                    } else {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 48)
-                    },
-                ))
-                .corner_radius(CornerRadius::same(19))
-                .min_size(vec2(0.0, 38.0));
-
-                let add_resp = ui
-                    .add(add_btn)
-                    .on_hover_cursor(CursorIcon::PointingHand);
-                if add_resp.hovered() || hero_menu_open {
-                    ui.painter().rect_filled(
-                        add_resp.rect,
-                        CornerRadius::same(19),
-                        Color32::from_rgba_unmultiplied(0xE8, 0xB0, 0x4B, 18),
-                    );
-                    ui.painter().rect_stroke(
-                        add_resp.rect,
-                        CornerRadius::same(19),
-                        Stroke::new(1.0, theme::GOLD_BORDER_SUBTLE),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                if add_resp.clicked() {
-                    open_hero_menu = if hero_menu_open {
-                        None
-                    } else {
-                        Some(hero_item_key.clone())
-                    };
-                }
-                add_resp.rect
-            };
-
-            if let Some(choice) = render_status_picker_popup(
-                ui.ctx(),
-                "hero_status_popup",
-                hero_status_anchor,
-                &mut open_hero_menu,
-                &hero_item_key,
-                saved_status,
-            ) {
-                action = Some(match choice {
-                    StatusPickerChoice::SetStatus(chosen_status) => {
-                        DiscoverUiAction::SetStatus(item.clone(), chosen_status)
-                    }
-                    StatusPickerChoice::SetWatchPriority(p) => {
-                        DiscoverUiAction::SetWatchPriority(item.clone(), p)
-                    }
-                    StatusPickerChoice::RemoveFromLibrary => {
-                        DiscoverUiAction::RemoveFromLibrary(item.clone())
-                    }
-                });
-            }
-            ui.ctx()
-                .data_mut(|d| d.insert_temp(hero_menu_state_id, open_hero_menu));
-        })
-        .response;
+            .response;
         action_row_center_y = details_center_y.or(Some(action_row_resp.rect.center().y));
 
         content_ui.add_space(18.0);
@@ -1348,6 +1478,34 @@ fn render_stacked_hero_deck(
     action
 }
 
+fn show_hidden_hscroll_shelf<R>(
+    ui: &mut egui::Ui,
+    scroll: ScrollArea,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::scroll_area::ScrollAreaOutput<R> {
+    ui.scope(|ui| {
+        let s = &mut ui.style_mut().spacing.scroll;
+        s.floating = true;
+        s.bar_width = 0.0;
+        s.floating_width = 0.0;
+        s.floating_allocated_width = 0.0;
+        s.dormant_background_opacity = 0.0;
+        s.active_background_opacity = 0.0;
+        s.interact_background_opacity = 0.0;
+        s.dormant_handle_opacity = 0.0;
+        s.active_handle_opacity = 0.0;
+        s.interact_handle_opacity = 0.0;
+
+        scroll
+            .vscroll(false)
+            .scroll_bar_visibility(
+                egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
+            )
+            .show(ui, add_contents)
+    })
+    .inner
+}
+
 fn render_continue_watching_row(
     ui: &mut egui::Ui,
     entries: &[&LibraryEntry],
@@ -1365,10 +1523,10 @@ fn render_continue_watching_row(
     );
     ui.add_space(12.0);
 
-    ScrollArea::horizontal()
-        .id_salt("continue_watching_scroll")
-        .vscroll(false)
-        .show(ui, |ui| {
+    show_hidden_hscroll_shelf(
+        ui,
+        ScrollArea::horizontal().id_salt("continue_watching_scroll"),
+        |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = vec2(14.0, 0.0);
 
@@ -1616,6 +1774,187 @@ fn render_continue_watching_row(
                 }
             });
         });
+
+    action
+}
+
+fn render_recommendation_shelf_row(
+    ui: &mut egui::Ui,
+    shelf: &RecommendationShelf,
+    visible_items: &[&MediaItem],
+    hovered_card_id: &mut Option<String>,
+    library_statuses: &LibraryStatusIndex,
+    image_cache: &mut ImageCache,
+    runtime: &tokio::runtime::Runtime,
+    tx: &mpsc::Sender<AppEvent>,
+) -> Option<DiscoverUiAction> {
+    let mut action: Option<DiscoverUiAction> = None;
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(&shelf.heading)
+                .size(17.0)
+                .strong()
+                .color(theme::TEXT_PRIMARY),
+        );
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let see_all_label = format!("See all {} →", shelf.genre.label());
+            let see_all_btn = egui::Button::new(
+                RichText::new(see_all_label)
+                    .size(12.5)
+                    .strong()
+                    .color(theme::PRIMARY),
+            )
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(10));
+            if ui
+                .add(see_all_btn)
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked()
+            {
+                action = Some(DiscoverUiAction::BrowseGenre(shelf.genre));
+            }
+        });
+    });
+
+    ui.add_space(12.0);
+
+    let (_, card_w, _) = discover_grid_layout(ui.available_width());
+    let strip_salt = format!("rec_strip_{}", shelf.anchor_key);
+    let pending_id = ui.make_persistent_id(format!("rec_strip_pending_{}", shelf.anchor_key));
+    let pending_x = ui.ctx().data_mut(|d| {
+        let val = d.get_temp::<f32>(pending_id);
+        if val.is_some() {
+            d.remove::<f32>(pending_id);
+        }
+        val
+    });
+    let mut scroll = ScrollArea::horizontal().id_salt(&strip_salt);
+    if let Some(target_x) = pending_x {
+        scroll = scroll.horizontal_scroll_offset(target_x);
+    }
+    let strip_out = show_hidden_hscroll_shelf(ui, scroll, |ui| {
+            let mut deferred_cards: Vec<DeferredDiscoverCard<'_>> = Vec::new();
+            ui.add_space(12.0);
+            ui.horizontal_top(|ui| {
+                ui.add_space(6.0);
+                ui.spacing_mut().item_spacing = vec2(TRENDING_SPACING, 0.0);
+                for &item in visible_items {
+                    let saved_status = library_statuses.get_for_item(item);
+                    let saved_priority = library_statuses.get_priority_for_item(item);
+                    let card_salt = format!("rec_{}_{}", shelf.anchor_key, item.unique_key());
+                    let (card_act, deferred) = layout_discover_poster_card(
+                        ui,
+                        &card_salt,
+                        card_w,
+                        item,
+                        saved_status,
+                        saved_priority,
+                        hovered_card_id,
+                        image_cache,
+                        runtime,
+                        tx,
+                    );
+                    if let Some(act) = card_act {
+                        map_card_action(item, act, &mut action);
+                    }
+                    if let Some(d) = deferred {
+                        deferred_cards.push(d);
+                    }
+                }
+                ui.add_space(6.0);
+            });
+            deferred_cards.sort_by(|a, b| a.hover_t.total_cmp(&b.hover_t));
+            for d in deferred_cards {
+                paint_discover_poster_card_visual(
+                    ui,
+                    &d.id_salt,
+                    d.base_rect,
+                    d.item,
+                    d.hover_t,
+                    d.this_active,
+                    image_cache,
+                    runtime,
+                    tx,
+                );
+            }
+            ui.add_space(12.0);
+        });
+
+    let viewport_rect = strip_out.inner_rect;
+    let max_scroll = (strip_out.content_size.x - viewport_rect.width()).max(0.0);
+    if max_scroll > 2.0 {
+        let cur_x = strip_out.state.clamped_offset().x;
+        let step_px = (card_w + TRENDING_SPACING) * 3.0;
+        let poster_mid_y = viewport_rect.top() + 12.0 + (card_w * 1.5) * 0.5;
+        let btn_size = 32.0_f32;
+        let mut next_offset: Option<f32> = None;
+
+        if cur_x > 2.0 {
+            let left_rect = Rect::from_center_size(
+                Pos2::new(
+                    viewport_rect.left() + 18.0,
+                    poster_mid_y.min(viewport_rect.center().y),
+                ),
+                vec2(btn_size, btn_size),
+            );
+            let mut left_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(left_rect)
+                    .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+            );
+            let left_btn = egui::Button::new(
+                RichText::new("‹").size(17.0).strong().color(Color32::WHITE),
+            )
+            .fill(Color32::from_rgba_unmultiplied(22, 27, 36, 215))
+            .stroke(Stroke::new(1.0, theme::FROST_GLASS_STROKE))
+            .corner_radius(CornerRadius::same(16))
+            .min_size(vec2(btn_size, btn_size));
+            if left_ui
+                .add(left_btn)
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked()
+            {
+                next_offset = Some((cur_x - step_px).max(0.0));
+            }
+        }
+
+        if cur_x < max_scroll - 2.0 {
+            let right_rect = Rect::from_center_size(
+                Pos2::new(
+                    viewport_rect.right() - 18.0,
+                    poster_mid_y.min(viewport_rect.center().y),
+                ),
+                vec2(btn_size, btn_size),
+            );
+            let mut right_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(right_rect)
+                    .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+            );
+            let right_btn = egui::Button::new(
+                RichText::new("›").size(17.0).strong().color(Color32::WHITE),
+            )
+            .fill(Color32::from_rgba_unmultiplied(22, 27, 36, 215))
+            .stroke(Stroke::new(1.0, theme::FROST_GLASS_STROKE))
+            .corner_radius(CornerRadius::same(16))
+            .min_size(vec2(btn_size, btn_size));
+            if right_ui
+                .add(right_btn)
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked()
+            {
+                next_offset = Some((cur_x + step_px).min(max_scroll));
+            }
+        }
+
+        if let Some(target_x) = next_offset {
+            ui.ctx().data_mut(|d| d.insert_temp(pending_id, target_x));
+            ui.ctx().request_repaint();
+        }
+    }
 
     action
 }
@@ -1975,6 +2314,7 @@ mod tests {
                                 active_query: "",
                                 items: &items,
                                 watching_entries: &watching_entries,
+                                recommendation_shelves: &[],
                                 hero_index: &mut hero_index,
                                 hovered_card_id: &mut hovered_card_id,
                                 page: 1,
@@ -1998,16 +2338,17 @@ mod tests {
         assert!(!rendered_texts.iter().any(|t| t == "Completed Movie"));
         assert!(!rendered_texts.iter().any(|t| t == "Completed Series"));
         assert!(!rendered_texts.iter().any(|t| t == "Completed Anime"));
-        // Hero Banner shows first non-completed item ("Dune: Part Two")
+        // Hero Banner shows first non-completed item ("Dune: Part Two") with icon-only circular action buttons
         assert!(rendered_texts.iter().any(|t| t == "Dune: Part Two"));
         assert!(rendered_texts.iter().any(|t| t.contains("#1 TRENDING")));
-        assert!(rendered_texts.iter().any(|t| t == "▶  View Details"));
-        assert!(rendered_texts.iter().any(|t| t == "Watching"));
+        assert!(!rendered_texts.iter().any(|t| t == "▶  View Details"));
+        assert!(!rendered_texts.iter().any(|t| t == "+ Add to Library"));
+        assert!(!rendered_texts.iter().any(|t| t == "Watching"));
         // No Refresh button on Trending This Week header
         assert!(!rendered_texts.iter().any(|t| t.contains("Refresh")));
-        // Trending grid items visible
-        assert!(rendered_texts.iter().any(|t| t == "Unwatched Series"));
-        assert!(rendered_texts.iter().any(|t| t == "Plan Anime"));
+        // Poster-only Discover grid cards do not leak footer text at rest
+        assert!(!rendered_texts.iter().any(|t| t == "Unwatched Series"));
+        assert!(!rendered_texts.iter().any(|t| t == "Plan Anime"));
         // Continue Watching shelf renders episodic progress, Paused pill, and +1 Ep
         assert!(rendered_texts.iter().any(|t| t == "Continue Watching"));
         assert!(rendered_texts.iter().any(|t| t == "Arcane"));
@@ -2035,6 +2376,7 @@ mod tests {
                                 active_query: "Dune",
                                 items: &items,
                                 watching_entries: &watching_entries,
+                                recommendation_shelves: &[],
                                 hero_index: &mut hero_index,
                                 hovered_card_id: &mut hovered_card_id,
                                 page: 1,
@@ -2075,6 +2417,7 @@ mod tests {
                                 active_query: "",
                                 items: &items,
                                 watching_entries: &[],
+                                recommendation_shelves: &[],
                                 hero_index: &mut hero_index,
                                 hovered_card_id: &mut hovered_card_id,
                                 page: 1,
@@ -2161,6 +2504,7 @@ mod tests {
                                     active_query: "",
                                     items: &items,
                                     watching_entries: &[],
+                                    recommendation_shelves: &[],
                                     hero_index: &mut hero_index,
                                     hovered_card_id: &mut hovered_card_id,
                                     page: 1,
@@ -2181,13 +2525,32 @@ mod tests {
             (out.shapes, act)
         };
 
+        let collect_hero_action_circles = |shapes: &[egui::epaint::ClippedShape]| -> Vec<Rect> {
+            fn walk(shape: &Shape, out: &mut Vec<Rect>) {
+                match shape {
+                    Shape::Vec(children) => {
+                        for ch in children {
+                            walk(ch, out);
+                        }
+                    }
+                    Shape::Circle(c) if (c.radius - 22.0).abs() < 1.5 => {
+                        out.push(Rect::from_center_size(c.center, egui::vec2(c.radius * 2.0, c.radius * 2.0)));
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for cs in shapes {
+                walk(&cs.shape, &mut out);
+            }
+            out.sort_by(|a, b| a.left().total_cmp(&b.left()));
+            out
+        };
+
         let (shapes, _) = render_once(vec![]);
-        let add_pos = collect_rects(&shapes)
-            .into_iter()
-            .find(|(t, _)| t == "+ Add to Library")
-            .expect("missing Hero + Add to Library")
-            .1
-            .center();
+        let hero_circles = collect_hero_action_circles(&shapes);
+        assert_eq!(hero_circles.len(), 2, "expected 2 circular hero action buttons, found {hero_circles:?}");
+        let add_pos = hero_circles[1].center();
 
         for pressed in [true, false] {
             render_once(vec![
@@ -2420,6 +2783,7 @@ mod tests {
                                     active_query: "",
                                     items: &items,
                                     watching_entries: &[],
+                                    recommendation_shelves: &[],
                                     hero_index,
                                     hovered_card_id: hovered,
                                     page: 1,
@@ -2438,13 +2802,34 @@ mod tests {
             );
             let rects = collect_rects(&out.shapes);
             let textured = collect_textured_rects(&out.shapes);
+            let mut circles = Vec::new();
+            fn walk_circles(shape: &Shape, out: &mut Vec<Rect>) {
+                match shape {
+                    Shape::Vec(children) => {
+                        for ch in children {
+                            walk_circles(ch, out);
+                        }
+                    }
+                    Shape::Circle(c) if (c.radius - 22.0).abs() < 1.5 => {
+                        out.push(Rect::from_center_size(
+                            c.center,
+                            egui::vec2(c.radius * 2.0, c.radius * 2.0),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            for cs in &out.shapes {
+                walk_circles(&cs.shape, &mut circles);
+            }
+            circles.sort_by(|a, b| a.left().total_cmp(&b.left()));
             out.textures_delta.clear();
-            (rects, textured)
+            (rects, textured, circles)
         };
 
         for idx in 0..3 {
             let mut hero_index = idx;
-            let (rects, textured) = run_discover(&mut hero_index, &mut cache, &mut hovered_card_id, vec![]);
+            let (rects, textured, hero_circles) = run_discover(&mut hero_index, &mut cache, &mut hovered_card_id, vec![]);
 
             // Back-to-front order: Card +4, Card +3, Card +2, Card +1, Active Card
             let hero_textures: Vec<(Rect, Rect, egui::TextureId)> = textured
@@ -2546,16 +2931,9 @@ mod tests {
                 SECTION_SIDE_PAD
             );
 
-            let details_rect = rects
-                .iter()
-                .find(|(t, _)| t == "▶  View Details")
-                .expect("missing View Details")
-                .1;
-            let add_rect = rects
-                .iter()
-                .find(|(t, _)| t == "+ Add to Library")
-                .expect("missing Add to Library")
-                .1;
+            assert_eq!(hero_circles.len(), 2, "expected 2 circular hero action buttons");
+            let details_rect = hero_circles[0];
+            let add_rect = hero_circles[1];
             let next_rect = rects
                 .iter()
                 .find(|(t, _)| t == "›")
@@ -2566,7 +2944,7 @@ mod tests {
                     && details_rect.bottom() <= art_rect.bottom() - 20.0
                     && add_rect.top() >= art_rect.top()
                     && add_rect.bottom() <= art_rect.bottom() - 20.0,
-                "hero capsule buttons must render without vertical clipping inside active card"
+                "hero circular buttons must render without vertical clipping inside active card"
             );
             assert!(
                 (details_rect.center().y - next_rect.center().y).abs() < 3.0,
@@ -2603,7 +2981,7 @@ mod tests {
             }
         };
 
-        let (rects0, tex0) = run_discover(&mut click_idx, &mut cache, &mut hovered_card_id, vec![]);
+        let (rects0, tex0, _) = run_discover(&mut click_idx, &mut cache, &mut hovered_card_id, vec![]);
         let next_pos = rects0.iter().find(|(t, _)| t == "›").unwrap().1.center();
         let prev_pos = rects0.iter().find(|(t, _)| t == "‹").unwrap().1.center();
         let hero_tex0: Vec<_> = tex0
@@ -2855,6 +3233,7 @@ mod tests {
                                 active_query: "",
                                 items: &items,
                                 watching_entries: &[],
+                                recommendation_shelves: &[],
                                 hero_index: hero_idx,
                                 hovered_card_id: &mut hovered_card_id,
                                 page: 1,
@@ -2905,6 +3284,557 @@ mod tests {
             vec![egui::Event::PointerMoved(Pos2::new(300.0, 220.0))],
         );
         assert_eq!(hero_index, 1, "autoplay must pause while hovering hero deck");
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn recommendation_shelves_render_below_continue_watching_filter_completed_and_emit_browse_genre() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let cache_dir = std::env::temp_dir().join(format!(
+            "cinevault_discover_rec_shelf_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let mut cache = ImageCache::new(cache_dir.clone()).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = mpsc::channel();
+
+        let items = vec![sample_item("tt3000001", "movie", false, "Trending Hero")];
+        let cw_entry = sample_item("tt3000002", "movie", false, "Dune")
+            .to_library_entry(WatchStatus::Watching);
+        let watching_entries = vec![cw_entry];
+
+        let mut completed_rec = sample_item("tt3000003", "movie", false, "Completed SciFi");
+        completed_rec.genres = vec!["Sci-Fi".to_string()];
+        let mut visible_rec = sample_item("tt3000004", "movie", false, "Arrival");
+        visible_rec.genres = vec!["Sci-Fi".to_string()];
+        let mut extra_recs: Vec<MediaItem> = (5..15)
+            .map(|i| sample_item(&format!("tt30000{i:02}"), "movie", false, &format!("SciFi Pick {i}")))
+            .collect();
+        let mut shelf_items = vec![completed_rec, visible_rec];
+        shelf_items.append(&mut extra_recs);
+
+        let shelves = vec![RecommendationShelf {
+            anchor_key: "imdb:tt3000002".to_string(),
+            anchor_title: "Dune".to_string(),
+            genre: MediaGenre::SciFi,
+            heading: "More Sci-Fi Like Dune".to_string(),
+            items: shelf_items,
+        }];
+
+        let mut statuses = LibraryStatusIndex::default();
+        statuses
+            .by_imdb
+            .insert("tt3000003".to_string(), WatchStatus::Completed);
+
+        let mut hero_index = 0usize;
+        let mut hovered_card_id: Option<String> = None;
+
+        let collect_text_rects = |shapes: &[egui::epaint::ClippedShape]| -> Vec<(String, Rect)> {
+            fn walk(shape: &Shape, out: &mut Vec<(String, Rect)>) {
+                match shape {
+                    Shape::Vec(children) => {
+                        for ch in children {
+                            walk(ch, out);
+                        }
+                    }
+                    Shape::Text(ts) if !ts.galley.text().is_empty() => {
+                        let r = Rect::from_min_size(ts.pos, ts.galley.size());
+                        if r.is_finite() {
+                            out.push((ts.galley.text().to_string(), r));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for cs in shapes {
+                walk(&cs.shape, &mut out);
+            }
+            out
+        };
+
+        let mut render_with = |active_query: &str,
+                               selected_genre: MediaGenre,
+                               events: Vec<egui::Event>| {
+            let mut act = None;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 1400.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(theme::BG_WINDOW))
+                        .show(ui, |ui| {
+                            act = render_discover_view(
+                                ui,
+                                DiscoverViewState {
+                                    category: MediaCategory::All,
+                                    selected_genre,
+                                    active_query,
+                                    items: &items,
+                                    watching_entries: &watching_entries,
+                                    recommendation_shelves: &shelves,
+                                    hero_index: &mut hero_index,
+                                    hovered_card_id: &mut hovered_card_id,
+                                    page: 1,
+                                    total_pages: 1,
+                                    is_loading: false,
+                                    is_loading_more: false,
+                                    error_message: None,
+                                    library_statuses: &statuses,
+                                },
+                                &mut cache,
+                                &rt,
+                                &tx,
+                            );
+                        });
+                },
+            );
+            let rects = collect_text_rects(&out.shapes);
+            out.textures_delta.clear();
+            (rects, act)
+        };
+
+        // 1. Default browse mode shows shelf below Continue Watching and above Trending This Week
+        let (rects, _) = render_with("", MediaGenre::All, vec![]);
+        let cw_y = rects
+            .iter()
+            .find(|(t, _)| t == "Continue Watching")
+            .expect("missing Continue Watching")
+            .1
+            .top();
+        let rec_y = rects
+            .iter()
+            .find(|(t, _)| t == "More Sci-Fi Like Dune")
+            .expect("missing recommendation shelf heading")
+            .1
+            .top();
+        let trending_y = rects
+            .iter()
+            .find(|(t, _)| t == "Trending This Week")
+            .expect("missing Trending This Week")
+            .1
+            .top();
+        assert!(cw_y < rec_y && rec_y < trending_y);
+        assert!(!rects.iter().any(|(t, _)| t == "Completed SciFi"));
+        assert!(!rects.iter().any(|(t, _)| t == "Arrival"));
+
+        // 2. Clicking "See all Sci-Fi →" emits BrowseGenre(SciFi)
+        let see_all_pos = rects
+            .iter()
+            .find(|(t, _)| t == "See all Sci-Fi →")
+            .expect("missing See all Sci-Fi → link")
+            .1
+            .center();
+        render_with("", MediaGenre::All, vec![egui::Event::PointerMoved(see_all_pos)]);
+        render_with(
+            "",
+            MediaGenre::All,
+            vec![
+                egui::Event::PointerMoved(see_all_pos),
+                egui::Event::PointerButton {
+                    pos: see_all_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let (_, click_act) = render_with(
+            "",
+            MediaGenre::All,
+            vec![
+                egui::Event::PointerMoved(see_all_pos),
+                egui::Event::PointerButton {
+                    pos: see_all_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(matches!(
+            click_act,
+            Some(DiscoverUiAction::BrowseGenre(MediaGenre::SciFi))
+        ));
+
+        // 3. Hidden when searching or when selected_genre != All
+        let (search_rects, _) = render_with("Dune", MediaGenre::All, vec![]);
+        assert!(!search_rects.iter().any(|(t, _)| t == "More Sci-Fi Like Dune"));
+        let (genre_rects, _) = render_with("", MediaGenre::SciFi, vec![]);
+        assert!(!genre_rects.iter().any(|(t, _)| t == "More Sci-Fi Like Dune"));
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn discover_hover_zoom_keeps_grid_positions_fixed_and_paints_above_neighbors() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let cache_dir = std::env::temp_dir().join(format!(
+            "cinevault_discover_zoom_zorder_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let mut cache = ImageCache::new(cache_dir.clone()).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let statuses = LibraryStatusIndex::default();
+
+        let items = vec![
+            sample_item("tt8000001", "movie", false, "Left Card"),
+            sample_item("tt8000002", "movie", false, "Right Card"),
+        ];
+        let mut hero_index = 0usize;
+        let mut hovered_card_id: Option<String> = None;
+
+        let collect_card_rects_in_order = |shapes: &[egui::epaint::ClippedShape]| -> Vec<Rect> {
+            fn walk(shape: &Shape, out: &mut Vec<Rect>) {
+                match shape {
+                    Shape::Vec(children) => {
+                        for ch in children {
+                            walk(ch, out);
+                        }
+                    }
+                    Shape::Rect(rs)
+                        if rs.fill == Color32::from_rgb(0x16, 0x1C, 0x29)
+                            && rs.rect.width() > 150.0
+                            && rs.rect.width() < 260.0 =>
+                    {
+                        out.push(rs.rect);
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for cs in shapes {
+                walk(&cs.shape, &mut out);
+            }
+            out
+        };
+
+        let mut render = |time: f64, events: Vec<egui::Event>| -> Vec<Rect> {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 1200.0))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(theme::BG_WINDOW))
+                        .show(ui, |ui| {
+                            render_discover_view(
+                                ui,
+                                DiscoverViewState {
+                                    category: MediaCategory::All,
+                                    selected_genre: MediaGenre::All,
+                                    active_query: "",
+                                    items: &items,
+                                    watching_entries: &[],
+                                    recommendation_shelves: &[],
+                                    hero_index: &mut hero_index,
+                                    hovered_card_id: &mut hovered_card_id,
+                                    page: 1,
+                                    total_pages: 1,
+                                    is_loading: false,
+                                    is_loading_more: false,
+                                    error_message: None,
+                                    library_statuses: &statuses,
+                                },
+                                &mut cache,
+                                &rt,
+                                &tx,
+                            );
+                        });
+                },
+            );
+            let rects = collect_card_rects_in_order(&out.shapes);
+            out.textures_delta.clear();
+            rects
+        };
+
+        // 1. Resting frame: 2 grid cards rendered left-to-right at base size
+        let rest_rects = render(0.0, vec![]);
+        assert_eq!(rest_rects.len(), 2, "expected 2 resting grid cards, got {rest_rects:?}");
+        let left_base = rest_rects[0];
+        let right_base = rest_rects[1];
+        assert!(left_base.right() < right_base.left());
+
+        // 2. Hover left card and advance past 0.14s animation duration
+        let hover_pos = left_base.center();
+        let _ = render(1.0, vec![egui::Event::PointerMoved(hover_pos)]);
+        let hovered_rects = render(1.3, vec![egui::Event::PointerMoved(hover_pos)]);
+        assert_eq!(hovered_rects.len(), 2, "expected 2 grid cards on hover, got {hovered_rects:?}");
+
+        // Right card did NOT shift at all, and paints FIRST (underneath)
+        assert!(
+            (hovered_rects[0].left() - right_base.left()).abs() < 0.5
+                && (hovered_rects[0].top() - right_base.top()).abs() < 0.5
+                && (hovered_rects[0].width() - right_base.width()).abs() < 0.5,
+            "right neighbor shifted or painted out of order: {:?} vs {:?}",
+            hovered_rects[0],
+            right_base
+        );
+
+        // Hovered left card paints LAST (on top of neighbor) and is ~1.06x enlarged around its base center
+        let zoomed_left = hovered_rects[1];
+        assert!(
+            (zoomed_left.width() - left_base.width() * crate::ui::poster_card::DISCOVER_HOVER_ZOOM_SCALE).abs() < 1.5,
+            "expected ~1.06x width, got {} vs base {}",
+            zoomed_left.width(),
+            left_base.width()
+        );
+        assert!(
+            (zoomed_left.center().x - left_base.center().x).abs() < 0.5
+                && (zoomed_left.center().y - left_base.center().y).abs() < 0.5,
+            "zoomed card center {:?} drifted from base {:?}",
+            zoomed_left.center(),
+            left_base.center()
+        );
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn discover_grid_and_recommendation_shelves_apply_24px_col_and_26px_row_spacing() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let cache_dir = std::env::temp_dir().join(format!(
+            "cinevault_discover_spacing_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let mut cache = ImageCache::new(cache_dir.clone()).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let statuses = LibraryStatusIndex::default();
+
+        // 8 trending items -> 6 in Row 1 + 2 in Row 2 at 1280px
+        let items: Vec<MediaItem> = (1..=8)
+            .map(|i| sample_item(&format!("tt810000{i}"), "movie", false, &format!("Grid {i}")))
+            .collect();
+        let rec_items: Vec<MediaItem> = (1..=3)
+            .map(|i| sample_item(&format!("tt820000{i}"), "movie", false, &format!("Rec {i}")))
+            .collect();
+        let shelves = vec![RecommendationShelf {
+            anchor_key: "imdb:tt8100001".to_string(),
+            anchor_title: "Grid 1".to_string(),
+            genre: MediaGenre::SciFi,
+            heading: "More Sci-Fi Like Grid 1".to_string(),
+            items: rec_items,
+        }];
+        let mut hero_index = 0usize;
+        let mut hovered_card_id: Option<String> = None;
+
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 1600.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(theme::BG_WINDOW))
+                    .show(ui, |ui| {
+                        render_discover_view(
+                            ui,
+                            DiscoverViewState {
+                                category: MediaCategory::All,
+                                selected_genre: MediaGenre::All,
+                                active_query: "",
+                                items: &items,
+                                watching_entries: &[],
+                                recommendation_shelves: &shelves,
+                                hero_index: &mut hero_index,
+                                hovered_card_id: &mut hovered_card_id,
+                                page: 1,
+                                total_pages: 1,
+                                is_loading: false,
+                                is_loading_more: false,
+                                error_message: None,
+                                library_statuses: &statuses,
+                            },
+                            &mut cache,
+                            &rt,
+                            &tx,
+                        );
+                    });
+            },
+        );
+        let mut card_rects = Vec::new();
+        fn walk_cards(shape: &Shape, out: &mut Vec<Rect>) {
+            match shape {
+                Shape::Vec(children) => {
+                    for ch in children {
+                        walk_cards(ch, out);
+                    }
+                }
+                Shape::Rect(rs)
+                    if rs.fill == Color32::from_rgb(0x16, 0x1C, 0x29)
+                        && rs.rect.width() > 150.0
+                        && rs.rect.width() < 260.0 =>
+                {
+                    out.push(rs.rect);
+                }
+                _ => {}
+            }
+        }
+        for cs in &out.shapes {
+            walk_cards(&cs.shape, &mut card_rects);
+        }
+        out.textures_delta.clear();
+
+        // 3 recommendation cards + 6 row-1 grid cards + 2 row-2 grid cards = 11 cards
+        assert_eq!(card_rects.len(), 11, "got {} cards: {card_rects:?}", card_rects.len());
+
+        // Recommendation shelf horizontal gap == 24.0px
+        let rec_gap = card_rects[1].left() - card_rects[0].right();
+        assert!(
+            (rec_gap - TRENDING_SPACING).abs() < 1.0,
+            "rec shelf horizontal gap {rec_gap} != {TRENDING_SPACING}"
+        );
+
+        // Trending Row 1 horizontal gap == 24.0px
+        let grid_col_gap = card_rects[4].left() - card_rects[3].right();
+        assert!(
+            (grid_col_gap - TRENDING_SPACING).abs() < 1.0,
+            "grid horizontal gap {grid_col_gap} != {TRENDING_SPACING}"
+        );
+
+        // Trending Row 2 vertical gap below Row 1 == 26.0px
+        let grid_row_gap = card_rects[9].top() - card_rects[3].bottom();
+        assert!(
+            (grid_row_gap - TRENDING_ROW_SPACING).abs() < 1.0,
+            "grid row gap {grid_row_gap} != {TRENDING_ROW_SPACING}"
+        );
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn horizontal_recommendation_shelf_never_emits_scrollbar_in_any_state() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let cache_dir = std::env::temp_dir().join(format!(
+            "cinevault_discover_no_hscroll_bar_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let mut cache = ImageCache::new(cache_dir.clone()).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = mpsc::channel();
+
+        let rec_items: Vec<MediaItem> = (1..=12)
+            .map(|i| sample_item(&format!("tt83000{i:02}"), "movie", false, &format!("Rec {i}")))
+            .collect();
+        let shelf = RecommendationShelf {
+            anchor_key: "imdb:tt8300000".to_string(),
+            anchor_title: "Anchor".to_string(),
+            genre: MediaGenre::SciFi,
+            heading: "More Sci-Fi Like Anchor".to_string(),
+            items: rec_items.clone(),
+        };
+        let statuses = LibraryStatusIndex::default();
+        let mut hovered_card_id: Option<String> = None;
+
+        let find_scrollbar_like_rects = |shapes: &[egui::epaint::ClippedShape]| -> Vec<Rect> {
+            fn walk(shape: &Shape, out: &mut Vec<Rect>) {
+                match shape {
+                    Shape::Vec(children) => {
+                        for ch in children {
+                            walk(ch, out);
+                        }
+                    }
+                    Shape::Rect(rs)
+                        if rs.fill.a() > 0
+                            && rs.rect.width() >= 40.0
+                            && rs.rect.height() > 0.5
+                            && rs.rect.height() <= 14.0 =>
+                    {
+                        out.push(rs.rect);
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for cs in shapes {
+                walk(&cs.shape, &mut out);
+            }
+            out
+        };
+
+        let mut render_shelf = |time: f64, events: Vec<egui::Event>| -> (Rect, Vec<Rect>) {
+            let mut shelf_rect = Rect::NOTHING;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 600.0))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(theme::BG_WINDOW))
+                        .show(ui, |ui| {
+                            let refs: Vec<&MediaItem> = shelf.items.iter().collect();
+                            shelf_rect = ui
+                                .scope(|ui| {
+                                    let _ = render_recommendation_shelf_row(
+                                        ui,
+                                        &shelf,
+                                        &refs,
+                                        &mut hovered_card_id,
+                                        &statuses,
+                                        &mut cache,
+                                        &rt,
+                                        &tx,
+                                    );
+                                })
+                                .response
+                                .rect;
+                        });
+                },
+            );
+            let bar_rects = find_scrollbar_like_rects(&out.shapes);
+            out.textures_delta.clear();
+            (shelf_rect, bar_rects)
+        };
+
+        // 1. At rest (pointer outside shelf)
+        let (shelf_rect, rest_bars) = render_shelf(0.0, vec![]);
+        assert!(rest_bars.is_empty(), "scrollbar emitted at rest: {rest_bars:?}");
+
+        // 2. Hovering over a card in the shelf
+        let card_pos = Pos2::new(shelf_rect.left() + 90.0, shelf_rect.center().y);
+        let (_, card_hover_bars) = render_shelf(0.3, vec![egui::Event::PointerMoved(card_pos)]);
+        assert!(
+            card_hover_bars.is_empty(),
+            "scrollbar emitted while hovering card: {card_hover_bars:?}"
+        );
+
+        // 3. Hovering directly along the bottom edge of the shelf
+        let bottom_edge_pos = Pos2::new(shelf_rect.center().x, shelf_rect.bottom() - 3.0);
+        let (_, edge_hover_bars) =
+            render_shelf(0.6, vec![egui::Event::PointerMoved(bottom_edge_pos)]);
+        assert!(
+            edge_hover_bars.is_empty(),
+            "scrollbar emitted while hovering bottom edge: {edge_hover_bars:?}"
+        );
+
+        // 4. Mid-scroll (nonzero horizontal scroll offset)
+        let pending_id = egui::Id::unique(format!("rec_strip_pending_{}", shelf.anchor_key));
+        ctx.data_mut(|d| d.insert_temp(pending_id, 260.0_f32));
+        let (_, mid_scroll_bars) = render_shelf(0.9, vec![]);
+        assert!(
+            mid_scroll_bars.is_empty(),
+            "scrollbar emitted mid-scroll: {mid_scroll_bars:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
