@@ -6,6 +6,7 @@ pub const BG_WINDOW: Color32 = Color32::from_rgb(0x08, 0x0A, 0x0F);
 pub const BG_ELEVATED: Color32 = Color32::from_rgb(0x12, 0x15, 0x1D);
 pub const BG_PANEL: Color32 = BG_ELEVATED;
 pub const BG_CARD: Color32 = Color32::from_rgb(0x12, 0x15, 0x1D);
+#[allow(dead_code)]
 pub const BG_CARD_HOVER: Color32 = Color32::from_rgb(0x19, 0x1D, 0x28);
 pub const BG_CW_CARD: Color32 = Color32::from_rgb(0x14, 0x18, 0x22);
 pub const BG_CW_CARD_HOVER: Color32 = Color32::from_rgb(0x1C, 0x21, 0x2E);
@@ -25,7 +26,9 @@ pub const KEYCAP_FILL: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18
 pub const HERO_SECONDARY_FILL: Color32 = Color32::from_rgba_premultiplied(22, 27, 37, 200);
 #[allow(dead_code)]
 pub const HERO_SECONDARY_STROKE: Color32 = Color32::from_rgba_premultiplied(45, 45, 45, 45);
+#[allow(dead_code)]
 pub const RATING_PILL_FILL: Color32 = Color32::from_rgba_premultiplied(13, 17, 24, 215);
+#[allow(dead_code)]
 pub const RATING_PILL_STROKE: Color32 = Color32::from_rgba_premultiplied(50, 38, 16, 55);
 
 pub const BORDER_CARD: Color32 = Color32::from_rgb(0x23, 0x26, 0x31);

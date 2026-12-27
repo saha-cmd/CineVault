@@ -9,19 +9,27 @@ use egui::{
 };
 use std::sync::mpsc;
 
+#[allow(dead_code)]
 pub const CARD_WIDTH: f32 = 212.0;
+#[allow(dead_code)]
 pub const CARD_PADDING: f32 = 10.0;
+#[allow(dead_code)]
 pub const INNER_WIDTH: f32 = 192.0;
+#[allow(dead_code)]
 pub const POSTER_WIDTH: f32 = 192.0;
+#[allow(dead_code)]
 pub const POSTER_HEIGHT: f32 = 272.0;
+#[allow(dead_code)]
 pub const SPACING: f32 = 16.0;
 pub const TRENDING_SPACING: f32 = 24.0;
 pub const TRENDING_ROW_SPACING: f32 = 26.0;
+#[allow(dead_code)]
 pub const TITLE_HEIGHT: f32 = 36.0;
 pub const DISCOVER_CARD_RADIUS: u8 = 12;
 pub const DISCOVER_HOVER_ZOOM_SCALE: f32 = 1.06;
 pub const DISCOVER_NARROW_BREAKPOINT: f32 = 980.0;
 
+#[allow(dead_code)]
 pub fn grid_columns(available_width: f32) -> usize {
     let available = (available_width - 32.0).max(CARD_WIDTH);
     ((available + SPACING) / (CARD_WIDTH + SPACING))
@@ -42,6 +50,7 @@ pub fn discover_grid_layout(available_width: f32) -> (usize, f32, bool) {
     (cols, card_w, false)
 }
 
+#[allow(dead_code)]
 pub enum PosterCardMode<'a> {
     #[allow(dead_code)]
     Discover {
@@ -53,6 +62,7 @@ pub enum PosterCardMode<'a> {
     },
 }
 
+#[allow(dead_code)]
 pub enum PosterCardAction {
     OpenDetails,
     SetStatus(WatchStatus),
@@ -96,6 +106,7 @@ fn paint_poster_artwork(
     }
 }
 
+#[allow(dead_code)]
 fn paint_floating_rating_badge(
     ui: &mut egui::Ui,
     poster_rect: Rect,
@@ -150,6 +161,7 @@ fn paint_floating_rating_badge(
     }
 }
 
+#[allow(dead_code)]
 fn draw_clamped_title(
     ui: &mut egui::Ui,
     width: f32,
@@ -191,6 +203,7 @@ fn draw_clamped_title(
     (title_box_resp, title_label_resp)
 }
 
+#[allow(dead_code)]
 pub(crate) fn draw_status_pill_trigger(
     ui: &mut egui::Ui,
     size: egui::Vec2,
@@ -285,6 +298,7 @@ fn watch_priority_colors(priority: WatchPriority) -> (Color32, Color32, Color32)
     }
 }
 
+#[allow(dead_code)]
 fn paint_watch_priority_badge(ui: &mut egui::Ui, poster_rect: Rect, priority: WatchPriority) {
     let Some(badge_text) = priority.badge_label() else {
         return;
@@ -579,7 +593,7 @@ pub fn render_status_picker_popup_with_priority(
 
 /// Renders a Discover / Trending poster card with 2:3 artwork (top corners rounded 12px),
 /// floating top-right rating pill, single-line title + release year, and full-width bottom status pill.
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn draw_discover_poster_card(
     ui: &mut egui::Ui,
     id_salt: &str,
@@ -605,22 +619,374 @@ pub fn draw_discover_poster_card(
     )
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct WatchingProgressBadge {
+    pub label: String,         // e.g. "S4:E13"
+    pub progress: Option<f32>, // 0.0..=1.0 season progress when total episodes are known
+}
+
 pub struct DeferredDiscoverCard<'a> {
     pub id_salt: String,
     pub base_rect: Rect,
     pub item: &'a MediaItem,
     pub hover_t: f32,
     pub this_active: bool,
+    pub watching_badge: Option<WatchingProgressBadge>,
+}
+
+struct NotchedCardGeometry {
+    notch_w: f32,
+    notch_h: f32,
+    r_card: f32,
+    r_left: f32,
+    r_in: f32,
+    r_top: f32,
+}
+
+impl NotchedCardGeometry {
+    fn compute(w: f32, h: f32, scale: f32, label_size: egui::Vec2) -> Self {
+        let pad_x = 10.0 * scale;
+        let pad_y = 5.0 * scale;
+        let r_card = (DISCOVER_CARD_RADIUS as f32 * scale).min(w * 0.25).min(h * 0.25);
+        let notch_h = (label_size.y + pad_y * 2.0).clamp(24.0 * scale, 32.0 * scale);
+        let r_left = (10.0 * scale).min(notch_h * 0.45);
+        let r_in = (8.0 * scale).min(notch_h * 0.4);
+        let r_top = (8.0 * scale).min(notch_h * 0.4);
+        let notch_w = (label_size.x + pad_x * 2.0)
+            .clamp(52.0 * scale, (w - r_card - r_top - 8.0 * scale).max(40.0 * scale));
+        Self {
+            notch_w,
+            notch_h,
+            r_card,
+            r_left,
+            r_in,
+            r_top,
+        }
+    }
+
+    fn y_bot(&self, x: f32, w: f32, h: f32) -> f32 {
+        let r = self.r_card;
+        if x < r {
+            let dx = (r - x).clamp(0.0, r);
+            h - r + (r * r - dx * dx).max(0.0).sqrt()
+        } else if x > w - r {
+            let dx = (x - (w - r)).clamp(0.0, r);
+            h - r + (r * r - dx * dx).max(0.0).sqrt()
+        } else {
+            h
+        }
+    }
+
+    fn y_top_left(&self, x: f32) -> f32 {
+        if x < self.r_left {
+            let dx = (self.r_left - x).clamp(0.0, self.r_left);
+            self.notch_h + self.r_left - (self.r_left * self.r_left - dx * dx).max(0.0).sqrt()
+        } else if x > self.notch_w - self.r_in {
+            let dx = (x - (self.notch_w - self.r_in)).clamp(0.0, self.r_in);
+            self.notch_h - self.r_in + (self.r_in * self.r_in - dx * dx).max(0.0).sqrt()
+        } else {
+            self.notch_h
+        }
+    }
+
+    fn y_top_right(&self, x: f32, w: f32) -> f32 {
+        if x < self.notch_w + self.r_top {
+            let dx = (self.notch_w + self.r_top - x).clamp(0.0, self.r_top);
+            self.r_top - (self.r_top * self.r_top - dx * dx).max(0.0).sqrt()
+        } else if x > w - self.r_card {
+            let dx = (x - (w - self.r_card)).clamp(0.0, self.r_card);
+            self.r_card - (self.r_card * self.r_card - dx * dx).max(0.0).sqrt()
+        } else {
+            0.0
+        }
+    }
+
+    fn outline_points(&self, origin: Pos2, w: f32, h: f32) -> Vec<Pos2> {
+        let arc_samples = 8usize;
+        let mut pts = Vec::with_capacity(arc_samples * 6 + 6);
+        let push_arc = |pts: &mut Vec<Pos2>, cx: f32, cy: f32, r: f32, a0: f32, a1: f32| {
+            for i in 0..=arc_samples {
+                let t = i as f32 / arc_samples as f32;
+                let a = a0 + (a1 - a0) * t;
+                pts.push(Pos2::new(origin.x + cx + r * a.cos(), origin.y + cy + r * a.sin()));
+            }
+        };
+
+        // Top-right corner
+        push_arc(
+            &mut pts,
+            w - self.r_card,
+            self.r_card,
+            self.r_card,
+            -std::f32::consts::FRAC_PI_2,
+            0.0,
+        );
+        // Bottom-right corner
+        push_arc(
+            &mut pts,
+            w - self.r_card,
+            h - self.r_card,
+            self.r_card,
+            0.0,
+            std::f32::consts::FRAC_PI_2,
+        );
+        // Bottom-left corner
+        push_arc(
+            &mut pts,
+            self.r_card,
+            h - self.r_card,
+            self.r_card,
+            std::f32::consts::FRAC_PI_2,
+            std::f32::consts::PI,
+        );
+        // Left convex corner below notch
+        push_arc(
+            &mut pts,
+            self.r_left,
+            self.notch_h + self.r_left,
+            self.r_left,
+            std::f32::consts::PI,
+            3.0 * std::f32::consts::FRAC_PI_2,
+        );
+        // Concave inner fillet at bottom-right of notch (curves smoothly right-and-up)
+        push_arc(
+            &mut pts,
+            self.notch_w - self.r_in,
+            self.notch_h - self.r_in,
+            self.r_in,
+            std::f32::consts::FRAC_PI_2,
+            0.0,
+        );
+        // Top convex corner where vertical notch wall meets top edge
+        push_arc(
+            &mut pts,
+            self.notch_w + self.r_top,
+            self.r_top,
+            self.r_top,
+            std::f32::consts::PI,
+            3.0 * std::f32::consts::FRAC_PI_2,
+        );
+
+        pts
+    }
+}
+
+fn push_arc_xs(xs: &mut Vec<f32>, start: f32, end: f32, min_x: f32, max_x: f32) {
+    let samples = 8usize;
+    for i in 0..=samples {
+        let t = i as f32 / samples as f32;
+        let x = start + (end - start) * t;
+        if x >= min_x && x <= max_x {
+            xs.push(x);
+        }
+    }
+}
+
+fn sort_dedup_xs(xs: &mut Vec<f32>) {
+    xs.sort_by(|a, b| a.total_cmp(b));
+    xs.dedup_by(|a, b| (*a - *b).abs() < 0.05);
+}
+
+fn append_vertical_strip(
+    mesh: &mut egui::Mesh,
+    origin: Pos2,
+    w: f32,
+    h: f32,
+    xs: &[f32],
+    y_top_fn: impl Fn(f32) -> f32,
+    y_bot_fn: impl Fn(f32) -> f32,
+    color: Color32,
+    textured: bool,
+) {
+    if xs.len() < 2 {
+        return;
+    }
+    let base_idx = mesh.vertices.len() as u32;
+    for &x in xs {
+        let yt = y_top_fn(x);
+        let yb = y_bot_fn(x).max(yt);
+        let pt = Pos2::new(origin.x + x, origin.y + yt);
+        let pb = Pos2::new(origin.x + x, origin.y + yb);
+        if textured {
+            let u = (x / w).clamp(0.0, 1.0);
+            let vt = (yt / h).clamp(0.0, 1.0);
+            let vb = (yb / h).clamp(0.0, 1.0);
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: pt,
+                uv: Pos2::new(u, vt),
+                color,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: pb,
+                uv: Pos2::new(u, vb),
+                color,
+            });
+        } else {
+            mesh.colored_vertex(pt, color);
+            mesh.colored_vertex(pb, color);
+        }
+    }
+    for i in 0..(xs.len() as u32 - 1) {
+        let t0 = base_idx + i * 2;
+        let b0 = t0 + 1;
+        let t1 = t0 + 2;
+        let b1 = t0 + 3;
+        mesh.add_triangle(t0, b0, t1);
+        mesh.add_triangle(t1, b0, b1);
+    }
+}
+
+fn build_notched_card_meshes(
+    draw_rect: Rect,
+    geom: &NotchedCardGeometry,
+    color: Color32,
+    texture_id: Option<egui::TextureId>,
+) -> egui::Mesh {
+    let w = draw_rect.width();
+    let h = draw_rect.height();
+    let origin = draw_rect.min;
+    let textured = texture_id.is_some();
+
+    let mut mesh = match texture_id {
+        Some(tid) => egui::Mesh::with_texture(tid),
+        None => egui::Mesh::default(),
+    };
+
+    // Left strip: [0.0, notch_w]
+    let mut left_xs = vec![0.0, geom.notch_w];
+    push_arc_xs(&mut left_xs, 0.0, geom.r_left, 0.0, geom.notch_w);
+    push_arc_xs(
+        &mut left_xs,
+        geom.notch_w - geom.r_in,
+        geom.notch_w,
+        0.0,
+        geom.notch_w,
+    );
+    push_arc_xs(&mut left_xs, 0.0, geom.r_card, 0.0, geom.notch_w);
+    sort_dedup_xs(&mut left_xs);
+
+    append_vertical_strip(
+        &mut mesh,
+        origin,
+        w,
+        h,
+        &left_xs,
+        |x| geom.y_top_left(x),
+        |x| geom.y_bot(x, w, h),
+        color,
+        textured,
+    );
+
+    // Right strip: [notch_w, w]
+    let mut right_xs = vec![geom.notch_w, w];
+    push_arc_xs(
+        &mut right_xs,
+        geom.notch_w,
+        geom.notch_w + geom.r_top,
+        geom.notch_w,
+        w,
+    );
+    push_arc_xs(&mut right_xs, w - geom.r_card, w, geom.notch_w, w);
+    sort_dedup_xs(&mut right_xs);
+
+    append_vertical_strip(
+        &mut mesh,
+        origin,
+        w,
+        h,
+        &right_xs,
+        |x| geom.y_top_right(x, w),
+        |x| geom.y_bot(x, w, h),
+        color,
+        textured,
+    );
+
+    mesh
+}
+
+fn build_bottom_progress_ribbon_mesh(
+    draw_rect: Rect,
+    geom: &NotchedCardGeometry,
+    bar_h: f32,
+    fill_frac: f32,
+    color: Color32,
+) -> Option<egui::Mesh> {
+    let frac = fill_frac.clamp(0.0, 1.0);
+    if frac <= 0.0 {
+        return None;
+    }
+    let w = draw_rect.width();
+    let h = draw_rect.height();
+    let bar_top = (h - bar_h).max(0.0);
+    let r = geom.r_card;
+    let dy = (bar_top - (h - r)).clamp(0.0, r);
+    let inset = if r > 0.0 {
+        r - (r * r - dy * dy).max(0.0).sqrt()
+    } else {
+        0.0
+    };
+    let x_start = inset;
+    let x_max = (w - inset).max(x_start);
+    let x_end = (w * frac).min(x_max);
+    if x_end <= x_start + 0.25 {
+        return None;
+    }
+
+    let mut xs = vec![x_start, x_end];
+    push_arc_xs(&mut xs, x_start, r, x_start, x_end);
+    push_arc_xs(&mut xs, w - r, x_max, x_start, x_end);
+    sort_dedup_xs(&mut xs);
+
+    let mut mesh = egui::Mesh::default();
+    append_vertical_strip(
+        &mut mesh,
+        draw_rect.min,
+        w,
+        h,
+        &xs,
+        |_| bar_top,
+        |x| geom.y_bot(x, w, h),
+        color,
+        false,
+    );
+    Some(mesh)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn paint_discover_poster_card_visual(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    base_rect: Rect,
+    item: &MediaItem,
+    hover_t: f32,
+    this_active: bool,
+    image_cache: &mut ImageCache,
+    runtime: &tokio::runtime::Runtime,
+    tx: &mpsc::Sender<AppEvent>,
+) {
+    paint_discover_poster_card_visual_with_badge(
+        ui,
+        id_salt,
+        base_rect,
+        item,
+        hover_t,
+        this_active,
+        None,
+        image_cache,
+        runtime,
+        tx,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_discover_poster_card_visual_with_badge(
     ui: &mut egui::Ui,
     _id_salt: &str,
     base_rect: Rect,
     item: &MediaItem,
     hover_t: f32,
     this_active: bool,
+    watching_badge: Option<&WatchingProgressBadge>,
     image_cache: &mut ImageCache,
     runtime: &tokio::runtime::Runtime,
     tx: &mpsc::Sender<AppEvent>,
@@ -630,41 +996,122 @@ pub fn paint_discover_poster_card_visual(
     let draw_rect = Rect::from_center_size(base_rect.center(), base_rect.size() * scale);
     let scaled_radius = (DISCOVER_CARD_RADIUS as f32 * scale).round() as u8;
     let rounding = CornerRadius::same(scaled_radius);
+    let base_w = base_rect.width();
+    let base_h = base_rect.height();
+    let draw_w = draw_rect.width();
+    let draw_h = draw_rect.height();
+
+    // Prepare notched cutout geometry when a Watching episodic badge is present
+    let badge_layout = watching_badge.map(|badge| {
+        let badge_font = egui::FontId::new(
+            (base_w * 0.068).clamp(11.0, 13.0) * scale,
+            egui::FontFamily::Proportional,
+        );
+        let badge_color = Color32::from_rgb(0xF1, 0xF5, 0xF9);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(badge.label.clone(), badge_font, badge_color);
+        let geom = NotchedCardGeometry::compute(draw_w, draw_h, scale, galley.size());
+        (badge, galley, geom)
+    });
 
     // Soft elevation drop shadow behind zoomed card
     if eased > 0.01 {
-        let shadow = egui::epaint::Shadow {
-            offset: [0, (10.0 * eased).round() as i8],
-            blur: (24.0 * eased).round() as u8,
-            spread: 0,
-            color: Color32::from_rgba_unmultiplied(0, 0, 0, (175.0 * eased).round() as u8),
-        };
-        ui.painter()
-            .add(egui::Shape::Rect(shadow.as_shape(draw_rect, rounding)));
+        if let Some((_, _, ref geom)) = badge_layout {
+            let shadow_rect = draw_rect.translate(vec2(0.0, 6.0 * eased));
+            let shadow_color =
+                Color32::from_rgba_unmultiplied(0, 0, 0, (110.0 * eased).round() as u8);
+            let shadow_mesh = build_notched_card_meshes(shadow_rect, geom, shadow_color, None);
+            ui.painter().add(egui::Shape::mesh(shadow_mesh));
+        } else {
+            let shadow = egui::epaint::Shadow {
+                offset: [0, (10.0 * eased).round() as i8],
+                blur: (24.0 * eased).round() as u8,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(0, 0, 0, (175.0 * eased).round() as u8),
+            };
+            ui.painter()
+                .add(egui::Shape::Rect(shadow.as_shape(draw_rect, rounding)));
+        }
     }
 
-    // Poster artwork scaled seamlessly across draw_rect
-    paint_poster_artwork(
-        ui,
-        draw_rect,
-        &item.poster_path,
-        rounding,
-        image_cache,
-        runtime,
-        tx,
-    );
+    // Poster artwork (true cutout mesh when notched; standard rounded rect otherwise)
+    if let Some((badge, _, ref geom)) = badge_layout {
+        let tex_id =
+            image_cache.get_or_request(ui.ctx(), "w342", &item.poster_path, runtime, tx);
+        if let Some(tid) = tex_id {
+            let art_mesh = build_notched_card_meshes(draw_rect, geom, Color32::WHITE, Some(tid));
+            ui.painter().add(egui::Shape::mesh(art_mesh));
+        } else {
+            let bg_mesh = build_notched_card_meshes(
+                draw_rect,
+                geom,
+                Color32::from_rgb(0x16, 0x1C, 0x29),
+                None,
+            );
+            ui.painter().add(egui::Shape::mesh(bg_mesh));
+            let placeholder_text = if item.poster_path.is_empty() {
+                "No Poster"
+            } else {
+                "Loading..."
+            };
+            ui.painter().text(
+                Pos2::new(
+                    draw_rect.center().x,
+                    draw_rect.center().y + geom.notch_h * 0.35,
+                ),
+                egui::Align2::CENTER_CENTER,
+                placeholder_text,
+                egui::FontId::proportional(12.5 * scale),
+                theme::TEXT_MUTED,
+            );
+        }
+
+        // Slim corner-clipped bottom season progress bar
+        if let Some(raw_frac) = badge.progress {
+            let bar_h = (3.5 * scale).max(3.0);
+            if let Some(track_mesh) = build_bottom_progress_ribbon_mesh(
+                draw_rect,
+                geom,
+                bar_h,
+                1.0,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 64),
+            ) {
+                ui.painter().add(egui::Shape::mesh(track_mesh));
+            }
+            if let Some(fill_mesh) = build_bottom_progress_ribbon_mesh(
+                draw_rect,
+                geom,
+                bar_h,
+                raw_frac,
+                Color32::from_rgba_unmultiplied(244, 246, 250, 238),
+            ) {
+                ui.painter().add(egui::Shape::mesh(fill_mesh));
+            }
+        }
+    } else {
+        paint_poster_artwork(
+            ui,
+            draw_rect,
+            &item.poster_path,
+            rounding,
+            image_cache,
+            runtime,
+            tx,
+        );
+    }
 
     if hover_t > 0.01 {
-        let base_w = base_rect.width();
-        let base_h = base_rect.height();
         let overlay_painter = ui.painter().with_clip_rect(draw_rect.intersect(ui.clip_rect()));
 
-        // 1. Dark translucent scrim
-        overlay_painter.rect_filled(
-            draw_rect,
-            rounding,
-            Color32::from_rgba_unmultiplied(10, 12, 16, (168.0 * hover_t) as u8),
-        );
+        // 1. Dark translucent scrim (matches cutout silhouette when notched)
+        let scrim_color = Color32::from_rgba_unmultiplied(10, 12, 16, (168.0 * eased) as u8);
+        if let Some((_, _, ref geom)) = badge_layout {
+            let scrim_mesh = build_notched_card_meshes(draw_rect, geom, scrim_color, None);
+            overlay_painter.add(egui::Shape::mesh(scrim_mesh));
+        } else {
+            overlay_painter.rect_filled(draw_rect, rounding, scrim_color);
+        }
 
         // 2. Centered white circular play button (scaled with card)
         let play_r = (base_w * 0.135).clamp(20.0, 26.0) * scale;
@@ -803,16 +1250,23 @@ pub fn paint_discover_poster_card_visual(
             );
         }
 
-        // Outer soft gold glow scaled by eased hover progress
-        ui.painter().rect_stroke(
-            draw_rect,
-            rounding,
-            Stroke::new(
-                2.0,
-                Color32::from_rgba_unmultiplied(0xE8, 0xB0, 0x4B, (36.0 * eased).round() as u8),
-            ),
-            StrokeKind::Outside,
-        );
+        // Outer soft gold glow scaled by eased hover progress (for standard rounded cards)
+        if badge_layout.is_none() {
+            ui.painter().rect_stroke(
+                draw_rect,
+                rounding,
+                Stroke::new(
+                    2.0,
+                    Color32::from_rgba_unmultiplied(
+                        0xE8,
+                        0xB0,
+                        0x4B,
+                        (36.0 * eased).round() as u8,
+                    ),
+                ),
+                StrokeKind::Outside,
+            );
+        }
     }
 
     // 5. Subtle border (interpolated resting -> hovered)
@@ -833,12 +1287,48 @@ pub fn paint_discover_poster_card_visual(
     } else {
         theme::BORDER_CARD
     };
-    ui.painter().rect_stroke(
-        draw_rect,
-        rounding,
-        Stroke::new(1.0, border_color),
-        StrokeKind::Inside,
-    );
+
+    if let Some((_, galley, geom)) = badge_layout {
+        let outline = geom.outline_points(draw_rect.min, draw_w, draw_h);
+        if hover_t > 0.01 {
+            ui.painter().add(egui::Shape::closed_line(
+                outline.clone(),
+                Stroke::new(
+                    2.5,
+                    Color32::from_rgba_unmultiplied(
+                        0xE8,
+                        0xB0,
+                        0x4B,
+                        (36.0 * eased).round() as u8,
+                    ),
+                ),
+            ));
+        }
+        ui.painter()
+            .add(egui::Shape::closed_line(outline, Stroke::new(1.0, border_color)));
+
+        // Badge label centered inside the top-left cutout notch
+        let notch_box = Rect::from_min_max(
+            draw_rect.min,
+            Pos2::new(
+                draw_rect.left() + geom.notch_w - geom.r_in * 0.25,
+                draw_rect.top() + geom.notch_h,
+            ),
+        );
+        let text_pos = Pos2::new(
+            notch_box.center().x - galley.size().x * 0.5,
+            notch_box.center().y - galley.size().y * 0.5,
+        );
+        ui.painter()
+            .galley(text_pos, galley, Color32::from_rgb(0xF1, 0xF5, 0xF9));
+    } else {
+        ui.painter().rect_stroke(
+            draw_rect,
+            rounding,
+            Stroke::new(1.0, border_color),
+            StrokeKind::Inside,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -847,8 +1337,37 @@ pub fn layout_discover_poster_card<'a>(
     id_salt: &str,
     card_width: f32,
     item: &'a MediaItem,
+    saved_status: Option<WatchStatus>,
+    saved_priority: WatchPriority,
+    hovered_card_id: &mut Option<String>,
+    image_cache: &mut ImageCache,
+    runtime: &tokio::runtime::Runtime,
+    tx: &mpsc::Sender<AppEvent>,
+) -> (Option<PosterCardAction>, Option<DeferredDiscoverCard<'a>>) {
+    layout_discover_poster_card_with_badge(
+        ui,
+        id_salt,
+        card_width,
+        item,
+        saved_status,
+        saved_priority,
+        None,
+        hovered_card_id,
+        image_cache,
+        runtime,
+        tx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn layout_discover_poster_card_with_badge<'a>(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    card_width: f32,
+    item: &'a MediaItem,
     _saved_status: Option<WatchStatus>,
     _saved_priority: WatchPriority,
+    watching_badge: Option<WatchingProgressBadge>,
     hovered_card_id: &mut Option<String>,
     image_cache: &mut ImageCache,
     runtime: &tokio::runtime::Runtime,
@@ -896,15 +1415,17 @@ pub fn layout_discover_poster_card<'a>(
             item,
             hover_t,
             this_active,
+            watching_badge,
         })
     } else {
-        paint_discover_poster_card_visual(
+        paint_discover_poster_card_visual_with_badge(
             ui,
             id_salt,
             base_rect,
             item,
             hover_t,
             this_active,
+            watching_badge.as_ref(),
             image_cache,
             runtime,
             tx,
@@ -915,7 +1436,7 @@ pub fn layout_discover_poster_card<'a>(
     (action, deferred)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn draw_discover_poster_card_with_priority(
     ui: &mut egui::Ui,
     id_salt: &str,
@@ -956,6 +1477,7 @@ pub fn draw_discover_poster_card_with_priority(
     action
 }
 
+#[allow(dead_code)]
 pub fn draw_poster_card(
     ui: &mut egui::Ui,
     id_salt: &str,

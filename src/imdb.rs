@@ -222,6 +222,94 @@ pub(crate) fn genre_anime_titles(genre: MediaGenre) -> &'static [&'static str] {
     }
 }
 
+fn normalize_seed_match_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut last_space = true;
+    for ch in input.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_space = false;
+        } else if !last_space {
+            out.push(' ');
+            last_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn has_word_bounded_match(haystack: &str, needle: &str) -> bool {
+    if haystack.is_empty() || needle.is_empty() {
+        return false;
+    }
+    if haystack == needle {
+        return true;
+    }
+    let padded_h = format!(" {haystack} ");
+    let padded_n = format!(" {needle} ");
+    padded_h.contains(&padded_n)
+}
+
+/// Deterministically infer matching `MediaGenre` values for a title by checking
+/// the local genre seed lists for `category` (exact matches prioritized over word-bounded matches).
+pub fn infer_genres_from_seed_titles(title: &str, category: MediaCategory) -> Vec<MediaGenre> {
+    let norm_title = normalize_seed_match_text(title);
+    if norm_title.is_empty() {
+        return Vec::new();
+    }
+
+    let mut exact_matches: Vec<MediaGenre> = Vec::new();
+    let mut partial_matches: Vec<MediaGenre> = Vec::new();
+
+    for &genre in &MediaGenre::ALL {
+        if genre == MediaGenre::All {
+            continue;
+        }
+        let lists: Vec<&'static [&'static str]> = match category {
+            MediaCategory::Movies => vec![genre_movie_titles(genre)],
+            MediaCategory::WebSeries => vec![genre_series_titles(genre)],
+            MediaCategory::Anime => vec![genre_anime_titles(genre)],
+            MediaCategory::All => vec![
+                genre_movie_titles(genre),
+                genre_series_titles(genre),
+                genre_anime_titles(genre),
+            ],
+        };
+
+        let mut is_exact = false;
+        let mut is_partial = false;
+        for list in lists {
+            for &seed in list {
+                let norm_seed = normalize_seed_match_text(seed);
+                if norm_seed.is_empty() {
+                    continue;
+                }
+                if norm_title == norm_seed {
+                    is_exact = true;
+                    break;
+                } else if has_word_bounded_match(&norm_title, &norm_seed) {
+                    is_partial = true;
+                }
+            }
+            if is_exact {
+                break;
+            }
+        }
+
+        if is_exact {
+            exact_matches.push(genre);
+        } else if is_partial {
+            partial_matches.push(genre);
+        }
+    }
+
+    for g in partial_matches {
+        if !exact_matches.contains(&g) {
+            exact_matches.push(g);
+        }
+    }
+    exact_matches
+}
+
 fn genre_discover_seeds(
     category: MediaCategory,
     genre: MediaGenre,
@@ -3649,5 +3737,25 @@ mod tests {
         ] {
             assert!(anime.contains(&title), "missing Sci-Fi anime seed '{title}'");
         }
+    }
+
+    #[test]
+    fn infer_genres_from_seed_titles_resolves_dune_part_two_without_api() {
+        let inferred = infer_genres_from_seed_titles("Dune: Part Two", MediaCategory::Movies);
+        assert!(
+            !inferred.is_empty(),
+            "expected non-empty inferred genres for Dune: Part Two"
+        );
+        assert!(
+            inferred.contains(&MediaGenre::SciFi),
+            "expected SciFi in inferred genres: {inferred:?}"
+        );
+        assert_eq!(inferred[0], MediaGenre::SciFi);
+
+        let mentalist_none = infer_genres_from_seed_titles("Transformers", MediaCategory::Movies);
+        assert!(
+            !mentalist_none.contains(&MediaGenre::Horror),
+            "word-boundary match must not falsely trigger on partial substrings"
+        );
     }
 }

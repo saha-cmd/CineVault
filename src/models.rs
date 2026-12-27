@@ -45,6 +45,7 @@ impl WatchPriority {
         }
     }
 
+    #[allow(dead_code)]
     pub fn badge_label(self) -> Option<&'static str> {
         match self {
             WatchPriority::WatchFirst => Some("★ WATCH FIRST"),
@@ -526,6 +527,7 @@ impl MediaItem {
         )
     }
 
+    #[allow(dead_code)]
     pub fn episode_duration_seconds(&self, season: i32, episode: i32) -> i32 {
         episode_duration_seconds_impl(&self.season_episode_runtimes, self.runtime, season, episode)
     }
@@ -756,6 +758,7 @@ impl LibraryEntry {
         )
     }
 
+    #[allow(dead_code)]
     pub fn episode_duration_seconds(&self, season: i32, episode: i32) -> i32 {
         episode_duration_seconds_impl(&self.season_episode_runtimes, self.runtime, season, episode)
     }
@@ -764,6 +767,7 @@ impl LibraryEntry {
         canonical_media_key(&self.imdb_id, self.tmdb_id, &self.media_type)
     }
 
+    #[allow(dead_code)]
     pub fn primary_rating(&self) -> Option<(&'static str, f64)> {
         select_primary_rating(self.imdb_rating, self.tmdb_rating)
     }
@@ -997,15 +1001,42 @@ pub struct DecodedImage {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecommendationShelf {
-    pub anchor_key: String,
-    pub anchor_title: String,
-    pub genre: MediaGenre,
+    pub shelf_key: String, // e.g., "cat:movies", "cat:web_series", "cat:anime", or "hero:<key>"
+    pub category: MediaCategory,
+    pub anchor_keys: Vec<String>,
+    pub anchor_titles: Vec<String>,
+    pub genre: Option<MediaGenre>, // Some(g) if all resolved anchors share one primary genre; None if mixed / All
     pub heading: String,
     pub items: Vec<MediaItem>,
 }
 
 pub fn format_recommendation_heading(genre: MediaGenre, anchor_title: &str) -> String {
     format!("More {} Like {}", genre.label(), anchor_title.trim())
+}
+
+pub fn format_group_recommendation_heading(titles: &[String]) -> String {
+    match titles.len() {
+        0 => "Recommended For You".to_string(),
+        1 => format!("Because You're Watching {}", titles[0].trim()),
+        2 => format!(
+            "Because You're Watching {} & {}",
+            titles[0].trim(),
+            titles[1].trim()
+        ),
+        3 => format!(
+            "Because You're Watching {}, {} & {}",
+            titles[0].trim(),
+            titles[1].trim(),
+            titles[2].trim()
+        ),
+        n => format!(
+            "Because You're Watching {}, {}, {} & {} more",
+            titles[0].trim(),
+            titles[1].trim(),
+            titles[2].trim(),
+            n - 3
+        ),
+    }
 }
 
 #[derive(Debug)]
@@ -1143,6 +1174,32 @@ mod tests {
         assert_eq!(
             format_recommendation_heading(MediaGenre::Crime, "The Mentalist"),
             "More Crime Like The Mentalist"
+        );
+        assert_eq!(
+            format_group_recommendation_heading(&["Dune: Part Two".to_string()]),
+            "Because You're Watching Dune: Part Two"
+        );
+        assert_eq!(
+            format_group_recommendation_heading(&["X".to_string(), "Y".to_string()]),
+            "Because You're Watching X & Y"
+        );
+        assert_eq!(
+            format_group_recommendation_heading(&[
+                "X".to_string(),
+                "Y".to_string(),
+                "Z".to_string()
+            ]),
+            "Because You're Watching X, Y & Z"
+        );
+        assert_eq!(
+            format_group_recommendation_heading(&[
+                "X".to_string(),
+                "Y".to_string(),
+                "Z".to_string(),
+                "W".to_string(),
+                "V".to_string(),
+            ]),
+            "Because You're Watching X, Y, Z & 2 more"
         );
 
         let scifi_movie = dummy_item_with_genres(&["Science Fiction", "Drama"], false);

@@ -26,6 +26,7 @@ pub enum DiscoverUiAction {
     LoadMore,
     ClearGenre,
     BrowseGenre(MediaGenre),
+    BrowseCategory(MediaCategory),
     OpenSettings,
     SwitchToLibrary,
     OpenDetails(MediaItem),
@@ -1799,7 +1800,10 @@ fn render_recommendation_shelf_row(
         );
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let see_all_label = format!("See all {} →", shelf.genre.label());
+            let see_all_label = match shelf.genre {
+                Some(genre) => format!("See all {} →", genre.label()),
+                None => format!("See all {} →", shelf.category.label()),
+            };
             let see_all_btn = egui::Button::new(
                 RichText::new(see_all_label)
                     .size(12.5)
@@ -1814,7 +1818,10 @@ fn render_recommendation_shelf_row(
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .clicked()
             {
-                action = Some(DiscoverUiAction::BrowseGenre(shelf.genre));
+                action = Some(match shelf.genre {
+                    Some(genre) => DiscoverUiAction::BrowseGenre(genre),
+                    None => DiscoverUiAction::BrowseCategory(shelf.category),
+                });
             }
         });
     });
@@ -1822,8 +1829,8 @@ fn render_recommendation_shelf_row(
     ui.add_space(12.0);
 
     let (_, card_w, _) = discover_grid_layout(ui.available_width());
-    let strip_salt = format!("rec_strip_{}", shelf.anchor_key);
-    let pending_id = ui.make_persistent_id(format!("rec_strip_pending_{}", shelf.anchor_key));
+    let strip_salt = format!("rec_strip_{}", shelf.shelf_key);
+    let pending_id = ui.make_persistent_id(format!("rec_strip_pending_{}", shelf.shelf_key));
     let pending_x = ui.ctx().data_mut(|d| {
         let val = d.get_temp::<f32>(pending_id);
         if val.is_some() {
@@ -1844,7 +1851,7 @@ fn render_recommendation_shelf_row(
                 for &item in visible_items {
                     let saved_status = library_statuses.get_for_item(item);
                     let saved_priority = library_statuses.get_priority_for_item(item);
-                    let card_salt = format!("rec_{}_{}", shelf.anchor_key, item.unique_key());
+                    let card_salt = format!("rec_{}_{}", shelf.shelf_key, item.unique_key());
                     let (card_act, deferred) = layout_discover_poster_card(
                         ui,
                         &card_salt,
@@ -3317,9 +3324,11 @@ mod tests {
         shelf_items.append(&mut extra_recs);
 
         let shelves = vec![RecommendationShelf {
-            anchor_key: "imdb:tt3000002".to_string(),
-            anchor_title: "Dune".to_string(),
-            genre: MediaGenre::SciFi,
+            shelf_key: "cat:movies".to_string(),
+            category: MediaCategory::Movies,
+            anchor_keys: vec!["imdb:tt3000002".to_string()],
+            anchor_titles: vec!["Dune".to_string()],
+            genre: Some(MediaGenre::SciFi),
             heading: "More Sci-Fi Like Dune".to_string(),
             items: shelf_items,
         }];
@@ -3624,9 +3633,11 @@ mod tests {
             .map(|i| sample_item(&format!("tt820000{i}"), "movie", false, &format!("Rec {i}")))
             .collect();
         let shelves = vec![RecommendationShelf {
-            anchor_key: "imdb:tt8100001".to_string(),
-            anchor_title: "Grid 1".to_string(),
-            genre: MediaGenre::SciFi,
+            shelf_key: "cat:movies".to_string(),
+            category: MediaCategory::Movies,
+            anchor_keys: vec!["imdb:tt8100001".to_string()],
+            anchor_titles: vec!["Grid 1".to_string()],
+            genre: Some(MediaGenre::SciFi),
             heading: "More Sci-Fi Like Grid 1".to_string(),
             items: rec_items,
         }];
@@ -3734,9 +3745,11 @@ mod tests {
             .map(|i| sample_item(&format!("tt83000{i:02}"), "movie", false, &format!("Rec {i}")))
             .collect();
         let shelf = RecommendationShelf {
-            anchor_key: "imdb:tt8300000".to_string(),
-            anchor_title: "Anchor".to_string(),
-            genre: MediaGenre::SciFi,
+            shelf_key: "cat:movies".to_string(),
+            category: MediaCategory::Movies,
+            anchor_keys: vec!["imdb:tt8300000".to_string()],
+            anchor_titles: vec!["Anchor".to_string()],
+            genre: Some(MediaGenre::SciFi),
             heading: "More Sci-Fi Like Anchor".to_string(),
             items: rec_items.clone(),
         };
@@ -3828,13 +3841,186 @@ mod tests {
         );
 
         // 4. Mid-scroll (nonzero horizontal scroll offset)
-        let pending_id = egui::Id::unique(format!("rec_strip_pending_{}", shelf.anchor_key));
+        let pending_id = egui::Id::unique(format!("rec_strip_pending_{}", shelf.shelf_key));
         ctx.data_mut(|d| d.insert_temp(pending_id, 260.0_f32));
         let (_, mid_scroll_bars) = render_shelf(0.9, vec![]);
         assert!(
             mid_scroll_bars.is_empty(),
             "scrollbar emitted mid-scroll: {mid_scroll_bars:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn multiple_category_shelves_emit_browse_genre_and_browse_category_without_collisions() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let cache_dir = std::env::temp_dir().join(format!(
+            "cinevault_discover_multi_shelf_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let mut cache = ImageCache::new(cache_dir.clone()).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let statuses = LibraryStatusIndex::default();
+
+        let shared_pick = sample_item("tt8400001", "movie", false, "Arrival");
+        let shelves = vec![
+            RecommendationShelf {
+                shelf_key: "cat:movies".to_string(),
+                category: MediaCategory::Movies,
+                anchor_keys: vec!["imdb:tt8400100".to_string()],
+                anchor_titles: vec!["Dune: Part Two".to_string()],
+                genre: Some(MediaGenre::SciFi),
+                heading: "Because You're Watching Dune: Part Two".to_string(),
+                items: vec![shared_pick.clone()],
+            },
+            RecommendationShelf {
+                shelf_key: "cat:web_series".to_string(),
+                category: MediaCategory::WebSeries,
+                anchor_keys: vec![
+                    "imdb:tt8400200".to_string(),
+                    "imdb:tt8400201".to_string(),
+                ],
+                anchor_titles: vec!["The Mentalist".to_string(), "Dark".to_string()],
+                genre: None,
+                heading: "Because You're Watching The Mentalist & Dark".to_string(),
+                items: vec![shared_pick],
+            },
+        ];
+
+        let mut hero_index = 0usize;
+        let mut hovered_card_id: Option<String> = None;
+
+        let collect_text_rects = |shapes: &[egui::epaint::ClippedShape]| -> Vec<(String, Rect)> {
+            fn walk(shape: &Shape, out: &mut Vec<(String, Rect)>) {
+                match shape {
+                    Shape::Vec(children) => {
+                        for ch in children {
+                            walk(ch, out);
+                        }
+                    }
+                    Shape::Text(ts) if !ts.galley.text().is_empty() => {
+                        out.push((
+                            ts.galley.text().to_string(),
+                            Rect::from_min_size(ts.pos, ts.galley.size()),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for cs in shapes {
+                walk(&cs.shape, &mut out);
+            }
+            out
+        };
+
+        let mut render = |events: Vec<egui::Event>| {
+            let mut act = None;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 1400.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(theme::BG_WINDOW))
+                        .show(ui, |ui| {
+                            act = render_discover_view(
+                                ui,
+                                DiscoverViewState {
+                                    category: MediaCategory::All,
+                                    selected_genre: MediaGenre::All,
+                                    active_query: "",
+                                    items: &[],
+                                    watching_entries: &[],
+                                    recommendation_shelves: &shelves,
+                                    hero_index: &mut hero_index,
+                                    hovered_card_id: &mut hovered_card_id,
+                                    page: 1,
+                                    total_pages: 1,
+                                    is_loading: false,
+                                    is_loading_more: false,
+                                    error_message: None,
+                                    library_statuses: &statuses,
+                                },
+                                &mut cache,
+                                &rt,
+                                &tx,
+                            );
+                        });
+                },
+            );
+            let rects = collect_text_rects(&out.shapes);
+            out.textures_delta.clear();
+            (rects, act)
+        };
+
+        let (rects, _) = render(vec![]);
+        let genre_link_pos = rects
+            .iter()
+            .find(|(t, _)| t == "See all Sci-Fi →")
+            .expect("missing See all Sci-Fi →")
+            .1
+            .center();
+        let cat_link_pos = rects
+            .iter()
+            .find(|(t, _)| t == "See all Web Series →")
+            .expect("missing See all Web Series →")
+            .1
+            .center();
+
+        render(vec![egui::Event::PointerMoved(genre_link_pos)]);
+        render(vec![
+            egui::Event::PointerMoved(genre_link_pos),
+            egui::Event::PointerButton {
+                pos: genre_link_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let (_, genre_act) = render(vec![
+            egui::Event::PointerMoved(genre_link_pos),
+            egui::Event::PointerButton {
+                pos: genre_link_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        assert!(matches!(
+            genre_act,
+            Some(DiscoverUiAction::BrowseGenre(MediaGenre::SciFi))
+        ));
+
+        render(vec![egui::Event::PointerMoved(cat_link_pos)]);
+        render(vec![
+            egui::Event::PointerMoved(cat_link_pos),
+            egui::Event::PointerButton {
+                pos: cat_link_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let (_, cat_act) = render(vec![
+            egui::Event::PointerMoved(cat_link_pos),
+            egui::Event::PointerButton {
+                pos: cat_link_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        assert!(matches!(
+            cat_act,
+            Some(DiscoverUiAction::BrowseCategory(MediaCategory::WebSeries))
+        ));
 
         let _ = std::fs::remove_dir_all(&cache_dir);
     }

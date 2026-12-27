@@ -6,7 +6,8 @@ use crate::imdb::{
     fetch_anilist_banner, fetch_imdb_episode_runtimes, fetch_jikan_anime_details,
     fetch_jikan_discover_by_genre, fetch_jikan_search, fetch_omdb_episode_runtimes,
     fetch_tvmaze_details, fetch_wikidata_episode_runtime_minutes, fetch_wikipedia_synopsis,
-    genre_anime_titles, genre_movie_titles, genre_series_titles, round_one_decimal, ImdbClient,
+    genre_anime_titles, genre_movie_titles, genre_series_titles, infer_genres_from_seed_titles,
+    round_one_decimal, ImdbClient,
 };
 use crate::models::{AppEvent, MediaCategory, MediaGenre, MediaItem, PaginatedResults};
 use crate::tmdb::{install_rustls_provider, TmdbClient};
@@ -327,6 +328,157 @@ impl MediaService {
         }
     }
 
+    /// Category-grouped recommendation fetcher combining up to the 6 most recently updated
+    /// anchors inside `category`, enforcing pool rules (`!is_anime` for Movies/Web Series;
+    /// `is_anime` for Anime), excluding all currently watching titles, prioritizing shared
+    /// genres across 2+ anchors, and round-robin interleaving the remainder.
+    pub async fn fetch_related_group(
+        &self,
+        category: MediaCategory,
+        anchors: &[(MediaItem, Vec<MediaGenre>)],
+        all_watching_anchors: &[MediaItem],
+        tmdb_api_key: &str,
+        db_path: &Path,
+    ) -> Result<Vec<MediaItem>, String> {
+        let mut per_anchor: Vec<Vec<MediaItem>> = Vec::new();
+        let mut anchor_genres: Vec<Vec<MediaGenre>> = Vec::new();
+        let mut last_err: Option<String> = None;
+        let tmdb_key = tmdb_api_key.trim();
+
+        for (anchor, genres) in anchors.iter().take(6) {
+            let primary_genre = genres
+                .iter()
+                .copied()
+                .find(|&g| g != MediaGenre::All);
+
+            let items_res = match primary_genre {
+                Some(g) => {
+                    if category == MediaCategory::Anime {
+                        let mut combined = Vec::new();
+                        if !tmdb_key.is_empty() && anchor.tmdb_id > 0 {
+                            let mtype = if anchor.media_type == "tv" {
+                                "tv"
+                            } else {
+                                "movie"
+                            };
+                            if let Ok(mut recs) =
+                                self.tmdb.fetch_recommendations(tmdb_key, mtype, anchor.tmdb_id).await
+                            {
+                                recs.retain(|it| it.is_anime);
+                                self.resolve_missing_imdb_ids(&mut recs).await;
+                                hydrate_items_from_ratings_db(&mut recs, db_path);
+                                combined.extend(recs);
+                            }
+                        }
+                        match self
+                            .discover_with_genre(MediaCategory::Anime, g, 1, tmdb_key, db_path)
+                            .await
+                        {
+                            Ok(mut res) => {
+                                for it in &mut res.items {
+                                    it.is_anime = true;
+                                }
+                                combined.extend(res.items);
+                            }
+                            Err(e) => {
+                                if last_err.is_none() {
+                                    last_err = Some(e);
+                                }
+                            }
+                        }
+                        if combined.is_empty() {
+                            if let Ok(mut res) = self
+                                .discover_with_genre(
+                                    MediaCategory::Anime,
+                                    MediaGenre::All,
+                                    1,
+                                    tmdb_key,
+                                    db_path,
+                                )
+                                .await
+                            {
+                                for it in &mut res.items {
+                                    it.is_anime = true;
+                                }
+                                combined.extend(res.items);
+                            }
+                        }
+                        Ok(combined)
+                    } else {
+                        self.fetch_related_set(anchor, g, tmdb_key, db_path).await
+                    }
+                }
+                None => {
+                    let fallback_cat = if category == MediaCategory::Anime {
+                        MediaCategory::Anime
+                    } else {
+                        MediaCategory::All
+                    };
+                    self.discover_with_genre(fallback_cat, MediaGenre::All, 1, tmdb_key, db_path)
+                        .await
+                        .map(|mut res| {
+                            if fallback_cat == MediaCategory::Anime {
+                                for it in &mut res.items {
+                                    it.is_anime = true;
+                                }
+                            }
+                            res.items
+                        })
+                }
+            };
+
+            match items_res {
+                Ok(list) => {
+                    per_anchor.push(list);
+                    anchor_genres.push(genres.clone());
+                }
+                Err(e) => {
+                    if last_err.is_none() {
+                        last_err = Some(e);
+                    }
+                }
+            }
+        }
+
+        let mut merged = merge_group_recommendations(
+            per_anchor,
+            &anchor_genres,
+            category,
+            all_watching_anchors,
+        );
+
+        if merged.is_empty() && category == MediaCategory::Anime {
+            if let Ok(mut res) = self
+                .discover_with_genre(
+                    MediaCategory::Anime,
+                    MediaGenre::All,
+                    1,
+                    tmdb_key,
+                    db_path,
+                )
+                .await
+            {
+                for it in &mut res.items {
+                    it.is_anime = true;
+                }
+                merged = merge_group_recommendations(
+                    vec![res.items],
+                    &[Vec::new()],
+                    MediaCategory::Anime,
+                    all_watching_anchors,
+                );
+            }
+        }
+
+        if !merged.is_empty() {
+            Ok(merged)
+        } else if let Some(err) = last_err {
+            Err(err)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
     /// Lightweight metadata lookup used once when an anchor title has empty `genres`.
     pub async fn resolve_anchor_genres(
         &self,
@@ -392,6 +544,12 @@ impl MediaService {
                 if let Ok(tmdb_full) = self.tmdb.details(tmdb_key, &mtype, tid, "US").await {
                     merge_tmdb_secondary_assets(&mut item, &tmdb_full);
                 }
+            }
+        }
+        if item.genres.is_empty() {
+            let inferred = infer_genres_from_seed_titles(&item.title, item.badge_category());
+            if !inferred.is_empty() {
+                item.genres = inferred.into_iter().map(|g| g.label().to_string()).collect();
             }
         }
         item
@@ -1120,6 +1278,181 @@ pub(crate) async fn finalize_discover_with_cache(
             Err(err)
         }
     }
+}
+
+fn matches_watching_anchor(item: &MediaItem, anchors: &[MediaItem]) -> bool {
+    let item_imdb = item.imdb_id.trim().to_ascii_lowercase();
+    let item_title = item.title.trim().to_ascii_lowercase();
+    let item_type = item.media_type.trim().to_ascii_lowercase();
+
+    anchors.iter().any(|anchor| {
+        let a_imdb = anchor.imdb_id.trim().to_ascii_lowercase();
+        if !a_imdb.is_empty() && !item_imdb.is_empty() && a_imdb == item_imdb {
+            return true;
+        }
+        if anchor.tmdb_id > 0
+            && item.tmdb_id == anchor.tmdb_id
+            && item_type == anchor.media_type.trim().to_ascii_lowercase()
+        {
+            return true;
+        }
+        let a_title = anchor.title.trim().to_ascii_lowercase();
+        !a_title.is_empty() && !item_title.is_empty() && a_title == item_title
+    })
+}
+
+fn candidate_sort_rating(item: &MediaItem) -> f64 {
+    if item.imdb_rating > 0.0 {
+        item.imdb_rating
+    } else {
+        item.tmdb_rating
+    }
+}
+
+fn candidate_dedup_key(item: &MediaItem) -> String {
+    let imdb = item.imdb_id.trim().to_ascii_lowercase();
+    if !imdb.is_empty() {
+        format!("imdb:{imdb}")
+    } else if item.tmdb_id > 0 {
+        format!("tmdb:{}:{}", item.media_type.trim().to_ascii_lowercase(), item.tmdb_id)
+    } else {
+        format!("title:{}", item.title.trim().to_ascii_lowercase())
+    }
+}
+
+/// Pure helper merging per-anchor recommendation lists for a category shelf:
+/// 1. Enforces pool rules (`!is_anime` for Movies/Web Series; `is_anime` for Anime).
+/// 2. Excludes every title in `all_watching_anchors`.
+/// 3. Deduplicates (preferring posters and higher ratings).
+/// 4. Prioritizes candidates matching 2+ distinct anchors' genres (overlap DESC, rating DESC).
+/// 5. Round-robin interleaves the remaining per-anchor lists (`[A1, B1, C1, A2, B2, C2, ...]`).
+pub fn merge_group_recommendations(
+    per_anchor: Vec<Vec<MediaItem>>,
+    anchor_genres: &[Vec<MediaGenre>],
+    target_category: MediaCategory,
+    all_watching_anchors: &[MediaItem],
+) -> Vec<MediaItem> {
+    let allowed = |item: &MediaItem| -> bool {
+        match target_category {
+            MediaCategory::Anime => item.is_anime,
+            MediaCategory::Movies | MediaCategory::WebSeries => !item.is_anime,
+            MediaCategory::All => true,
+        }
+    };
+
+    // Build per-anchor unique non-All genre sets for overlap scoring
+    let anchor_genre_sets: Vec<HashSet<MediaGenre>> = anchor_genres
+        .iter()
+        .map(|list| {
+            list.iter()
+                .copied()
+                .filter(|&g| g != MediaGenre::All)
+                .collect()
+        })
+        .collect();
+
+    // Global deduplication keeping the best copy (poster > higher rating)
+    let mut best_by_key: HashMap<String, MediaItem> = HashMap::new();
+    let mut best_by_title: HashMap<String, String> = HashMap::new();
+    let mut filtered_lists: Vec<Vec<String>> = Vec::with_capacity(per_anchor.len());
+
+    let is_better = |cand: &MediaItem, prev: &MediaItem| -> bool {
+        let cand_has_poster = !cand.poster_path.trim().is_empty();
+        let prev_has_poster = !prev.poster_path.trim().is_empty();
+        if cand_has_poster != prev_has_poster {
+            return cand_has_poster;
+        }
+        candidate_sort_rating(cand) > candidate_sort_rating(prev)
+    };
+
+    for list in per_anchor {
+        let mut keys_in_list = Vec::with_capacity(list.len());
+        let mut seen_in_list: HashSet<String> = HashSet::new();
+        for item in list {
+            if !allowed(&item) || matches_watching_anchor(&item, all_watching_anchors) {
+                continue;
+            }
+            let title_norm = item.title.trim().to_ascii_lowercase();
+            let raw_key = candidate_dedup_key(&item);
+            let canonical_key = if !title_norm.is_empty() {
+                if let Some(existing_key) = best_by_title.get(&title_norm) {
+                    existing_key.clone()
+                } else {
+                    best_by_title.insert(title_norm, raw_key.clone());
+                    raw_key
+                }
+            } else {
+                raw_key
+            };
+
+            if let Some(prev) = best_by_key.get(&canonical_key) {
+                if is_better(&item, prev) {
+                    best_by_key.insert(canonical_key.clone(), item);
+                }
+            } else {
+                best_by_key.insert(canonical_key.clone(), item);
+            }
+
+            if seen_in_list.insert(canonical_key.clone()) {
+                keys_in_list.push(canonical_key);
+            }
+        }
+        filtered_lists.push(keys_in_list);
+    }
+
+    // Score overlap across distinct anchors
+    let mut shared: Vec<(usize, f64, String)> = Vec::new();
+    let mut shared_keys: HashSet<String> = HashSet::new();
+    for (key, item) in &best_by_key {
+        let overlap = anchor_genre_sets
+            .iter()
+            .filter(|gset| gset.iter().any(|&g| g.matches_item(item)))
+            .count();
+        if overlap >= 2 {
+            shared.push((overlap, candidate_sort_rating(item), key.clone()));
+            shared_keys.insert(key.clone());
+        }
+    }
+    shared.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.total_cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    let mut out = Vec::with_capacity(best_by_key.len());
+    let mut emitted: HashSet<String> = HashSet::new();
+
+    for (_, _, key) in shared {
+        if emitted.insert(key.clone()) {
+            if let Some(item) = best_by_key.remove(&key) {
+                out.push(item);
+            }
+        }
+    }
+
+    // Round-robin interleave remaining per-anchor items (strip shared/emitted first so slots stay balanced)
+    let remaining_lists: Vec<Vec<String>> = filtered_lists
+        .into_iter()
+        .map(|list| {
+            list.into_iter()
+                .filter(|key| !shared_keys.contains(key))
+                .collect()
+        })
+        .collect();
+    let max_len = remaining_lists.iter().map(Vec::len).max().unwrap_or(0);
+    for idx in 0..max_len {
+        for list in &remaining_lists {
+            if let Some(key) = list.get(idx) {
+                if emitted.insert(key.clone()) {
+                    if let Some(item) = best_by_key.remove(key) {
+                        out.push(item);
+                    }
+                }
+            }
+        }
+    }
+
+    out
 }
 
 pub fn deduplicate_and_exclude_anchor(items: Vec<MediaItem>, anchor: &MediaItem) -> Vec<MediaItem> {
@@ -1962,5 +2295,74 @@ mod tests {
         );
         let titles: Vec<&str> = result.iter().map(|it| it.title.as_str()).collect();
         assert_eq!(titles, vec!["Arrival", "Blade Runner 2049"]);
+    }
+
+    #[test]
+    fn merge_group_recommendations_enforces_pool_excludes_watching_prioritizes_overlap_and_interleaves() {
+        let make = |imdb: &str, title: &str, is_anime: bool, rating: f64, genres: &[&str]| {
+            MediaItem {
+                imdb_id: imdb.to_string(),
+                tmdb_id: 0,
+                media_type: if is_anime { "tv" } else { "movie" }.to_string(),
+                is_anime,
+                title: title.to_string(),
+                original_title: String::new(),
+                tagline: String::new(),
+                overview: String::new(),
+                release_year: "2024".to_string(),
+                poster_path: "https://example.com/p.jpg".to_string(),
+                backdrop_path: String::new(),
+                imdb_rating: rating,
+                tmdb_rating: 0.0,
+                data_source: "IMDb".to_string(),
+                genres: genres.iter().map(|s| s.to_string()).collect(),
+                runtime: 0,
+                total_seasons: 0,
+                total_episodes: 0,
+                season_episode_counts: Vec::new(),
+                season_episode_runtimes: Vec::new(),
+                cast: Vec::new(),
+                trailer_url: None,
+                watch_providers: None,
+                rotten_tomatoes: None,
+                metacritic_score: None,
+            }
+        };
+
+        let watching_a = make("tt0000001", "Dune", false, 8.0, &["Sci-Fi"]);
+        let watching_b = make("tt0000002", "The Mentalist", false, 8.2, &["Crime"]);
+        let all_watching = vec![watching_a.clone(), watching_b.clone()];
+
+        let list_a = vec![
+            watching_a,
+            make("tt0000010", "Anime Leak", true, 9.5, &["Sci-Fi", "Crime"]),
+            make("tt0000011", "A1", false, 7.5, &["Sci-Fi"]),
+            make("tt0000012", "Shared Hit", false, 8.7, &["Sci-Fi", "Crime"]),
+            make("tt0000013", "A2", false, 7.4, &["Sci-Fi"]),
+        ];
+        let list_b = vec![
+            watching_b,
+            make("tt0000021", "B1", false, 7.9, &["Crime"]),
+            make("tt0000022", "B2", false, 7.8, &["Crime"]),
+        ];
+
+        let merged_movies = merge_group_recommendations(
+            vec![list_a.clone(), list_b],
+            &[vec![MediaGenre::SciFi], vec![MediaGenre::Crime]],
+            MediaCategory::Movies,
+            &all_watching,
+        );
+        let titles: Vec<&str> = merged_movies.iter().map(|it| it.title.as_str()).collect();
+        assert_eq!(titles, vec!["Shared Hit", "A1", "B1", "A2", "B2"]);
+
+        // Anime shelf keeps ONLY anime items
+        let merged_anime = merge_group_recommendations(
+            vec![list_a],
+            &[vec![MediaGenre::SciFi]],
+            MediaCategory::Anime,
+            &all_watching,
+        );
+        let anime_titles: Vec<&str> = merged_anime.iter().map(|it| it.title.as_str()).collect();
+        assert_eq!(anime_titles, vec!["Anime Leak"]);
     }
 }

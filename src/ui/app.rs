@@ -2,10 +2,12 @@ use crate::config::AppConfig;
 use crate::db::{Database, LibraryStatusIndex};
 use crate::google_drive;
 use crate::image_cache::ImageCache;
+use crate::imdb::infer_genres_from_seed_titles;
 use crate::media_service::{hydrate_items_from_ratings_db, MediaService};
 use crate::models::{
-    format_recommendation_heading, format_timestamp, AppEvent, LibraryEntry, LibrarySort,
-    MediaCategory, MediaGenre, MediaItem, RecommendationShelf, WatchStatus,
+    format_group_recommendation_heading, format_recommendation_heading, format_timestamp, AppEvent,
+    LibraryEntry, LibrarySort, MediaCategory, MediaGenre, MediaItem, RecommendationShelf,
+    WatchStatus,
 };
 use crate::ui::boot_splash::{self, eval_boot_frame, BootConfig};
 use crate::ui::details_modal::{
@@ -378,6 +380,18 @@ impl CineVaultApp {
                 db.list_entries(Some(WatchStatus::Watching), "", LibrarySort::DateAdded)
             {
                 watching.sort_by(|a, b| b.date_updated.cmp(&a.date_updated));
+                let changed = watching.len() != self.continue_watching_entries.len()
+                    || watching
+                        .iter()
+                        .zip(self.continue_watching_entries.iter())
+                        .any(|(a, b)| {
+                            a.unique_key() != b.unique_key()
+                                || a.date_updated != b.date_updated
+                                || a.genres != b.genres
+                        });
+                if changed {
+                    self.rec_genre_lookup_attempted.clear();
+                }
                 self.continue_watching_entries = watching;
             }
 
@@ -898,14 +912,14 @@ impl CineVaultApp {
                     {
                         self.pending_rec_signature = None;
                         self.recommendation_shelves = shelves;
-                        let current_anchors = derive_recommendation_anchors(
+                        let current_groups = derive_recommendation_groups(
                             &self.continue_watching_entries,
                             &self.discover_items,
                             &self.library_status_index,
                             self.hero_index,
                             self.category,
                         );
-                        let current_sig = compute_rec_signature(&current_anchors, self.category);
+                        let current_sig = compute_rec_signature(&current_groups, self.category);
                         self.loaded_rec_signature = if current_sig.is_empty() {
                             signature
                         } else {
@@ -1373,7 +1387,7 @@ impl CineVaultApp {
             return;
         }
 
-        let anchors = derive_recommendation_anchors(
+        let groups = derive_recommendation_groups(
             &self.continue_watching_entries,
             &self.discover_items,
             &self.library_status_index,
@@ -1381,7 +1395,7 @@ impl CineVaultApp {
             self.category,
         );
 
-        if anchors.is_empty() {
+        if groups.is_empty() {
             if !self.discover_loading {
                 self.recommendation_shelves.clear();
                 self.loaded_rec_signature.clear();
@@ -1390,7 +1404,7 @@ impl CineVaultApp {
             return;
         }
 
-        let signature = compute_rec_signature(&anchors, self.category);
+        let signature = compute_rec_signature(&groups, self.category);
         if signature == self.loaded_rec_signature
             || self.pending_rec_signature.as_deref() == Some(signature.as_str())
         {
@@ -1401,28 +1415,28 @@ impl CineVaultApp {
             return;
         };
 
-        let mut plan: Vec<(MediaItem, Option<MediaGenre>, bool)> = Vec::with_capacity(anchors.len());
-        let mut any_work = false;
-        for anchor in anchors {
-            let resolved = resolve_anchor_genre(&anchor);
-            let key = anchor.unique_key();
-            let should_lookup = if resolved.is_none() && !self.rec_genre_lookup_attempted.contains(&key) {
-                self.rec_genre_lookup_attempted.insert(key);
-                true
-            } else {
-                false
-            };
-            if resolved.is_some() || should_lookup {
-                any_work = true;
-            }
-            plan.push((anchor, resolved, should_lookup));
+        // Reset transient lookup tracking when the signature changes so failed anchors can retry.
+        if self.loaded_rec_signature != signature {
+            self.rec_genre_lookup_attempted.clear();
         }
 
-        if !any_work {
-            self.recommendation_shelves.clear();
-            self.loaded_rec_signature = signature;
-            self.pending_rec_signature = None;
-            return;
+        let all_watching_anchors: Vec<MediaItem> = self
+            .continue_watching_entries
+            .iter()
+            .map(LibraryEntry::to_media_item)
+            .collect();
+
+        let mut plan = Vec::with_capacity(groups.len());
+        for group in groups {
+            let mut anchor_plans = Vec::with_capacity(group.anchors.len());
+            for anchor in group.anchors {
+                let genres = resolve_anchor_genres_sync(&anchor);
+                let key = anchor.unique_key();
+                let should_lookup =
+                    genres.is_empty() && self.rec_genre_lookup_attempted.insert(key);
+                anchor_plans.push((anchor, genres, should_lookup));
+            }
+            plan.push((group.shelf_key, group.category, group.is_hero_fallback, anchor_plans));
         }
 
         self.pending_rec_signature = Some(signature.clone());
@@ -1434,38 +1448,79 @@ impl CineVaultApp {
 
         self.runtime.spawn(async move {
             let mut shelves = Vec::new();
-            for (anchor, initial_genre, should_lookup) in plan {
-                let (resolved_anchor, genre_opt) = if let Some(g) = initial_genre {
-                    (anchor, Some(g))
-                } else if should_lookup {
-                    let enriched = service
-                        .resolve_anchor_genres(anchor, &tmdb_key, &omdb_key, &db_path)
-                        .await;
-                    let g = resolve_anchor_genre(&enriched);
-                    if !enriched.genres.is_empty() {
-                        let _ = tx.send(AppEvent::SpotlightEnriched {
-                            item: enriched.clone(),
-                        });
-                    }
-                    (enriched, g)
-                } else {
-                    (anchor, None)
-                };
+            for (shelf_key, category, is_hero_fallback, anchor_plans) in plan {
+                let anchor_keys: Vec<String> = anchor_plans
+                    .iter()
+                    .map(|(a, _, _)| a.unique_key())
+                    .collect();
+                let anchor_titles: Vec<String> = anchor_plans
+                    .iter()
+                    .map(|(a, _, _)| a.title.clone())
+                    .collect();
 
-                let Some(genre) = genre_opt else {
-                    continue;
+                // Scale safely for large n: resolve/fetch up to 6 most recently updated anchors
+                let mut resolved_pairs: Vec<(MediaItem, Vec<MediaGenre>)> = Vec::new();
+                for (idx, (anchor, initial_genres, should_lookup)) in
+                    anchor_plans.into_iter().enumerate()
+                {
+                    if idx >= 6 {
+                        break;
+                    }
+                    let (resolved_anchor, genres) = if !initial_genres.is_empty() {
+                        (anchor, initial_genres)
+                    } else if should_lookup {
+                        let enriched = service
+                            .resolve_anchor_genres(anchor, &tmdb_key, &omdb_key, &db_path)
+                            .await;
+                        let g = resolve_anchor_genres_sync(&enriched);
+                        if !enriched.genres.is_empty() {
+                            let _ = tx.send(AppEvent::SpotlightEnriched {
+                                item: enriched.clone(),
+                            });
+                        }
+                        (enriched, g)
+                    } else {
+                        (anchor, Vec::new())
+                    };
+                    // Never drop a Watching anchor even if genre resolution returned empty
+                    resolved_pairs.push((resolved_anchor, genres));
+                }
+
+                let shared_genre = compute_group_shared_genre(
+                    &resolved_pairs
+                        .iter()
+                        .map(|(_, g)| g.clone())
+                        .collect::<Vec<_>>(),
+                );
+
+                let heading = if is_hero_fallback {
+                    if let Some(g) = shared_genre {
+                        format_recommendation_heading(g, &anchor_titles[0])
+                    } else {
+                        format_group_recommendation_heading(&anchor_titles)
+                    }
+                } else {
+                    format_group_recommendation_heading(&anchor_titles)
                 };
 
                 if let Ok(items) = service
-                    .fetch_related_set(&resolved_anchor, genre, &tmdb_key, &db_path)
+                    .fetch_related_group(
+                        category,
+                        &resolved_pairs,
+                        &all_watching_anchors,
+                        &tmdb_key,
+                        &db_path,
+                    )
                     .await
                 {
                     if !items.is_empty() {
                         shelves.push(RecommendationShelf {
-                            anchor_key: resolved_anchor.unique_key(),
-                            anchor_title: resolved_anchor.title.clone(),
-                            genre,
-                            heading: format_recommendation_heading(genre, &resolved_anchor.title),
+                            shelf_key,
+                            category,
+                            anchor_keys,
+                            anchor_titles,
+                            genre: shared_genre,
+                            heading,
                             items,
                         });
                     }
@@ -3164,6 +3219,10 @@ impl CineVaultApp {
                             self.autocomplete_visible = false;
                             self.start_discover_or_search(ctx, 1, false);
                         }
+                        DiscoverUiAction::BrowseCategory(category) => {
+                            self.selected_genre = MediaGenre::All;
+                            self.select_discover_category(ctx, category);
+                        }
                         DiscoverUiAction::LoadMore => {
                             if !self.discover_loading_more
                                 && self.discover_page < self.discover_total_pages
@@ -4183,42 +4242,106 @@ impl eframe::App for CineVaultApp {
     }
 }
 
-fn resolve_anchor_genre(anchor: &MediaItem) -> Option<MediaGenre> {
-    for g in &anchor.genres {
-        if let Some(mapped) = MediaGenre::from_name(g) {
-            if mapped != MediaGenre::All {
-                return Some(mapped);
-            }
-        }
-    }
-    if anchor.is_anime {
-        Some(MediaGenre::Animation)
-    } else {
-        None
+#[derive(Debug, Clone)]
+struct RecommendationGroup {
+    shelf_key: String,
+    category: MediaCategory,
+    anchors: Vec<MediaItem>,
+    is_hero_fallback: bool,
+}
+
+fn category_slug(category: MediaCategory) -> &'static str {
+    match category {
+        MediaCategory::All => "all",
+        MediaCategory::Movies => "movies",
+        MediaCategory::WebSeries => "web_series",
+        MediaCategory::Anime => "anime",
     }
 }
 
-fn derive_recommendation_anchors(
+fn resolve_anchor_genres_sync(anchor: &MediaItem) -> Vec<MediaGenre> {
+    let mut out = Vec::new();
+    for g in &anchor.genres {
+        if let Some(mapped) = MediaGenre::from_name(g) {
+            if mapped != MediaGenre::All && !out.contains(&mapped) {
+                out.push(mapped);
+            }
+        }
+    }
+    if out.is_empty() {
+        out = infer_genres_from_seed_titles(&anchor.title, anchor.badge_category());
+    }
+    if out.is_empty() && anchor.is_anime {
+        out.push(MediaGenre::Animation);
+    }
+    out
+}
+
+fn compute_group_shared_genre(anchor_genres: &[Vec<MediaGenre>]) -> Option<MediaGenre> {
+    let mut shared: Option<MediaGenre> = None;
+    for list in anchor_genres {
+        if let Some(&primary) = list.iter().find(|&&g| g != MediaGenre::All) {
+            match shared {
+                None => shared = Some(primary),
+                Some(existing) if existing == primary => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    shared
+}
+
+fn derive_recommendation_groups(
     watching_entries: &[LibraryEntry],
     discover_items: &[MediaItem],
     library_statuses: &LibraryStatusIndex,
     hero_index: usize,
-    category: MediaCategory,
-) -> Vec<MediaItem> {
-    let mut watching: Vec<&LibraryEntry> = watching_entries
-        .iter()
-        .filter(|e| category == MediaCategory::All || e.badge_category() == category)
-        .collect();
-    watching.sort_by(|a, b| b.date_updated.cmp(&a.date_updated));
+    view_category: MediaCategory,
+) -> Vec<RecommendationGroup> {
+    if !watching_entries.is_empty() {
+        let mut buckets: [Vec<&LibraryEntry>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for entry in watching_entries {
+            let cat = entry.to_media_item().badge_category();
+            if view_category != MediaCategory::All && cat != view_category {
+                continue;
+            }
+            match cat {
+                MediaCategory::Movies => buckets[0].push(entry),
+                MediaCategory::WebSeries => buckets[1].push(entry),
+                MediaCategory::Anime => buckets[2].push(entry),
+                MediaCategory::All => {}
+            }
+        }
 
-    if !watching.is_empty() {
-        return watching
-            .into_iter()
-            .take(2)
-            .map(LibraryEntry::to_media_item)
-            .collect();
+        let mut groups_with_ts: Vec<(String, RecommendationGroup)> = Vec::new();
+        let cat_order = [
+            MediaCategory::Movies,
+            MediaCategory::WebSeries,
+            MediaCategory::Anime,
+        ];
+        for (idx, mut list) in buckets.into_iter().enumerate() {
+            if list.is_empty() {
+                continue;
+            }
+            list.sort_by(|a, b| b.date_updated.cmp(&a.date_updated));
+            let newest_ts = list[0].date_updated.clone();
+            let cat = cat_order[idx];
+            groups_with_ts.push((
+                newest_ts,
+                RecommendationGroup {
+                    shelf_key: format!("cat:{}", category_slug(cat)),
+                    category: cat,
+                    anchors: list.into_iter().map(LibraryEntry::to_media_item).collect(),
+                    is_hero_fallback: false,
+                },
+            ));
+        }
+
+        groups_with_ts.sort_by(|a, b| b.0.cmp(&a.0));
+        return groups_with_ts.into_iter().map(|(_, g)| g).collect();
     }
 
+    // Fallback: single shelf anchored on active Hero Spotlight item when Watching is empty
     let visible: Vec<&MediaItem> = discover_items
         .iter()
         .filter(|it| !library_statuses.is_completed(it))
@@ -4227,26 +4350,36 @@ fn derive_recommendation_anchors(
         return Vec::new();
     }
     let idx = hero_index.min(visible.len().saturating_sub(1));
-    vec![visible[idx].clone()]
+    let hero = visible[idx].clone();
+    vec![RecommendationGroup {
+        shelf_key: format!("hero:{}", hero.unique_key()),
+        category: hero.badge_category(),
+        anchors: vec![hero],
+        is_hero_fallback: true,
+    }]
 }
 
-fn compute_rec_signature(anchors: &[MediaItem], category: MediaCategory) -> String {
-    let cat_slug = match category {
-        MediaCategory::All => "all",
-        MediaCategory::Movies => "movies",
-        MediaCategory::WebSeries => "tv",
-        MediaCategory::Anime => "anime",
-    };
-    anchors
+fn compute_rec_signature(groups: &[RecommendationGroup], view_category: MediaCategory) -> String {
+    let view_slug = category_slug(view_category);
+    let group_sigs: Vec<String> = groups
         .iter()
-        .map(|a| {
-            let g_slug = resolve_anchor_genre(a)
-                .map(|g| g.slug())
-                .unwrap_or("none");
-            format!("{}:{}:{}", a.unique_key(), g_slug, cat_slug)
+        .map(|g| {
+            let anchor_parts: Vec<String> = g
+                .anchors
+                .iter()
+                .map(|a| {
+                    let g_slug = resolve_anchor_genres_sync(a)
+                        .into_iter()
+                        .next()
+                        .map(|mg| mg.slug())
+                        .unwrap_or("all");
+                    format!("{}:{g_slug}", a.unique_key())
+                })
+                .collect();
+            format!("{}[{}]", g.shelf_key, anchor_parts.join(","))
         })
-        .collect::<Vec<_>>()
-        .join("|")
+        .collect();
+    format!("{view_slug}|{}", group_sigs.join("|"))
 }
 
 fn format_sync_timestamp_for_ui(iso: &str) -> String {
@@ -5121,63 +5254,95 @@ mod tests {
     }
 
     #[test]
-    fn recommendation_anchors_and_signature_respect_watching_hero_fallback_and_completed_filter() {
-        let mut w1 = sample_series("tt5000001", "The Mentalist");
-        w1.genres = vec!["Crime".to_string(), "Mystery".to_string()];
-        let mut e1 = w1.to_library_entry(WatchStatus::Watching);
-        e1.date_updated = "2026-12-25T10:00:00Z".to_string();
+    fn recommendation_groups_and_signature_bucket_by_category_order_by_recency_and_fallback_to_hero() {
+        let mut tv1 = sample_series("tt5000001", "The Mentalist");
+        tv1.genres = vec!["Crime".to_string(), "Mystery".to_string()];
+        let mut e_tv1 = tv1.to_library_entry(WatchStatus::Watching);
+        e_tv1.date_updated = "2026-12-25T10:00:00Z".to_string();
 
-        let mut w2 = sample_series("tt5000002", "Dune");
-        w2.media_type = "movie".to_string();
-        w2.genres = vec!["Science Fiction".to_string()];
-        let mut e2 = w2.to_library_entry(WatchStatus::Watching);
-        e2.date_updated = "2026-12-26T10:00:00Z".to_string();
+        let mut tv2 = sample_series("tt5000003", "Dark");
+        tv2.genres = vec!["Mystery".to_string()];
+        let mut e_tv2 = tv2.to_library_entry(WatchStatus::Watching);
+        e_tv2.date_updated = "2026-12-24T10:00:00Z".to_string();
 
-        let mut w3 = sample_series("tt5000003", "Dark");
-        w3.genres = vec!["Mystery".to_string()];
-        let mut e3 = w3.to_library_entry(WatchStatus::Watching);
-        e3.date_updated = "2026-12-24T10:00:00Z".to_string();
+        let mut movie = sample_series("tt5000002", "Dune: Part Two");
+        movie.media_type = "movie".to_string();
+        movie.genres = Vec::new(); // verify deterministic title-seed inference recovers SciFi
+        let mut e_movie = movie.to_library_entry(WatchStatus::Watching);
+        e_movie.date_updated = "2026-12-26T10:00:00Z".to_string();
+
+        let mut anime = sample_series("tt5000005", "Pluto");
+        anime.is_anime = true;
+        anime.genres = vec!["Sci-Fi".to_string()];
+        let mut e_anime = anime.to_library_entry(WatchStatus::Watching);
+        e_anime.date_updated = "2026-12-23T10:00:00Z".to_string();
 
         let mut hero = sample_series("tt5000004", "Interstellar");
         hero.media_type = "movie".to_string();
         hero.genres = vec!["Science Fiction".to_string()];
         let statuses = LibraryStatusIndex::default();
 
-        // 1. Watching has 3 items -> picks 2 most recently updated (Dune, The Mentalist)
-        let anchors = derive_recommendation_anchors(
-            &[e1.clone(), e3, e2.clone()],
+        // 1. Dune: Part Two (Movie) + The Mentalist (Web Series) -> 2 separate shelves ordered by recency
+        let two_shelves = derive_recommendation_groups(
+            &[e_tv1.clone(), e_movie.clone()],
             &[hero.clone()],
             &statuses,
             0,
             MediaCategory::All,
         );
-        assert_eq!(anchors.len(), 2);
-        assert_eq!(anchors[0].title, "Dune");
-        assert_eq!(anchors[1].title, "The Mentalist");
-        assert_eq!(resolve_anchor_genre(&anchors[0]), Some(MediaGenre::SciFi));
-        assert_eq!(resolve_anchor_genre(&anchors[1]), Some(MediaGenre::Crime));
+        assert_eq!(two_shelves.len(), 2);
+        assert_eq!(two_shelves[0].category, MediaCategory::Movies);
+        assert_eq!(two_shelves[1].category, MediaCategory::WebSeries);
+        assert!(resolve_anchor_genres_sync(&two_shelves[0].anchors[0]).contains(&MediaGenre::SciFi));
 
-        let sig_all = compute_rec_signature(&anchors, MediaCategory::All);
-        let sig_movies = compute_rec_signature(&anchors, MediaCategory::Movies);
+        // 2. 2 Web Series (X, Y) -> 1 combined shelf
+        let combined_tv = derive_recommendation_groups(
+            &[e_tv2.clone(), e_tv1.clone()],
+            &[hero.clone()],
+            &statuses,
+            0,
+            MediaCategory::All,
+        );
+        assert_eq!(combined_tv.len(), 1);
+        assert_eq!(combined_tv[0].category, MediaCategory::WebSeries);
+        assert_eq!(combined_tv[0].anchors.len(), 2);
+        assert_eq!(combined_tv[0].anchors[0].title, "The Mentalist");
+        assert_eq!(combined_tv[0].anchors[1].title, "Dark");
+
+        // 3. Mix of Movies + Web Series + Anime -> 3 separate shelves max
+        let three_shelves = derive_recommendation_groups(
+            &[e_anime, e_tv2, e_tv1, e_movie],
+            &[hero.clone()],
+            &statuses,
+            0,
+            MediaCategory::All,
+        );
+        assert_eq!(three_shelves.len(), 3);
+        assert_eq!(three_shelves[0].category, MediaCategory::Movies);
+        assert_eq!(three_shelves[1].category, MediaCategory::WebSeries);
+        assert_eq!(three_shelves[2].category, MediaCategory::Anime);
+
+        // Signature differs across tabs
+        let sig_all = compute_rec_signature(&three_shelves, MediaCategory::All);
+        let sig_movies = compute_rec_signature(&three_shelves, MediaCategory::Movies);
         assert_ne!(sig_all, sig_movies);
-        assert_eq!(
-            sig_all,
-            "imdb:tt5000002:sci-fi:all|imdb:tt5000001:crime:all"
-        );
 
-        // 2. Watching has 1 item -> leaves it to 1 shelf
-        let one_anchor = derive_recommendation_anchors(
-            &[e1],
+        // 4. Category tab filtering (Movies shows only the Movies shelf)
+        let movies_only = derive_recommendation_groups(
+            &three_shelves
+                .iter()
+                .flat_map(|g| g.anchors.iter().map(|a| a.to_library_entry(WatchStatus::Watching)))
+                .collect::<Vec<_>>(),
             &[hero.clone()],
             &statuses,
             0,
-            MediaCategory::All,
+            MediaCategory::Movies,
         );
-        assert_eq!(one_anchor.len(), 1);
-        assert_eq!(one_anchor[0].title, "The Mentalist");
+        assert_eq!(movies_only.len(), 1);
+        assert_eq!(movies_only[0].category, MediaCategory::Movies);
 
-        // 3. Watching is empty -> falls back to active Hero Spotlight item
-        let hero_fallback = derive_recommendation_anchors(
+        // 5. Empty Watching falls back to active Hero Spotlight
+        let hero_fallback = derive_recommendation_groups(
             &[],
             &[hero],
             &statuses,
@@ -5185,6 +5350,7 @@ mod tests {
             MediaCategory::All,
         );
         assert_eq!(hero_fallback.len(), 1);
-        assert_eq!(hero_fallback[0].title, "Interstellar");
+        assert!(hero_fallback[0].is_hero_fallback);
+        assert_eq!(hero_fallback[0].anchors[0].title, "Interstellar");
     }
 }
