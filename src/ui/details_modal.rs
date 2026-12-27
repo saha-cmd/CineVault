@@ -26,12 +26,13 @@ const ANIME_WATCH_LINKS: [(&str, &str); 2] = [
     ("Anikoto", "https://anikoto.cz/home"),
     ("AniWatch", "https://aniwatchtv.ro/#"),
 ];
-const MEDIA_WATCH_LINKS: [(&str, &str); 2] = [
+const MEDIA_WATCH_LINKS: [(&str, &str); 3] = [
     ("Net11", "https://net11.cc/home"),
     ("Vidbox", "https://vidbox.cx/"),
+    ("Cinejoy", "https://cinejoy.pk/"),
 ];
 
-fn watch_links_for_category(is_anime: bool) -> &'static [(&'static str, &'static str); 2] {
+fn watch_links_for_category(is_anime: bool) -> &'static [(&'static str, &'static str)] {
     if is_anime {
         &ANIME_WATCH_LINKS
     } else {
@@ -1645,7 +1646,9 @@ fn draw_where_to_watch_card(
                     .color(Color32::from_rgb(0x94, 0xA3, 0xB8)),
             );
             ui.add_space(12.0);
-            if let Some((site_name, url)) = draw_quick_watch_tiles(ui, state.item.is_anime) {
+            if let Some((site_name, url)) =
+                draw_quick_watch_tiles(ui, state.item.is_anime, inner_w)
+            {
                 action = Some(DetailsViewAction::OpenUrl {
                     url: url.to_string(),
                     label: Some(site_name),
@@ -1737,18 +1740,23 @@ fn draw_where_to_watch_card(
 fn draw_quick_watch_tiles(
     ui: &mut egui::Ui,
     is_anime: bool,
+    available_w: f32,
 ) -> Option<(&'static str, &'static str)> {
     const TILE_W: f32 = 172.0;
     const TILE_H: f32 = 116.0;
+    const GAP_X: f32 = 16.0;
+    const GAP_Y: f32 = 12.0;
 
     let links = watch_links_for_category(is_anime);
+    let cols = (((available_w + GAP_X) / (TILE_W + GAP_X)).floor() as usize).max(1);
     let mut clicked: Option<(&'static str, &'static str)> = None;
 
     ui.scope(|ui| {
-        ui.spacing_mut().item_spacing = vec2(16.0, 12.0);
-        ui.horizontal_wrapped(|ui| {
-            for (idx, &(name, url)) in links.iter().enumerate() {
-                let is_primary_tile = idx == 0;
+        ui.spacing_mut().item_spacing = vec2(GAP_X, GAP_Y);
+        for row in links.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(GAP_X, GAP_Y);
+                for &(name, url) in row.iter() {
                 ui.vertical(|ui| {
                     ui.set_width(TILE_W);
                     ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
@@ -1762,8 +1770,8 @@ fn draw_quick_watch_tiles(
                     ui.data_mut(|d| d.insert_temp(tile_id, hovered));
 
                     let active_hov = hovered || was_hov;
-                    let (bg_col, border_col, tag_bg, tag_label) = if is_primary_tile {
-                        (
+                    let (bg_col, border_col, tag_bg, tag_label) = match name {
+                        "Net11" | "Anikoto" => (
                             Color32::from_rgb(0x18, 0x1D, 0x27),
                             if active_hov {
                                 theme::BORDER_HOVER
@@ -1772,9 +1780,18 @@ fn draw_quick_watch_tiles(
                             },
                             Color32::from_rgb(0x25, 0x2B, 0x37),
                             "External",
-                        )
-                    } else {
-                        (
+                        ),
+                        "Cinejoy" => (
+                            Color32::from_rgb(0x1D, 0x19, 0x12),
+                            if active_hov {
+                                theme::BORDER_HOVER
+                            } else {
+                                Color32::from_rgb(0x8A, 0x68, 0x2D)
+                            },
+                            Color32::from_rgb(0x2C, 0x26, 0x1A),
+                            "Web",
+                        ),
+                        _ => (
                             Color32::from_rgb(0x16, 0x23, 0x3E),
                             if active_hov {
                                 theme::BORDER_HOVER
@@ -1783,7 +1800,7 @@ fn draw_quick_watch_tiles(
                             },
                             Color32::from_rgb(0x22, 0x30, 0x4D),
                             "Web",
-                        )
+                        ),
                     };
 
                     let painter = ui.painter();
@@ -1797,28 +1814,43 @@ fn draw_quick_watch_tiles(
 
                     // Subtle center radial glow
                     let glow_center = Pos2::new(tile_rect.center().x, tile_rect.center().y - 6.0);
-                    if is_primary_tile {
-                        painter.circle_filled(
-                            glow_center,
-                            46.0,
-                            Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, 14),
-                        );
-                        painter.circle_filled(
-                            glow_center,
-                            26.0,
-                            Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, 22),
-                        );
-                    } else {
-                        painter.circle_filled(
-                            glow_center,
-                            48.0,
-                            Color32::from_rgba_unmultiplied(0x25, 0x63, 0xEB, 22),
-                        );
-                        painter.circle_filled(
-                            glow_center,
-                            26.0,
-                            Color32::from_rgba_unmultiplied(0x38, 0xBD, 0xF8, 18),
-                        );
+                    match name {
+                        "Net11" | "Anikoto" => {
+                            painter.circle_filled(
+                                glow_center,
+                                46.0,
+                                Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, 14),
+                            );
+                            painter.circle_filled(
+                                glow_center,
+                                26.0,
+                                Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, 22),
+                            );
+                        }
+                        "Cinejoy" => {
+                            painter.circle_filled(
+                                glow_center,
+                                48.0,
+                                Color32::from_rgba_unmultiplied(0xE8, 0xB0, 0x4B, 18),
+                            );
+                            painter.circle_filled(
+                                glow_center,
+                                26.0,
+                                Color32::from_rgba_unmultiplied(0xE8, 0xB0, 0x4B, 24),
+                            );
+                        }
+                        _ => {
+                            painter.circle_filled(
+                                glow_center,
+                                48.0,
+                                Color32::from_rgba_unmultiplied(0x25, 0x63, 0xEB, 22),
+                            );
+                            painter.circle_filled(
+                                glow_center,
+                                26.0,
+                                Color32::from_rgba_unmultiplied(0x38, 0xBD, 0xF8, 18),
+                            );
+                        }
                     }
 
                     // Top-right external arrow icon
@@ -1914,6 +1946,31 @@ fn draw_quick_watch_tiles(
                                 Color32::from_rgb(0x38, 0xBD, 0xF8),
                             );
                         }
+                        "Cinejoy" => {
+                            let gold = Color32::from_rgb(0xE8, 0xB0, 0x4B);
+                            let g1 = painter.layout_no_wrap(
+                                "Cine".to_string(),
+                                egui::FontId::proportional(24.0),
+                                Color32::WHITE,
+                            );
+                            let g2 = painter.layout_no_wrap(
+                                "joy".to_string(),
+                                egui::FontId::proportional(24.0),
+                                gold,
+                            );
+                            let total_w = g1.size().x + g2.size().x;
+                            let x0 = center_x - total_w * 0.5;
+                            painter.galley(
+                                Pos2::new(x0, logo_cy - g1.size().y * 0.5),
+                                g1.clone(),
+                                Color32::WHITE,
+                            );
+                            painter.galley(
+                                Pos2::new(x0 + g1.size().x, logo_cy - g2.size().y * 0.5),
+                                g2,
+                                gold,
+                            );
+                        }
                         _ => {
                             let g_text = painter.layout_no_wrap(
                                 "AniWatch".to_string(),
@@ -1993,8 +2050,9 @@ fn draw_quick_watch_tiles(
                         },
                     );
                 });
-            }
-        });
+                }
+            });
+        }
     });
 
     clicked
@@ -3770,7 +3828,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         let mut cache = test_image_cache();
 
-        // Non-anime -> Net11 & Vidbox
+        // Non-anime -> Net11, Vidbox & Cinejoy
         let mut movie_state = sample_details_state();
         let mut out = ctx.run_ui(
             RawInput {
@@ -3802,6 +3860,9 @@ mod tests {
         assert!(texts.iter().any(|(t, _)| t == "Stream"));
         assert!(texts.iter().any(|(t, _)| t == "Net11"));
         assert!(texts.iter().any(|(t, _)| t == "Vidbox"));
+        assert!(texts.iter().any(|(t, _)| t == "Cinejoy"));
+        assert!(texts.iter().any(|(t, _)| t == "Cine"));
+        assert!(texts.iter().any(|(t, _)| t == "joy"));
         assert!(texts.iter().any(|(t, _)| t == "Netflix"));
         assert!(texts.iter().any(|(t, _)| t == "Amazon Prime Video"));
         assert!(texts.iter().any(|(t, _)| t == "with Ads"));
@@ -3809,6 +3870,58 @@ mod tests {
         assert!(!texts.iter().any(|(t, _)| t.contains("Watch Now")));
         assert!(!texts.iter().any(|(t, _)| t == "Anikoto"));
         assert!(!texts.iter().any(|(t, _)| t == "AniWatch"));
+
+        // Click Cinejoy tile -> emits OpenUrl for https://cinejoy.pk/
+        let cinejoy_pos = texts
+            .iter()
+            .find(|(t, _)| t == "Cine")
+            .expect("missing Cinejoy tile wordmark")
+            .1
+            .center();
+        let mut cinejoy_act = None;
+        for pressed in [true, false] {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1000.0))),
+                    events: vec![
+                        Event::PointerMoved(cinejoy_pos),
+                        Event::PointerButton {
+                            pos: cinejoy_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let act = render_details_view(
+                            ui,
+                            None,
+                            &mut movie_state,
+                            "Discover",
+                            "US",
+                            true,
+                            &mut cache,
+                            &rt,
+                            &tx,
+                        );
+                        if act.is_some() {
+                            cinejoy_act = act;
+                        }
+                    });
+                },
+            );
+            out.textures_delta.clear();
+        }
+        assert!(matches!(
+            cinejoy_act,
+            Some(DetailsViewAction::OpenUrl {
+                ref url,
+                label: Some("Cinejoy")
+            }) if url == "https://cinejoy.pk/"
+        ));
 
         // Click 4th star -> personal_rating becomes 8; click 4th star again -> resets to 0
         let stars: Vec<Rect> = {
@@ -3860,7 +3973,7 @@ mod tests {
             assert_eq!(movie_state.personal_rating, expected);
         }
 
-        // Web Series (non-anime tv) -> Watch Now is absent, Quick Links keep Net11 & Vidbox
+        // Web Series (non-anime tv) -> Watch Now is absent, Quick Links keep Net11, Vidbox & Cinejoy
         let mut series_state = sample_details_state();
         series_state.item.media_type = "tv".to_string();
         series_state.item.is_anime = false;
@@ -3893,6 +4006,11 @@ mod tests {
         assert!(series_texts.iter().any(|(t, _)| t == "Where to Watch 🎬"));
         assert!(series_texts.iter().any(|(t, _)| t == "Net11"));
         assert!(series_texts.iter().any(|(t, _)| t == "Vidbox"));
+        assert!(series_texts.iter().any(|(t, _)| t == "Cinejoy"));
+        assert!(series_texts.iter().any(|(t, _)| t == "Cine"));
+        assert!(series_texts.iter().any(|(t, _)| t == "joy"));
+        assert!(!series_texts.iter().any(|(t, _)| t == "Anikoto"));
+        assert!(!series_texts.iter().any(|(t, _)| t == "AniWatch"));
 
         // Anime -> Anikoto & AniWatch in Quick Links, no Watch Now button
         let mut anime_state = sample_details_state();
@@ -3925,6 +4043,7 @@ mod tests {
         assert!(anime_texts.iter().any(|(t, _)| t == "AniWatch"));
         assert!(!anime_texts.iter().any(|(t, _)| t == "Net11"));
         assert!(!anime_texts.iter().any(|(t, _)| t == "Vidbox"));
+        assert!(!anime_texts.iter().any(|(t, _)| t == "Cinejoy"));
         assert!(!anime_texts.iter().any(|(t, _)| t.contains("Watch Now")));
 
         let anikoto_pos = anime_texts

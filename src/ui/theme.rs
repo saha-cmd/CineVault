@@ -66,7 +66,69 @@ pub const BADGE_SERIES_FG: Color32 = Color32::from_rgb(0x5E, 0xEA, 0xD4);
 pub const BADGE_ANIME_BG: Color32 = Color32::from_rgb(0x83, 0x18, 0x43);
 pub const BADGE_ANIME_FG: Color32 = Color32::from_rgb(0xF9, 0xA8, 0xD4);
 
+pub const BRAND_BOLD_FONT_FAMILY: &str = "brand_bold";
+const BRAND_BOLD_LOADED_KEY: &str = "cinevault_brand_bold_loaded";
+
+pub fn brand_bold_font_family() -> egui::FontFamily {
+    egui::FontFamily::Name(BRAND_BOLD_FONT_FAMILY.into())
+}
+
+pub fn has_true_brand_bold_font(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<bool>(egui::Id::unique(BRAND_BOLD_LOADED_KEY))
+            .unwrap_or(false)
+    })
+}
+
+fn load_system_bold_font_bytes() -> Option<&'static [u8]> {
+    static FONT_BYTES: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    FONT_BYTES
+        .get_or_init(|| {
+            #[cfg(target_os = "windows")]
+            {
+                const CANDIDATES: [&str; 3] = [
+                    r"C:\Windows\Fonts\segoeuib.ttf",
+                    r"C:\Windows\Fonts\arialbd.ttf",
+                    r"C:\Windows\Fonts\calibrib.ttf",
+                ];
+                for path in CANDIDATES {
+                    if let Ok(bytes) = std::fs::read(path)
+                        && !bytes.is_empty()
+                    {
+                        return Some(bytes);
+                    }
+                }
+            }
+            None
+        })
+        .as_deref()
+}
+
 pub fn apply_theme(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let has_bold = if let Some(bytes) = load_system_bold_font_bytes() {
+        fonts.font_data.insert(
+            BRAND_BOLD_FONT_FAMILY.to_owned(),
+            std::sync::Arc::new(egui::FontData::from_static(bytes)),
+        );
+        let mut family = vec![BRAND_BOLD_FONT_FAMILY.to_owned()];
+        if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional) {
+            family.extend(prop.iter().cloned());
+        }
+        fonts.families.insert(brand_bold_font_family(), family);
+        true
+    } else {
+        let fallback = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        fonts.families.insert(brand_bold_font_family(), fallback);
+        false
+    };
+    ctx.set_fonts(fonts);
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(BRAND_BOLD_LOADED_KEY), has_bold));
+
     let mut visuals = Visuals::dark();
 
     visuals.window_fill = BG_PANEL;

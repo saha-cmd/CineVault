@@ -330,13 +330,14 @@ impl MediaService {
 
     /// Category-grouped recommendation fetcher combining up to the 6 most recently updated
     /// anchors inside `category`, enforcing pool rules (`!is_anime` for Movies/Web Series;
-    /// `is_anime` for Anime), excluding all currently watching titles, prioritizing shared
+    /// `is_anime` for Anime), excluding only this shelf's own anchor titles (so other
+    /// `Watching` items are never unconditionally hidden from Discover), prioritizing shared
     /// genres across 2+ anchors, and round-robin interleaving the remainder.
     pub async fn fetch_related_group(
         &self,
         category: MediaCategory,
         anchors: &[(MediaItem, Vec<MediaGenre>)],
-        all_watching_anchors: &[MediaItem],
+        _all_watching_anchors: &[MediaItem],
         tmdb_api_key: &str,
         db_path: &Path,
     ) -> Result<Vec<MediaItem>, String> {
@@ -440,11 +441,16 @@ impl MediaService {
             }
         }
 
+        let shelf_anchors: Vec<MediaItem> = anchors
+            .iter()
+            .take(6)
+            .map(|(a, _)| a.clone())
+            .collect();
         let mut merged = merge_group_recommendations(
             per_anchor,
             &anchor_genres,
             category,
-            all_watching_anchors,
+            &shelf_anchors,
         );
 
         if merged.is_empty() && category == MediaCategory::Anime {
@@ -465,7 +471,7 @@ impl MediaService {
                     vec![res.items],
                     &[Vec::new()],
                     MediaCategory::Anime,
-                    all_watching_anchors,
+                    &shelf_anchors,
                 );
             }
         }

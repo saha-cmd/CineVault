@@ -174,22 +174,25 @@ fn paint_cinevault_brand_lockup(
     let logo_size = 26.0_f32;
     let gap = 8.0_f32;
 
+    let font_id = egui::FontId::new(font_size, theme::brand_bold_font_family());
     let mut brand_job = egui::text::LayoutJob::default();
     brand_job.append(
-        "Cine",
+        "CINE",
         0.0,
         egui::TextFormat {
-            font_id: egui::FontId::new(font_size, egui::FontFamily::Proportional),
+            font_id: font_id.clone(),
             color: theme::TEXT_PRIMARY,
+            extra_letter_spacing: 0.6,
             ..Default::default()
         },
     );
     brand_job.append(
-        "Vault",
+        "VAULT",
         0.0,
         egui::TextFormat {
-            font_id: egui::FontId::new(font_size, egui::FontFamily::Proportional),
+            font_id,
             color: theme::PRIMARY,
+            extra_letter_spacing: 0.6,
             ..Default::default()
         },
     );
@@ -224,7 +227,13 @@ fn paint_cinevault_brand_lockup(
         logo_rect.right() + gap,
         lockup_rect.center().y - galley.size().y * 0.5,
     );
-    ui.painter().galley(text_pos, galley, Color32::WHITE);
+    if theme::has_true_brand_bold_font(ctx) {
+        ui.painter().galley(text_pos, galley, Color32::WHITE);
+    } else {
+        ui.painter().galley(text_pos, galley.clone(), Color32::WHITE);
+        ui.painter()
+            .galley(text_pos + vec2(0.6, 0.0), galley, Color32::WHITE);
+    }
 
     resp
 }
@@ -403,11 +412,6 @@ impl CineVaultApp {
                 self.library_total_count = total;
                 self.library_status_counts = counts;
             }
-        }
-        self.autocomplete_items
-            .retain(|item| !self.library_status_index.is_completed(item));
-        if self.autocomplete_items.is_empty() {
-            self.autocomplete_visible = false;
         }
         if let Some(err) = err_msg {
             self.set_toast(err, true);
@@ -837,13 +841,9 @@ impl CineVaultApp {
                         continue;
                     }
                     if let Ok(items) = result {
-                        let visible_autocomplete: Vec<MediaItem> = items
-                            .into_iter()
-                            .filter(|item| !self.library_status_index.is_completed(item))
-                            .collect();
                         self.autocomplete_visible =
-                            self.active_tab == ActiveTab::Discover && !visible_autocomplete.is_empty();
-                        self.autocomplete_items = visible_autocomplete;
+                            self.active_tab == ActiveTab::Discover && !items.is_empty();
+                        self.autocomplete_items = items;
                         self.autocomplete_selected = None;
                     }
                 }
@@ -1533,7 +1533,12 @@ impl CineVaultApp {
     }
 
     fn render_brand_wordmark(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) -> egui::Response {
-        let brand_resp = paint_cinevault_brand_lockup(ctx, ui, 22.0);
+        let font_size = if ctx.viewport_rect().width() < 1180.0 {
+            20.0
+        } else {
+            22.0
+        };
+        let brand_resp = paint_cinevault_brand_lockup(ctx, ui, font_size);
         if brand_resp.clicked() {
             self.close_active_details();
             self.select_discover_category(ctx, MediaCategory::All);
@@ -2518,6 +2523,14 @@ impl CineVaultApp {
                                         let (bg, fg, tag) =
                                             theme::category_badge_colors(item.badge_category());
                                         theme::draw_badge(ui, tag, bg, fg);
+
+                                        if let Some(status) =
+                                            self.library_status_index.get_for_item(item)
+                                        {
+                                            let (s_bg, _s_border, s_fg) =
+                                                theme::status_pill_colors(status);
+                                            theme::draw_badge(ui, status.as_str(), s_bg, s_fg);
+                                        }
 
                                         ui.add(
                                             egui::Label::new(
@@ -4559,7 +4572,7 @@ mod tests {
         }
 
         let texts: Vec<&str> = text_rects.iter().map(|(t, _)| t.as_str()).collect();
-        assert!(texts.contains(&"CineVault"));
+        assert!(texts.contains(&"CINEVAULT"));
         assert!(texts.contains(&"Discover"));
         assert!(texts.contains(&"My Library"));
         assert!(texts.contains(&"Movies"));
@@ -5195,13 +5208,13 @@ mod tests {
         }
         let wordmark_rect = text_rects
             .iter()
-            .find(|(t, _)| t == "CineVault")
-            .expect("expected CineVault wordmark text")
+            .find(|(t, _)| t == "CINEVAULT")
+            .expect("expected CINEVAULT wordmark text")
             .1;
         // 26px logo + 8px gap sits strictly to the left of the wordmark
         assert!(
             lockup_rect.left() + 26.0 + 7.0 <= wordmark_rect.left(),
-            "expected 26px logo + 8px gap to the left of CineVault: lockup={lockup_rect:?}, wordmark={wordmark_rect:?}"
+            "expected 26px logo + 8px gap to the left of CINEVAULT: lockup={lockup_rect:?}, wordmark={wordmark_rect:?}"
         );
         assert!(
             uploaded_texture,
@@ -5352,5 +5365,63 @@ mod tests {
         assert_eq!(hero_fallback.len(), 1);
         assert!(hero_fallback[0].is_hero_fallback);
         assert_eq!(hero_fallback[0].anchors[0].title, "Interstellar");
+    }
+
+    #[test]
+    fn autocomplete_preserves_completed_items_and_renders_status_badges() {
+        let (mut app, dir) = test_app("cinevault_autocomplete_completed_visible");
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let search_id = egui::Id::unique("global_search_input");
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 860.0));
+
+        let mut odyssey = sample_series("tt8800001", "The Odyssey");
+        odyssey.media_type = "movie".to_string();
+        app.handle_set_discover_status(&ctx, &odyssey, WatchStatus::Completed);
+
+        app.active_tab = ActiveTab::Discover;
+        app.search_input = "Odyssey".to_string();
+        app.autocomplete_req_id = 1;
+        let _ = app.tx.send(AppEvent::AutocompleteLoaded {
+            req_id: 1,
+            query: "Odyssey".to_string(),
+            result: Ok(vec![odyssey.clone()]),
+        });
+        app.drain_events(&ctx);
+        assert!(app.autocomplete_visible);
+        assert_eq!(app.autocomplete_items.len(), 1);
+        assert_eq!(app.autocomplete_items[0].title, "The Odyssey");
+
+        // refresh_library() must NOT prune Completed items from autocomplete_items
+        app.refresh_library();
+        assert_eq!(app.autocomplete_items.len(), 1);
+        assert!(app.autocomplete_visible);
+
+        // Popup shows the Completed status pill badge
+        let mut popup_texts = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    let (s_rect, _, _) = app.render_floating_top_bar(ui.ctx(), search_id);
+                    app.render_autocomplete_popup(ui.ctx(), s_rect);
+                },
+            );
+            popup_texts = collect_text_rects(&out.shapes)
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect();
+            out.textures_delta.clear();
+        }
+        assert!(popup_texts.iter().any(|t| t == "Completed"));
+        assert!(
+            popup_texts.iter().any(|t| t.contains("Odyssey")),
+            "expected Odyssey in popup_texts={popup_texts:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -7,7 +7,7 @@ use crate::models::{
 use crate::ui::poster_card::{
     discover_grid_layout, layout_discover_poster_card, paint_discover_poster_card_visual,
     render_status_picker_popup, DeferredDiscoverCard, PosterCardAction, StatusPickerChoice,
-    TRENDING_ROW_SPACING, TRENDING_SPACING,
+    DISCOVER_HOVER_ZOOM_SCALE, TRENDING_ROW_SPACING, TRENDING_SPACING,
 };
 use crate::ui::theme;
 use egui::{
@@ -66,13 +66,13 @@ pub fn render_discover_view(
 ) -> Option<DiscoverUiAction> {
     let mut action: Option<DiscoverUiAction> = None;
 
+    let is_searching = !state.active_query.trim().is_empty();
+
     let visible_items: Vec<&MediaItem> = state
         .items
         .iter()
-        .filter(|item| !state.library_statuses.is_completed(item))
+        .filter(|item| is_searching || !state.library_statuses.is_completed(item))
         .collect();
-
-    let is_searching = !state.active_query.trim().is_empty();
 
     if state.is_loading && visible_items.is_empty() {
         ui.add_space(TOP_BAR_CLEARANCE);
@@ -279,6 +279,7 @@ pub fn render_discover_view(
                                         let saved_priority =
                                             state.library_statuses.get_priority_for_item(item);
                                         let salt = format!("disc_{}", item.unique_key());
+                                        let card_origin = ui.cursor().min;
                                         let (card_act, deferred) = layout_discover_poster_card(
                                             ui,
                                             &salt,
@@ -296,6 +297,15 @@ pub fn render_discover_view(
                                         }
                                         if let Some(d) = deferred {
                                             deferred_cards.push(d);
+                                        } else if is_searching
+                                            && let Some(status) = saved_status
+                                        {
+                                            let card_h = (card_w * 1.5).round();
+                                            let base_rect = Rect::from_min_size(
+                                                card_origin,
+                                                vec2(card_w, card_h),
+                                            );
+                                            paint_search_status_pill(ui, base_rect, 0.0, status);
                                         }
                                     }
                                     ui.add_space(6.0);
@@ -313,6 +323,17 @@ pub fn render_discover_view(
                                         runtime,
                                         tx,
                                     );
+                                    if is_searching
+                                        && let Some(status) =
+                                            state.library_statuses.get_for_item(d.item)
+                                    {
+                                        paint_search_status_pill(
+                                            ui,
+                                            d.base_rect,
+                                            d.hover_t,
+                                            status,
+                                        );
+                                    }
                                 }
                                 ui.add_space(12.0);
                             });
@@ -332,6 +353,7 @@ pub fn render_discover_view(
                                         let saved_priority =
                                             state.library_statuses.get_priority_for_item(item);
                                         let salt = format!("disc_{}", item.unique_key());
+                                        let card_origin = ui.cursor().min;
                                         let (card_act, deferred) = layout_discover_poster_card(
                                             ui,
                                             &salt,
@@ -349,6 +371,15 @@ pub fn render_discover_view(
                                         }
                                         if let Some(d) = deferred {
                                             deferred_cards.push(d);
+                                        } else if is_searching
+                                            && let Some(status) = saved_status
+                                        {
+                                            let card_h = (card_w * 1.5).round();
+                                            let base_rect = Rect::from_min_size(
+                                                card_origin,
+                                                vec2(card_w, card_h),
+                                            );
+                                            paint_search_status_pill(ui, base_rect, 0.0, status);
                                         }
                                     }
                                 });
@@ -370,6 +401,12 @@ pub fn render_discover_view(
                                 runtime,
                                 tx,
                             );
+                            if is_searching
+                                && let Some(status) =
+                                    state.library_statuses.get_for_item(d.item)
+                            {
+                                paint_search_status_pill(ui, d.base_rect, d.hover_t, status);
+                            }
                         }
                     }
 
@@ -446,6 +483,62 @@ pub fn render_discover_view(
         });
 
     action
+}
+
+fn paint_search_status_pill(
+    ui: &egui::Ui,
+    base_rect: Rect,
+    hover_t: f32,
+    status: WatchStatus,
+) {
+    let eased = theme::ease_out_cubic(hover_t);
+    let scale = 1.0 + (DISCOVER_HOVER_ZOOM_SCALE - 1.0) * eased;
+    let draw_rect = Rect::from_center_size(base_rect.center(), base_rect.size() * scale);
+
+    let (fill_bg, border_col, text_col) = theme::status_pill_colors(status);
+    let label = status.as_str();
+    let font_size = (10.5 * scale).clamp(9.5, 12.5);
+    let pad_x = 7.0 * scale;
+    let pad_y = 3.0 * scale;
+    let inset = 8.0 * scale;
+
+    let painter = ui
+        .painter()
+        .with_clip_rect(draw_rect.intersect(ui.clip_rect()));
+    let galley = painter.layout_no_wrap(
+        label.to_string(),
+        egui::FontId::new(font_size, egui::FontFamily::Proportional),
+        text_col,
+    );
+    let pill_w = galley.size().x + pad_x * 2.0;
+    let pill_h = galley.size().y + pad_y * 2.0;
+    let pill_rect = Rect::from_min_size(
+        Pos2::new(draw_rect.right() - inset - pill_w, draw_rect.top() + inset),
+        vec2(pill_w, pill_h),
+    );
+    let rounding = CornerRadius::same((pill_h * 0.5).round() as u8);
+
+    let bg = Color32::from_rgba_unmultiplied(fill_bg.r(), fill_bg.g(), fill_bg.b(), 230);
+    let border = Color32::from_rgba_unmultiplied(
+        border_col.r(),
+        border_col.g(),
+        border_col.b(),
+        235,
+    );
+    painter.rect(
+        pill_rect,
+        rounding,
+        bg,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        pill_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::new(font_size, egui::FontFamily::Proportional),
+        text_col,
+    );
 }
 
 fn map_card_action(
@@ -4021,6 +4114,215 @@ mod tests {
             cat_act,
             Some(DiscoverUiAction::BrowseCategory(MediaCategory::WebSeries))
         ));
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn discover_hides_only_completed_and_keeps_all_other_statuses_visible() {
+        let mut completed_hero = sample_item("tt4100001", "movie", false, "Completed Hero");
+        completed_hero.genres = vec!["Sci-Fi".to_string()];
+        let mut watching_item = sample_item("tt4100002", "movie", false, "Watching Movie");
+        watching_item.genres = vec!["Sci-Fi".to_string()];
+        let mut watch_later_item = sample_item("tt4100003", "movie", false, "Watch Later Movie");
+        watch_later_item.genres = vec!["Sci-Fi".to_string()];
+        let mut on_hold_item = sample_item("tt4100004", "tv", false, "On Hold Series");
+        on_hold_item.genres = vec!["Sci-Fi".to_string()];
+        let mut dropped_item = sample_item("tt4100005", "movie", false, "Dropped Movie");
+        dropped_item.genres = vec!["Sci-Fi".to_string()];
+        let mut unsaved_item = sample_item("tt4100006", "tv", false, "Unsaved Series");
+        unsaved_item.genres = vec!["Sci-Fi".to_string()];
+
+        let items = vec![
+            completed_hero.clone(),
+            watching_item.clone(),
+            watch_later_item.clone(),
+            on_hold_item.clone(),
+            dropped_item.clone(),
+            unsaved_item.clone(),
+        ];
+
+        let mut rec_completed = sample_item("tt4100011", "movie", false, "Completed Rec");
+        rec_completed.genres = vec!["Sci-Fi".to_string()];
+        let mut rec_watching = sample_item("tt4100012", "movie", false, "Watching Rec");
+        rec_watching.genres = vec!["Sci-Fi".to_string()];
+        let mut rec_later = sample_item("tt4100013", "movie", false, "Later Rec");
+        rec_later.genres = vec!["Sci-Fi".to_string()];
+        let mut rec_hold = sample_item("tt4100014", "movie", false, "Hold Rec");
+        rec_hold.genres = vec!["Sci-Fi".to_string()];
+        let mut rec_dropped = sample_item("tt4100015", "movie", false, "Dropped Rec");
+        rec_dropped.genres = vec!["Sci-Fi".to_string()];
+        let mut rec_unsaved = sample_item("tt4100016", "movie", false, "Unsaved Rec");
+        rec_unsaved.genres = vec!["Sci-Fi".to_string()];
+
+        let shelves = vec![RecommendationShelf {
+            shelf_key: "cat:movies".to_string(),
+            category: MediaCategory::Movies,
+            anchor_keys: vec!["anchor".to_string()],
+            anchor_titles: vec!["Anchor Film".to_string()],
+            genre: Some(MediaGenre::SciFi),
+            heading: "Because You're Watching Anchor Film".to_string(),
+            items: vec![
+                rec_completed,
+                rec_watching,
+                rec_later,
+                rec_hold,
+                rec_dropped,
+                rec_unsaved,
+            ],
+        }];
+
+        let mut statuses = LibraryStatusIndex::default();
+        for id in ["tt4100001", "tt4100011"] {
+            statuses
+                .by_imdb
+                .insert(id.to_string(), WatchStatus::Completed);
+        }
+        for id in ["tt4100002", "tt4100012"] {
+            statuses
+                .by_imdb
+                .insert(id.to_string(), WatchStatus::Watching);
+        }
+        for id in ["tt4100003", "tt4100013"] {
+            statuses
+                .by_imdb
+                .insert(id.to_string(), WatchStatus::WatchLater);
+        }
+        for id in ["tt4100004", "tt4100014"] {
+            statuses
+                .by_imdb
+                .insert(id.to_string(), WatchStatus::OnHold);
+        }
+        for id in ["tt4100005", "tt4100015"] {
+            statuses
+                .by_imdb
+                .insert(id.to_string(), WatchStatus::Dropped);
+        }
+
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let cache_dir = std::env::temp_dir().join(format!(
+            "cinevault_discover_completed_only_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let mut cache = ImageCache::new(cache_dir.clone()).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut hero_index = 0usize;
+        let mut hovered_card_id: Option<String> = None;
+
+        // First render verifies Hero shows Watching Movie (first non-completed), NOT Completed Hero
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1400.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = render_discover_view(
+                        ui,
+                        DiscoverViewState {
+                            category: MediaCategory::All,
+                            selected_genre: MediaGenre::All,
+                            active_query: "",
+                            items: &items,
+                            watching_entries: &[],
+                            recommendation_shelves: &shelves,
+                            hero_index: &mut hero_index,
+                            hovered_card_id: &mut hovered_card_id,
+                            page: 1,
+                            total_pages: 1,
+                            is_loading: false,
+                            is_loading_more: false,
+                            error_message: None,
+                            library_statuses: &statuses,
+                        },
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    );
+                });
+            },
+        );
+        let texts = collect_texts(&out.shapes);
+        out.textures_delta.clear();
+
+        // Completed items are strictly hidden from Hero & Recommendation shelf
+        assert!(!texts.iter().any(|t| t == "Completed Hero"));
+        assert!(!texts.iter().any(|t| t == "Completed Rec"));
+        // Watching item IS allowed on Hero
+        assert!(texts.iter().any(|t| t == "Watching Movie"));
+
+        // Verify visible card count on Trending grid = 5 (all except Completed)
+        // and visible card count on Recommendation shelf = 5 (all except Completed)
+        let card_rects: Vec<Rect> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                Shape::Rect(rs)
+                    if rs.rect.height() > 200.0
+                        && rs.rect.width() > 140.0
+                        && rs.rect.width() < 270.0
+                        && rs.fill == Color32::from_rgb(0x16, 0x1C, 0x29) =>
+                {
+                    Some(rs.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        // 5 shelf cards + 5 trending grid cards = 10 total poster rects
+        assert_eq!(
+            card_rects.len(),
+            10,
+            "expected 5 visible rec cards + 5 visible trending cards (only Completed hidden), got {}",
+            card_rects.len()
+        );
+
+        // Search mode (`active_query` non-empty) keeps Completed items visible with status pill badges
+        let mut search_out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 1400.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = render_discover_view(
+                        ui,
+                        DiscoverViewState {
+                            category: MediaCategory::All,
+                            selected_genre: MediaGenre::All,
+                            active_query: "Hero",
+                            items: &items,
+                            watching_entries: &[],
+                            recommendation_shelves: &shelves,
+                            hero_index: &mut hero_index,
+                            hovered_card_id: &mut hovered_card_id,
+                            page: 1,
+                            total_pages: 1,
+                            is_loading: false,
+                            is_loading_more: false,
+                            error_message: None,
+                            library_statuses: &statuses,
+                        },
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    );
+                });
+            },
+        );
+        let search_texts = collect_texts(&search_out.shapes);
+        search_out.textures_delta.clear();
+        assert!(search_texts.iter().any(|t| t.contains("Search: \"Hero\"")));
+        assert!(search_texts.iter().any(|t| t == "Completed"));
+        assert!(search_texts.iter().any(|t| t == "Watching"));
+        assert!(search_texts.iter().any(|t| t == "Watch Later"));
+        assert!(search_texts.iter().any(|t| t == "On Hold"));
+        assert!(search_texts.iter().any(|t| t == "Dropped"));
+        assert!(!search_texts
+            .iter()
+            .any(|t| t == "Because You're Watching Anchor Film"));
 
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
