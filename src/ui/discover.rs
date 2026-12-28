@@ -1625,8 +1625,8 @@ fn render_continue_watching_row(
                 ui.spacing_mut().item_spacing = vec2(14.0, 0.0);
 
                 for &entry in entries {
-                    let card_w = 264.0;
-                    let card_h = 78.0;
+                    let card_w = 272.0;
+                    let card_h = 84.0;
                     let (card_rect, card_resp) =
                         ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
 
@@ -1650,63 +1650,73 @@ fn render_continue_watching_row(
                         StrokeKind::Inside,
                     );
 
-                    // Left Thumbnail (74x54, radius 8) inside 12px card padding
+                    // Left Thumbnail (44x66 2:3 portrait, radius 7) inside 10px left padding
+                    let thumb_size = vec2(44.0, 66.0);
                     let thumb_rect = Rect::from_min_size(
-                        Pos2::new(card_rect.left() + 12.0, card_rect.center().y - 27.0),
-                        vec2(74.0, 54.0),
+                        Pos2::new(
+                            card_rect.left() + 10.0,
+                            card_rect.center().y - thumb_size.y * 0.5,
+                        ),
+                        thumb_size,
                     );
-                    let art_path = if !entry.backdrop_path.trim().is_empty() {
-                        entry.backdrop_path.as_str()
-                    } else {
+                    let art_path = if !entry.poster_path.trim().is_empty() {
                         entry.poster_path.as_str()
+                    } else {
+                        entry.backdrop_path.as_str()
                     };
                     let thumb_tid = image_cache
-                        .get_cached("w342", art_path)
-                        .or_else(|| {
-                            image_cache.get_or_request(
-                                ui.ctx(),
-                                "w185",
-                                art_path,
-                                runtime,
-                                tx,
-                            )
-                        });
+                        .get_or_request(ui.ctx(), "w342", art_path, runtime, tx)
+                        .or_else(|| image_cache.get_cached("w185", art_path));
                     if let Some(tid) = thumb_tid {
+                        let uv = crate::ui::details_modal::cover_uv_rect(
+                            ui.ctx(),
+                            tid,
+                            thumb_rect,
+                        );
                         egui::Image::new((tid, thumb_rect.size()))
-                            .corner_radius(CornerRadius::same(8))
+                            .uv(uv)
+                            .corner_radius(CornerRadius::same(7))
                             .paint_at(ui, thumb_rect);
                     } else {
                         ui.painter().rect_filled(
                             thumb_rect,
-                            CornerRadius::same(8),
+                            CornerRadius::same(7),
                             Color32::from_rgb(0x21, 0x28, 0x36),
                         );
                     }
+                    ui.painter().rect_stroke(
+                        thumb_rect,
+                        CornerRadius::same(7),
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+                        StrokeKind::Inside,
+                    );
 
-                    // Right Circular +1 Ep Button (40x40 circle) for episodic titles
-                    let mut plus_clicked = false;
-                    let right_reserve = if entry.is_episodic() { 58.0 } else { 12.0 };
+                    // Right Circular Action Button (40x40 circle): +1 Ep for episodic, ✓ Completed for Movies
+                    let mut action_btn_clicked = false;
+                    let action_btn_hovered;
+                    let right_reserve = 60.0;
+                    let btn_rect = Rect::from_min_size(
+                        Pos2::new(card_rect.right() - 52.0, card_rect.center().y - 20.0),
+                        vec2(40.0, 40.0),
+                    );
+                    let mut btn_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(btn_rect)
+                            .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+                    );
                     if entry.is_episodic() {
                         let at_cap = entry.total_episodes > 0
                             && entry.current_episode >= entry.total_episodes;
-                        let btn_rect = Rect::from_min_size(
-                            Pos2::new(card_rect.right() - 52.0, card_rect.center().y - 20.0),
-                            vec2(40.0, 40.0),
-                        );
-                        let mut btn_ui = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(btn_rect)
-                                .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
-                        );
                         let btn_resp = btn_ui.allocate_rect(btn_rect, Sense::click());
+                        action_btn_hovered = btn_resp.hovered();
                         let circle_fill = if at_cap {
                             Color32::from_rgb(0x1E, 0x24, 0x30)
-                        } else if btn_resp.hovered() {
+                        } else if action_btn_hovered {
                             Color32::from_rgb(0x35, 0x3F, 0x54)
                         } else {
                             Color32::from_rgb(0x26, 0x2D, 0x3B)
                         };
-                        let circle_stroke = if !at_cap && btn_resp.hovered() {
+                        let circle_stroke = if !at_cap && action_btn_hovered {
                             theme::GOLD_BORDER_SUBTLE
                         } else {
                             Color32::from_rgb(0x38, 0x42, 0x54)
@@ -1729,42 +1739,75 @@ fn render_continue_watching_row(
                             },
                         );
 
-                        if !at_cap && btn_resp.hovered() {
+                        if !at_cap && action_btn_hovered {
                             btn_ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         }
                         if !at_cap && btn_resp.clicked() {
-                            plus_clicked = true;
+                            action_btn_clicked = true;
                             action = Some(DiscoverUiAction::IncrementEpisode {
                                 imdb_id: entry.imdb_id.clone(),
                                 tmdb_id: entry.tmdb_id,
                                 media_type: entry.media_type.clone(),
                             });
                         }
+                    } else {
+                        let btn_resp = btn_ui
+                            .allocate_rect(btn_rect, Sense::click())
+                            .on_hover_text("Mark as Completed");
+                        action_btn_hovered = btn_resp.hovered();
+                        let completed_accent = WatchStatus::Completed.dot_color();
+                        let (circle_fill, circle_stroke, icon_color) = if action_btn_hovered {
+                            (
+                                Color32::from_rgb(0x16, 0x2E, 0x3F),
+                                completed_accent,
+                                completed_accent,
+                            )
+                        } else {
+                            (
+                                Color32::from_rgb(0x26, 0x2D, 0x3B),
+                                Color32::from_rgb(0x38, 0x42, 0x54),
+                                Color32::from_rgb(0xE2, 0xE8, 0xF0),
+                            )
+                        };
+                        btn_ui.painter().circle(
+                            btn_rect.center(),
+                            20.0,
+                            circle_fill,
+                            Stroke::new(1.0, circle_stroke),
+                        );
+                        let c = btn_rect.center();
+                        let check_stroke = Stroke::new(2.0, icon_color);
+                        btn_ui.painter().line_segment(
+                            [Pos2::new(c.x - 6.0, c.y + 0.5), Pos2::new(c.x - 1.5, c.y + 5.0)],
+                            check_stroke,
+                        );
+                        btn_ui.painter().line_segment(
+                            [Pos2::new(c.x - 1.5, c.y + 5.0), Pos2::new(c.x + 6.5, c.y - 4.5)],
+                            check_stroke,
+                        );
+                        if action_btn_hovered {
+                            btn_ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if btn_resp.clicked() {
+                            action_btn_clicked = true;
+                            action = Some(DiscoverUiAction::SetStatus(
+                                entry.to_media_item(),
+                                WatchStatus::Completed,
+                            ));
+                        }
                     }
 
                     // Middle Column
                     let info_rect = Rect::from_min_max(
-                        Pos2::new(thumb_rect.right() + 10.0, card_rect.top() + 10.0),
+                        Pos2::new(thumb_rect.right() + 12.0, card_rect.top() + 10.0),
                         Pos2::new(card_rect.right() - right_reserve, card_rect.bottom() - 10.0),
                     );
                     let mut info_ui = ui.new_child(
                         egui::UiBuilder::new()
                             .max_rect(info_rect)
-                            .layout(Layout::top_down(Align::LEFT)),
+                            .layout(Layout::left_to_right(Align::Center)),
                     );
                     info_ui.set_clip_rect(info_rect.intersect(ui.clip_rect()));
-                    info_ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
-
-                    info_ui.add(
-                        egui::Label::new(
-                            RichText::new(&entry.title)
-                                .size(13.5)
-                                .strong()
-                                .color(theme::TEXT_PRIMARY),
-                        )
-                        .truncate()
-                        .selectable(false),
-                    );
 
                     let frac_opt = if entry.is_episodic() && entry.total_episodes > 0 {
                         Some(
@@ -1779,9 +1822,27 @@ fn render_continue_watching_row(
                         None
                     };
 
-                    // Subtitle row (+ percentage right-aligned above progress bar edge)
-                    info_ui.horizontal(|ui| {
-                        ui.set_width(info_rect.width());
+                    info_ui.vertical(|info_ui| {
+                        info_ui.set_width(info_rect.width());
+                        info_ui.set_max_width(info_rect.width());
+                        info_ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+
+                        info_ui.add(
+                            egui::Label::new(
+                                RichText::new(&entry.title)
+                                    .size(13.5)
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            )
+                            .truncate()
+                            .selectable(false),
+                        );
+
+                        // Subtitle row (+ percentage right-aligned above progress bar edge)
+                        let (sub_row_rect, _) = info_ui.allocate_exact_size(
+                            vec2(info_rect.width(), 16.0),
+                            Sense::hover(),
+                        );
                         let sub_text = if entry.is_episodic() {
                             format!(
                                 "S{} • Ep {}",
@@ -1791,74 +1852,75 @@ fn render_continue_watching_row(
                         } else {
                             entry.badge_category().label().to_string()
                         };
-                        ui.label(
-                            RichText::new(sub_text)
-                                .size(11.5)
-                                .color(theme::TEXT_MUTED),
+                        info_ui.painter().text(
+                            Pos2::new(sub_row_rect.left(), sub_row_rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            sub_text,
+                            egui::FontId::new(11.5, egui::FontFamily::Proportional),
+                            theme::TEXT_MUTED,
                         );
-
                         if entry.paused_at_seconds <= 0
                             && entry.is_episodic()
                             && entry.total_episodes > 0
                             && let Some(frac) = frac_opt
                         {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(format!("{:.0}%", frac * 100.0))
-                                        .size(11.0)
-                                        .color(theme::TEXT_MUTED),
+                            info_ui.painter().text(
+                                Pos2::new(sub_row_rect.right(), sub_row_rect.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                format!("{:.0}%", frac * 100.0),
+                                egui::FontId::new(11.0, egui::FontFamily::Proportional),
+                                theme::TEXT_MUTED,
+                            );
+                        }
+
+                        info_ui.add_space(3.0);
+
+                        // Bottom Progress Indicator
+                        if entry.paused_at_seconds > 0 {
+                            let paused_text =
+                                format!("⏱ Paused {}", format_timestamp(entry.paused_at_seconds));
+                            egui::Frame::new()
+                                .fill(theme::PAUSED_BG)
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(8, 2))
+                                .show(info_ui, |ui| {
+                                    ui.label(
+                                        RichText::new(paused_text)
+                                            .size(11.0)
+                                            .color(theme::PAUSED_BLUE),
+                                    );
+                                });
+                        } else if let Some(frac) = frac_opt {
+                            let bar_w = info_rect.width().max(48.0);
+                            let (bar_rect, _) =
+                                info_ui.allocate_exact_size(vec2(bar_w, 4.0), Sense::hover());
+                            info_ui.painter().rect_filled(
+                                bar_rect,
+                                CornerRadius::same(2),
+                                Color32::from_rgb(0x2B, 0x34, 0x45),
+                            );
+                            let fill_w =
+                                (bar_rect.width() * frac).max(if frac > 0.0 { 4.0 } else { 0.0 });
+                            if fill_w > 0.0 {
+                                info_ui.painter().rect_filled(
+                                    Rect::from_min_size(bar_rect.min, vec2(fill_w, 4.0)),
+                                    CornerRadius::same(2),
+                                    theme::INDIGO_PROGRESS,
                                 );
-                            });
+                            }
+                        } else {
+                            info_ui.label(
+                                RichText::new("Watching")
+                                    .size(11.0)
+                                    .color(theme::TEXT_MUTED),
+                            );
                         }
                     });
 
-                    info_ui.add_space(3.0);
-
-                    // Bottom Progress Indicator
-                    if entry.paused_at_seconds > 0 {
-                        let paused_text =
-                            format!("⏱ Paused {}", format_timestamp(entry.paused_at_seconds));
-                        egui::Frame::new()
-                            .fill(theme::PAUSED_BG)
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::symmetric(8, 2))
-                            .show(&mut info_ui, |ui| {
-                                ui.label(
-                                    RichText::new(paused_text)
-                                        .size(11.0)
-                                        .color(theme::PAUSED_BLUE),
-                                );
-                            });
-                    } else if let Some(frac) = frac_opt {
-                        let bar_w = info_rect.width().max(48.0);
-                        let (bar_rect, _) =
-                            info_ui.allocate_exact_size(vec2(bar_w, 4.0), Sense::hover());
-                        info_ui.painter().rect_filled(
-                            bar_rect,
-                            CornerRadius::same(2),
-                            Color32::from_rgb(0x2B, 0x34, 0x45),
-                        );
-                        let fill_w =
-                            (bar_rect.width() * frac).max(if frac > 0.0 { 4.0 } else { 0.0 });
-                        if fill_w > 0.0 {
-                            info_ui.painter().rect_filled(
-                                Rect::from_min_size(bar_rect.min, vec2(fill_w, 4.0)),
-                                CornerRadius::same(2),
-                                theme::INDIGO_PROGRESS,
-                            );
-                        }
-                    } else {
-                        info_ui.label(
-                            RichText::new("Watching")
-                                .size(11.0)
-                                .color(theme::TEXT_MUTED),
-                        );
-                    }
-
-                    if card_resp.hovered() && !plus_clicked {
+                    if card_resp.hovered() && !action_btn_clicked && !action_btn_hovered {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
-                    if card_resp.clicked() && !plus_clicked {
+                    if card_resp.clicked() && !action_btn_clicked && !action_btn_hovered {
                         crate::ui::details_modal::record_details_origin_rect(
                             ui.ctx(),
                             card_resp.rect,
@@ -4413,6 +4475,289 @@ mod tests {
         assert!(!search_texts
             .iter()
             .any(|t| t == "Because You're Watching Anchor Film"));
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn continue_watching_cards_use_portrait_poster_uvs_and_clean_bounds() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let cache_dir = std::env::temp_dir().join(format!(
+            "cinevault_cw_portrait_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let mut cache = ImageCache::new(cache_dir.clone()).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = mpsc::channel();
+
+        let mut series = sample_item(
+            "tt7770001",
+            "tv",
+            true,
+            "My Instant Death Ability Is Overpowered and Very Long Title",
+        );
+        series.total_episodes = 12;
+        let mut entry = series.to_library_entry(WatchStatus::Watching);
+        entry.current_season = 1;
+        entry.current_episode = 4;
+
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 400.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = render_continue_watching_row(ui, &[&entry], &mut cache, &rt, &tx);
+                });
+            },
+        );
+        let shapes = std::mem::take(&mut out.shapes);
+        out.textures_delta.clear();
+
+        fn walk_shapes(
+            shape: &Shape,
+            card_rects: &mut Vec<Rect>,
+            thumb_rects: &mut Vec<Rect>,
+            text_rects: &mut Vec<(String, Rect)>,
+            plus_ep_rect: &mut Option<Rect>,
+        ) {
+            match shape {
+                Shape::Vec(children) => {
+                    for ch in children {
+                        walk_shapes(ch, card_rects, thumb_rects, text_rects, plus_ep_rect);
+                    }
+                }
+                Shape::Rect(rs) => {
+                    let sz = rs.rect.size();
+                    if (sz.x - 272.0).abs() < 1.0 && (sz.y - 84.0).abs() < 1.0 {
+                        card_rects.push(rs.rect);
+                    } else if (sz.x - 44.0).abs() < 1.0 && (sz.y - 66.0).abs() < 1.0 {
+                        thumb_rects.push(rs.rect);
+                    }
+                }
+                Shape::Text(ts) if !ts.galley.text().is_empty() => {
+                    let r = Rect::from_min_size(ts.pos, ts.galley.size());
+                    if ts.galley.text() == "+1 Ep" {
+                        *plus_ep_rect = Some(Rect::from_center_size(r.center(), vec2(40.0, 40.0)));
+                    } else if ts.galley.text() != "Continue Watching" {
+                        text_rects.push((ts.galley.text().to_string(), r));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut card_rects = Vec::new();
+        let mut thumb_rects = Vec::new();
+        let mut text_rects = Vec::new();
+        let mut plus_ep_rect = None;
+        for cs in &shapes {
+            walk_shapes(
+                &cs.shape,
+                &mut card_rects,
+                &mut thumb_rects,
+                &mut text_rects,
+                &mut plus_ep_rect,
+            );
+        }
+
+        assert!(!card_rects.is_empty());
+        assert!(!thumb_rects.is_empty());
+        let card_rect = card_rects[0];
+        let thumb_rect = thumb_rects[0];
+        let plus_rect = plus_ep_rect.expect("missing +1 Ep button");
+
+        assert!(
+            ((thumb_rect.width() / thumb_rect.height()) - (2.0 / 3.0)).abs() < 0.02,
+            "expected 2:3 portrait thumbnail, got {:?}",
+            thumb_rect.size()
+        );
+        assert!(card_rect.contains_rect(thumb_rect));
+        let top_pad = thumb_rect.top() - card_rect.top();
+        let bot_pad = card_rect.bottom() - thumb_rect.bottom();
+        assert!((top_pad - bot_pad).abs() < 1.0);
+
+        for (txt, r) in &text_rects {
+            assert!(
+                r.left() >= thumb_rect.right() + 10.0,
+                "text '{txt}' overlaps thumbnail: {r:?} vs {thumb_rect:?}"
+            );
+            assert!(
+                r.right() <= plus_rect.left() + 1.0,
+                "text '{txt}' overlaps +1 Ep button: {r:?} vs {plus_rect:?}"
+            );
+            assert!(
+                r.top() >= card_rect.top() && r.bottom() <= card_rect.bottom(),
+                "text '{txt}' outside card vertically: {r:?} vs {card_rect:?}"
+            );
+        }
+
+        // Verify cover_uv_rect behavior for 2:3 portrait vs 16:9 landscape textures
+        let portrait_tex = ctx.load_texture(
+            "cw_test_portrait",
+            egui::ColorImage::filled([200, 300], Color32::WHITE),
+            egui::TextureOptions::LINEAR,
+        );
+        let uv_portrait =
+            crate::ui::details_modal::cover_uv_rect(&ctx, portrait_tex.id(), thumb_rect);
+        assert!((uv_portrait.width() - 1.0).abs() < 0.01);
+        assert!((uv_portrait.height() - 1.0).abs() < 0.01);
+
+        let landscape_tex = ctx.load_texture(
+            "cw_test_landscape",
+            egui::ColorImage::filled([160, 90], Color32::WHITE),
+            egui::TextureOptions::LINEAR,
+        );
+        let uv_landscape =
+            crate::ui::details_modal::cover_uv_rect(&ctx, landscape_tex.id(), thumb_rect);
+        assert!(uv_landscape.width() < 0.99);
+        assert!((uv_landscape.height() - 1.0).abs() < 0.01);
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn continue_watching_movie_renders_completed_check_button_and_series_keeps_plus_one_ep() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let cache_dir = std::env::temp_dir().join(format!(
+            "cinevault_cw_movie_complete_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let mut cache = ImageCache::new(cache_dir.clone()).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = mpsc::channel();
+
+        let movie = sample_item("tt8880001", "movie", false, "Dune: Part Two");
+        let movie_entry = movie.to_library_entry(WatchStatus::Watching);
+
+        let mut series = sample_item("tt8880002", "tv", false, "The Mentalist");
+        series.total_episodes = 23;
+        let mut series_entry = series.to_library_entry(WatchStatus::Watching);
+        series_entry.current_season = 1;
+        series_entry.current_episode = 4;
+
+        let mut render = |events: Vec<egui::Event>| {
+            let mut act = None;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 400.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        act = render_continue_watching_row(
+                            ui,
+                            &[&movie_entry, &series_entry],
+                            &mut cache,
+                            &rt,
+                            &tx,
+                        );
+                    });
+                },
+            );
+            let shapes = std::mem::take(&mut out.shapes);
+            out.textures_delta.clear();
+            (shapes, act)
+        };
+
+        let (shapes, _) = render(vec![]);
+
+        fn collect_cards_and_texts(
+            shape: &Shape,
+            card_rects: &mut Vec<Rect>,
+            plus_ep_rects: &mut Vec<Rect>,
+        ) {
+            match shape {
+                Shape::Vec(children) => {
+                    for ch in children {
+                        collect_cards_and_texts(ch, card_rects, plus_ep_rects);
+                    }
+                }
+                Shape::Rect(rs) => {
+                    let sz = rs.rect.size();
+                    if (sz.x - 272.0).abs() < 1.0 && (sz.y - 84.0).abs() < 1.0 {
+                        card_rects.push(rs.rect);
+                    }
+                }
+                Shape::Text(ts) if ts.galley.text() == "+1 Ep" => {
+                    let r = Rect::from_min_size(ts.pos, ts.galley.size());
+                    plus_ep_rects.push(Rect::from_center_size(r.center(), vec2(40.0, 40.0)));
+                }
+                _ => {}
+            }
+        }
+
+        let mut card_rects = Vec::new();
+        let mut plus_ep_rects = Vec::new();
+        for cs in &shapes {
+            collect_cards_and_texts(&cs.shape, &mut card_rects, &mut plus_ep_rects);
+        }
+        assert!(card_rects.len() >= 2);
+        let movie_card = card_rects[0];
+        let series_card = card_rects[1];
+
+        // Only the series card renders "+1 Ep"; the movie card does not
+        assert_eq!(plus_ep_rects.len(), 1);
+        assert!(series_card.contains_rect(plus_ep_rects[0]));
+        assert!(!movie_card.contains_rect(plus_ep_rects[0]));
+
+        let movie_btn_center = Pos2::new(movie_card.right() - 32.0, movie_card.center().y);
+        render(vec![egui::Event::PointerMoved(movie_btn_center)]);
+        render(vec![
+            egui::Event::PointerMoved(movie_btn_center),
+            egui::Event::PointerButton {
+                pos: movie_btn_center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let (_, movie_act) = render(vec![
+            egui::Event::PointerMoved(movie_btn_center),
+            egui::Event::PointerButton {
+                pos: movie_btn_center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        assert!(matches!(
+            movie_act,
+            Some(DiscoverUiAction::SetStatus(ref it, WatchStatus::Completed))
+                if it.imdb_id == "tt8880001"
+        ));
+
+        let series_btn_center = Pos2::new(series_card.right() - 32.0, series_card.center().y);
+        render(vec![egui::Event::PointerMoved(series_btn_center)]);
+        render(vec![
+            egui::Event::PointerMoved(series_btn_center),
+            egui::Event::PointerButton {
+                pos: series_btn_center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let (_, series_act) = render(vec![
+            egui::Event::PointerMoved(series_btn_center),
+            egui::Event::PointerButton {
+                pos: series_btn_center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        assert!(matches!(
+            series_act,
+            Some(DiscoverUiAction::IncrementEpisode { ref imdb_id, .. })
+                if imdb_id == "tt8880002"
+        ));
 
         let _ = std::fs::remove_dir_all(&cache_dir);
     }

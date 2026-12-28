@@ -4004,10 +4004,16 @@ impl eframe::App for CineVaultApp {
                                 if let Err(e) = open::that(&url) {
                                     self.set_toast(format!("Failed to open browser: {e}"), true);
                                 } else if let Some(site_name) = label {
-                                    self.set_toast(
-                                        format!("Opened {site_name} in browser"),
-                                        false,
-                                    );
+                                    let msg = if site_name == "Cinejoy" {
+                                        if url.starts_with("https://cinejoy.pk/watch/") {
+                                            "Opened Cinejoy direct play page".to_string()
+                                        } else {
+                                            "Opened Cinejoy home (TMDB ID unavailable)".to_string()
+                                        }
+                                    } else {
+                                        format!("Opened {site_name} in browser")
+                                    };
+                                    self.set_toast(msg, false);
                                 }
                             }
                             DetailsViewAction::TrailerFallback { url, message } => {

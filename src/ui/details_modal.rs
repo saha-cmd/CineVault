@@ -27,10 +27,23 @@ const ANIME_WATCH_LINKS: [(&str, &str); 2] = [
     ("AniWatch", "https://aniwatchtv.ro/#"),
 ];
 const MEDIA_WATCH_LINKS: [(&str, &str); 3] = [
-    ("Net11", "https://net11.cc/home"),
-    ("Vidbox", "https://vidbox.cx/"),
     ("Cinejoy", "https://cinejoy.pk/"),
+    ("Net11", "https://net11.cc/home"),
+    ("Vidbox", "https://vidbox.cx/browse"),
 ];
+
+pub fn build_cinejoy_watch_url(item: &MediaItem, current_season: i32, current_episode: i32) -> String {
+    if item.tmdb_id <= 0 {
+        return "https://cinejoy.pk/".to_string();
+    }
+    if item.is_episodic() {
+        let season = current_season.max(1);
+        let episode = current_episode.max(1);
+        format!("https://cinejoy.pk/watch/tv/{}/{}/{}", item.tmdb_id, season, episode)
+    } else {
+        format!("https://cinejoy.pk/watch/movie/{}", item.tmdb_id)
+    }
+}
 
 fn watch_links_for_category(is_anime: bool) -> &'static [(&'static str, &'static str)] {
     if is_anime {
@@ -245,7 +258,11 @@ impl DetailsViewState {
 
     pub fn apply_loaded_details(&mut self, full: MediaItem, is_final: bool) {
         let prev_overview_empty = self.item.overview.trim().is_empty();
+        let prev_tmdb_id = self.item.tmdb_id;
         self.item = full;
+        if self.item.tmdb_id <= 0 && prev_tmdb_id > 0 {
+            self.item.tmdb_id = prev_tmdb_id;
+        }
         self.is_loading_details = !is_final;
         self.details_error = None;
         let (clamped_s, clamped_ep) = clamp_season_and_episode(
@@ -490,6 +507,11 @@ pub fn render_details_view(
                     break;
                 }
                 TrailerIpcEvent::OpenYoutube => {
+                    if state.trailer_fullscreen {
+                        state.trailer_fullscreen = false;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                        ctx.request_repaint();
+                    }
                     if let Some(ref video_id) = state.active_trailer_video_id {
                         let external_url = state
                             .item
@@ -888,6 +910,15 @@ pub fn render_details_view(
                     }
                 }
             }
+        }
+    }
+
+    if state.trailer_fullscreen
+        && !ctx.text_edit_focused()
+        && ctx.input(|i| i.key_pressed(Key::Space))
+    {
+        if let Some(ref player) = state.trailer_player {
+            player.toggle_play();
         }
     }
 
@@ -1717,11 +1748,9 @@ fn draw_where_to_watch_card(
                     .color(Color32::from_rgb(0x94, 0xA3, 0xB8)),
             );
             ui.add_space(12.0);
-            if let Some((site_name, url)) =
-                draw_quick_watch_tiles(ui, state.item.is_anime, inner_w)
-            {
+            if let Some((site_name, url)) = draw_quick_watch_tiles(ui, state, inner_w) {
                 action = Some(DetailsViewAction::OpenUrl {
-                    url: url.to_string(),
+                    url,
                     label: Some(site_name),
                 });
             }
@@ -1810,24 +1839,33 @@ fn draw_where_to_watch_card(
 
 fn draw_quick_watch_tiles(
     ui: &mut egui::Ui,
-    is_anime: bool,
+    state: &DetailsViewState,
     available_w: f32,
-) -> Option<(&'static str, &'static str)> {
+) -> Option<(&'static str, String)> {
     const TILE_W: f32 = 172.0;
     const TILE_H: f32 = 116.0;
     const GAP_X: f32 = 16.0;
     const GAP_Y: f32 = 12.0;
 
-    let links = watch_links_for_category(is_anime);
+    let links = watch_links_for_category(state.item.is_anime);
     let cols = (((available_w + GAP_X) / (TILE_W + GAP_X)).floor() as usize).max(1);
-    let mut clicked: Option<(&'static str, &'static str)> = None;
+    let mut clicked: Option<(&'static str, String)> = None;
 
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing = vec2(GAP_X, GAP_Y);
         for row in links.chunks(cols) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = vec2(GAP_X, GAP_Y);
-                for &(name, url) in row.iter() {
+                for &(name, base_url) in row.iter() {
+                let resolved_url = if name == "Cinejoy" {
+                    build_cinejoy_watch_url(
+                        &state.item,
+                        state.current_season,
+                        state.current_episode,
+                    )
+                } else {
+                    base_url.to_string()
+                };
                 ui.vertical(|ui| {
                     ui.set_width(TILE_W);
                     ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
@@ -2100,9 +2138,9 @@ fn draw_quick_watch_tiles(
 
                     let tile_resp = tile_resp
                         .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(url);
+                        .on_hover_text(&resolved_url);
                     if tile_resp.clicked() {
-                        clicked = Some((name, url));
+                        clicked = Some((name, resolved_url));
                     }
 
                     // Centered caption underneath tile
@@ -3892,6 +3930,36 @@ mod tests {
     }
 
     #[test]
+    fn build_cinejoy_watch_url_handles_movie_tv_episode_and_fallback() {
+        let mut movie = sample_details_state().item;
+        movie.media_type = "movie".to_string();
+        movie.tmdb_id = 550;
+        assert_eq!(
+            build_cinejoy_watch_url(&movie, 1, 1),
+            "https://cinejoy.pk/watch/movie/550"
+        );
+
+        let mut series = movie.clone();
+        series.media_type = "tv".to_string();
+        series.tmdb_id = 259909;
+        assert_eq!(
+            build_cinejoy_watch_url(&series, 2, 10),
+            "https://cinejoy.pk/watch/tv/259909/2/10"
+        );
+        assert_eq!(
+            build_cinejoy_watch_url(&series, 0, 0),
+            "https://cinejoy.pk/watch/tv/259909/1/1"
+        );
+
+        let mut missing = movie;
+        missing.tmdb_id = 0;
+        assert_eq!(
+            build_cinejoy_watch_url(&missing, 1, 1),
+            "https://cinejoy.pk/"
+        );
+    }
+
+    #[test]
     fn quick_watch_tiles_and_five_star_rating_interactions() {
         let ctx = egui::Context::default();
         theme::apply_theme(&ctx);
@@ -3932,6 +4000,31 @@ mod tests {
         assert!(texts.iter().any(|(t, _)| t == "Net11"));
         assert!(texts.iter().any(|(t, _)| t == "Vidbox"));
         assert!(texts.iter().any(|(t, _)| t == "Cinejoy"));
+        let cinejoy_x = texts
+            .iter()
+            .find(|(t, _)| t == "Cinejoy")
+            .expect("missing Cinejoy caption")
+            .1
+            .center()
+            .x;
+        let net11_x = texts
+            .iter()
+            .find(|(t, _)| t == "Net11")
+            .expect("missing Net11 caption")
+            .1
+            .center()
+            .x;
+        let vidbox_x = texts
+            .iter()
+            .find(|(t, _)| t == "Vidbox")
+            .expect("missing Vidbox caption")
+            .1
+            .center()
+            .x;
+        assert!(
+            cinejoy_x < net11_x && net11_x < vidbox_x,
+            "expected Cinejoy ({cinejoy_x}) < Net11 ({net11_x}) < Vidbox ({vidbox_x})"
+        );
         assert!(texts.iter().any(|(t, _)| t == "Cine"));
         assert!(texts.iter().any(|(t, _)| t == "joy"));
         assert!(texts.iter().any(|(t, _)| t == "Netflix"));
@@ -3942,7 +4035,7 @@ mod tests {
         assert!(!texts.iter().any(|(t, _)| t == "Anikoto"));
         assert!(!texts.iter().any(|(t, _)| t == "AniWatch"));
 
-        // Click Cinejoy tile -> emits OpenUrl for https://cinejoy.pk/
+        // Click Cinejoy tile -> emits OpenUrl for https://cinejoy.pk/watch/movie/999 (tmdb_id == 999)
         let cinejoy_pos = texts
             .iter()
             .find(|(t, _)| t == "Cine")
@@ -3991,7 +4084,7 @@ mod tests {
             Some(DetailsViewAction::OpenUrl {
                 ref url,
                 label: Some("Cinejoy")
-            }) if url == "https://cinejoy.pk/"
+            }) if url == "https://cinejoy.pk/watch/movie/999"
         ));
 
         // Click 4th star -> personal_rating becomes 8; click 4th star again -> resets to 0

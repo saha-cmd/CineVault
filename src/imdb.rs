@@ -1262,6 +1262,67 @@ pub fn parse_wikidata_entity_sitelink_and_desc(
     (sitelink_title, en_desc)
 }
 
+fn parse_wikidata_claim_i64(claims: &serde_json::Map<String, Value>, prop: &str) -> Option<i64> {
+    let arr = claims.get(prop)?.as_array()?;
+    for claim in arr {
+        let Some(dv) = claim
+            .get("mainsnak")
+            .and_then(|m| m.get("datavalue"))
+            .and_then(|d| d.get("value"))
+        else {
+            continue;
+        };
+        let parsed = match dv {
+            Value::String(s) => s.trim().parse::<i64>().ok(),
+            Value::Number(n) => n.as_i64(),
+            _ => None,
+        };
+        if let Some(id) = parsed.filter(|&v| v > 0) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// Parses Wikidata `P4983` (TMDB TV series ID) and `P4947` (TMDB movie ID) claims.
+/// Checks the property matching `is_series` first, then falls back to the other property if only one exists.
+pub fn parse_wikidata_tmdb_id(val: &Value, qid: &str, is_series: bool) -> Option<i64> {
+    let claims = val
+        .get("entities")
+        .and_then(|e| e.get(qid))
+        .and_then(|q| q.get("claims"))
+        .and_then(Value::as_object)?;
+    let (primary, fallback) = if is_series {
+        ("P4983", "P4947")
+    } else {
+        ("P4947", "P4983")
+    };
+    parse_wikidata_claim_i64(claims, primary).or_else(|| parse_wikidata_claim_i64(claims, fallback))
+}
+
+/// Keyless Wikidata `P4947` (TMDB movie ID) / `P4983` (TMDB TV series ID) lookup via `haswbstatement:P345={imdb_id}`.
+pub async fn fetch_wikidata_tmdb_id(
+    client: &reqwest::Client,
+    imdb_id: &str,
+    is_series: bool,
+) -> Option<i64> {
+    let clean_imdb = imdb_id.trim();
+    if !clean_imdb.starts_with("tt") {
+        return None;
+    }
+    let stmt_query = encode_uri_component(&format!("haswbstatement:P345={clean_imdb}"));
+    let search_url = format!(
+        "https://www.wikidata.org/w/api.php?action=query&list=search&srsearch={stmt_query}&format=json"
+    );
+    let search_val = send_keyless_json_get(client, &search_url).await?;
+    let qid = parse_wikidata_qid(&search_val)?;
+    let entity_url = format!(
+        "https://www.wikidata.org/w/api.php?action=wbgetentities&ids={qid}&props=claims|sitelinks|descriptions&sitefilter=enwiki&format=json"
+    );
+    let entity_val = send_keyless_json_get(client, &entity_url).await?;
+    parse_wikidata_tmdb_id(&entity_val, &qid, is_series)
+}
+
 /// Parses Wikidata `P2047` (duration) claim into whole commercial-free minutes.
 pub fn parse_wikidata_episode_runtime_minutes(val: &Value, qid: &str) -> Option<i32> {
     let claims = val
@@ -1396,19 +1457,21 @@ async fn send_keyless_json_get(client: &reqwest::Client, url: &str) -> Option<Va
 }
 
 /// Universal keyless Wikidata (`P345` IMDb ID) + Wikipedia Summary API resolver for Movies, Web Series, and Anime.
-pub async fn fetch_wikipedia_synopsis(
+/// Reuses the single `wbgetentities` call to extract both the Wikipedia sitelink/description and TMDB ID (`P4947`/`P4983`).
+pub async fn fetch_wikipedia_synopsis_and_tmdb_id(
     client: &reqwest::Client,
     imdb_id: &str,
     title: &str,
     year: &str,
     is_series: bool,
     is_anime: bool,
-) -> Option<String> {
+) -> (Option<String>, Option<i64>) {
     let clean_imdb = imdb_id.trim();
     let mut enwiki_title: Option<String> = None;
     let mut wikidata_desc: Option<String> = None;
+    let mut wikidata_tmdb_id: Option<i64> = None;
 
-    // Step A: Exact IMDb ID (P345) -> Wikidata entity -> enwiki sitelink
+    // Step A: Exact IMDb ID (P345) -> Wikidata entity -> claims + enwiki sitelink
     if clean_imdb.starts_with("tt") {
         let stmt_query = encode_uri_component(&format!("haswbstatement:P345={clean_imdb}"));
         let search_url = format!(
@@ -1417,12 +1480,13 @@ pub async fn fetch_wikipedia_synopsis(
         if let Some(search_val) = send_keyless_json_get(client, &search_url).await {
             if let Some(qid) = parse_wikidata_qid(&search_val) {
                 let entity_url = format!(
-                    "https://www.wikidata.org/w/api.php?action=wbgetentities&ids={qid}&props=sitelinks|descriptions&sitefilter=enwiki&format=json"
+                    "https://www.wikidata.org/w/api.php?action=wbgetentities&ids={qid}&props=claims|sitelinks|descriptions&sitefilter=enwiki&format=json"
                 );
                 if let Some(entity_val) = send_keyless_json_get(client, &entity_url).await {
                     let (site, desc) = parse_wikidata_entity_sitelink_and_desc(&entity_val, &qid);
                     enwiki_title = site;
                     wikidata_desc = desc;
+                    wikidata_tmdb_id = parse_wikidata_tmdb_id(&entity_val, &qid, is_series);
                 }
             }
         }
@@ -1459,12 +1523,26 @@ pub async fn fetch_wikipedia_synopsis(
         );
         if let Some(extract_val) = send_keyless_json_get(client, &extract_url).await {
             if let Some(extract) = parse_wikipedia_extract_response(&extract_val) {
-                return Some(extract);
+                return (Some(extract), wikidata_tmdb_id);
             }
         }
     }
 
-    wikidata_desc
+    (wikidata_desc, wikidata_tmdb_id)
+}
+
+/// Universal keyless Wikidata (`P345` IMDb ID) + Wikipedia Summary API resolver for Movies, Web Series, and Anime.
+pub async fn fetch_wikipedia_synopsis(
+    client: &reqwest::Client,
+    imdb_id: &str,
+    title: &str,
+    year: &str,
+    is_series: bool,
+    is_anime: bool,
+) -> Option<String> {
+    fetch_wikipedia_synopsis_and_tmdb_id(client, imdb_id, title, year, is_series, is_anime)
+        .await
+        .0
 }
 
 fn tvmaze_show_is_animation_type(val: &Value) -> bool {
@@ -3909,6 +3987,33 @@ mod tests {
         assert_eq!(
             parse_wikidata_episode_runtime_minutes(&wd_claims, "Q204228"),
             Some(43)
+        );
+
+        let wd_tmdb_claims = json!({
+            "entities": {
+                "Q190050": {
+                    "claims": {
+                        "P4947": [{
+                            "mainsnak": {
+                                "datavalue": { "value": "550" }
+                            }
+                        }],
+                        "P4983": [{
+                            "mainsnak": {
+                                "datavalue": { "value": "259909" }
+                            }
+                        }]
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            parse_wikidata_tmdb_id(&wd_tmdb_claims, "Q190050", false),
+            Some(550)
+        );
+        assert_eq!(
+            parse_wikidata_tmdb_id(&wd_tmdb_claims, "Q190050", true),
+            Some(259909)
         );
 
         let next_html = r#"<html><head><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"contentData":{"entityMetadata":{"runtime":{"seconds":2580}},"section":{"episodes":{"items":[{"season":"3","episode":"16","runtime":{"seconds":2580}},{"season":"3","episode":"17","runtime":"44m"}]}}}}}}</script></head></html>"#;

@@ -7,9 +7,10 @@ use crate::imdb::{
     fetch_anilist_banner, fetch_imdb_episode_runtimes, fetch_jikan_anime_details,
     fetch_jikan_discover_by_genre, fetch_jikan_search, fetch_omdb_episode_runtimes,
     fetch_tvmaze_details, fetch_tvmaze_details_with_animation_flag,
-    fetch_wikidata_episode_runtime_minutes, fetch_wikipedia_synopsis, genre_anime_titles,
-    genre_movie_titles, genre_series_titles, infer_genres_from_seed_titles,
-    is_known_anime_seed_title, round_one_decimal, verify_jikan_exact_anime_match, ImdbClient,
+    fetch_wikidata_episode_runtime_minutes, fetch_wikidata_tmdb_id, fetch_wikipedia_synopsis,
+    fetch_wikipedia_synopsis_and_tmdb_id, genre_anime_titles, genre_movie_titles,
+    genre_series_titles, infer_genres_from_seed_titles, is_known_anime_seed_title,
+    round_one_decimal, verify_jikan_exact_anime_match, ImdbClient,
 };
 use crate::models::{AppEvent, MediaCategory, MediaGenre, MediaItem, PaginatedResults};
 use crate::tmdb::{install_rustls_provider, TmdbClient};
@@ -1101,7 +1102,7 @@ impl MediaService {
 
         // 4. Universal keyless Wikidata (P345) + Wikipedia Summary API fallback for Movies, Web Series, and Anime
         if current.overview.trim().is_empty() {
-            if let Some(wiki_synopsis) = fetch_wikipedia_synopsis(
+            let (wiki_synopsis, wikidata_tmdb_id) = fetch_wikipedia_synopsis_and_tmdb_id(
                 self.imdb.http_client(),
                 &current.imdb_id,
                 &current.title,
@@ -1109,11 +1110,17 @@ impl MediaService {
                 current.media_type == "tv",
                 current.is_anime,
             )
-            .await
-            {
-                let trimmed = wiki_synopsis.trim();
+            .await;
+            if let Some(synopsis) = wiki_synopsis {
+                let trimmed = synopsis.trim();
                 if !trimmed.is_empty() {
                     current.overview = trimmed.to_string();
+                    enriched_early = true;
+                }
+            }
+            if current.tmdb_id <= 0 {
+                if let Some(tid) = wikidata_tmdb_id.filter(|&id| id > 0) {
+                    current.tmdb_id = tid;
                     enriched_early = true;
                 }
             }
@@ -1136,7 +1143,7 @@ impl MediaService {
             let prefer_tv = current.media_type == "tv";
             let tmdb_target = if current.tmdb_id > 0 {
                 Ok(Some((current.media_type.clone(), current.tmdb_id)))
-            } else if !current.imdb_id.trim().is_empty() {
+            } else if current.imdb_id.trim().starts_with("tt") {
                 self.tmdb
                     .find_by_imdb_id_for_type(tmdb_key, &current.imdb_id, prefer_tv)
                     .await
@@ -1146,6 +1153,9 @@ impl MediaService {
             };
 
             if let Ok(Some((tmdb_type, tmdb_id))) = tmdb_target {
+                if current.tmdb_id <= 0 && tmdb_id > 0 {
+                    current.tmdb_id = tmdb_id;
+                }
                 if let Ok(tmdb_full) = self.tmdb.details(tmdb_key, &tmdb_type, tmdb_id, region).await
                 {
                     merge_tmdb_secondary_assets(&mut current, &tmdb_full);
@@ -1161,6 +1171,19 @@ impl MediaService {
                         merge_episode_runtimes(&mut current, &counts, &runtimes, true);
                     }
                 }
+            }
+        }
+
+        // 5a-pre. Keyless Wikidata P4947/P4983 fallback when tmdb_id is still missing
+        if current.tmdb_id <= 0 && current.imdb_id.trim().starts_with("tt") {
+            if let Some(wd_tmdb_id) = fetch_wikidata_tmdb_id(
+                self.imdb.http_client(),
+                &current.imdb_id,
+                current.is_episodic(),
+            )
+            .await
+            {
+                current.tmdb_id = wd_tmdb_id;
             }
         }
 
@@ -1848,6 +1871,9 @@ pub fn merge_imdb_details(target: &mut MediaItem, imdb: &MediaItem) {
 /// official dataset ratings or OMDb critic scores.
 pub fn fill_missing_imdb_details(target: &mut MediaItem, fallback: &MediaItem) {
     target.is_anime = target.is_anime || fallback.is_anime;
+    if target.tmdb_id <= 0 && fallback.tmdb_id > 0 {
+        target.tmdb_id = fallback.tmdb_id;
+    }
     if target.title.is_empty() && !fallback.title.is_empty() {
         target.title = fallback.title.clone();
     }

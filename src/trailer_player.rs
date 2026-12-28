@@ -422,9 +422,9 @@ pub fn build_embed_html_with_stage(
         "Mute trailer"
     };
     let mute_svg = if initial_muted {
-        "<svg viewBox=\"0 0 24 24\"><polygon points=\"11 5 6 9 2 9 2 15 6 15 11 19 11 5\"/><path d=\"M15.54 8.46a5 5 0 0 1 0 7.07\"/><path d=\"M19.07 4.93a10 10 0 0 1 0 14.14\"/></svg>"
+        "<svg viewBox=\"0 0 24 24\" data-state=\"muted\"><polygon points=\"11 5 6 9 2 9 2 15 6 15 11 19 11 5\"/><line x1=\"22\" y1=\"9\" x2=\"16\" y2=\"15\"/><line x1=\"16\" y1=\"9\" x2=\"22\" y2=\"15\"/></svg>"
     } else {
-        "<svg viewBox=\"0 0 24 24\"><polygon points=\"11 5 6 9 2 9 2 15 6 15 11 19 11 5\"/><line x1=\"22\" y1=\"9\" x2=\"16\" y2=\"15\"/><line x1=\"16\" y1=\"9\" x2=\"22\" y2=\"15\"/></svg>"
+        "<svg viewBox=\"0 0 24 24\" data-state=\"unmuted\"><polygon points=\"11 5 6 9 2 9 2 15 6 15 11 19 11 5\"/><path d=\"M15.54 8.46a5 5 0 0 1 0 7.07\"/><path d=\"M19.07 4.93a10 10 0 0 1 0 14.14\"/></svg>"
     };
 
     let vid_js = to_js_literal(&video_id);
@@ -432,7 +432,7 @@ pub fn build_embed_html_with_stage(
     let muted_js = if initial_muted { "true" } else { "false" };
 
     format!(
-        r#"<!DOCTYPE html>
+        r##"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -468,6 +468,7 @@ pub fn build_embed_html_with_stage(
     border-radius: 0;
     border: none;
     background: #000000;
+    cursor: pointer;
   }}
   #hero-stage.mode-fullscreen #video-layer {{
     background: #000000;
@@ -802,39 +803,53 @@ pub fn build_embed_html_with_stage(
     color: #FFFFFF;
     transform: translateY(-1px);
   }}
-  #btn-exit-fullscreen {{
+  #fullscreen-top-bar {{
     display: none;
     position: absolute;
     top: 18px;
     right: 20px;
-    z-index: 7;
+    z-index: 8;
+    align-items: center;
+    gap: 8px;
+    cursor: default;
+    opacity: 0.78;
+    transition: opacity 150ms ease;
+  }}
+  #hero-stage.mode-fullscreen #fullscreen-top-bar {{
+    display: flex;
+  }}
+  #hero-stage.mode-fullscreen:hover #fullscreen-top-bar,
+  #fullscreen-top-bar:hover {{
+    opacity: 1;
+  }}
+  .fs-top-pill {{
     height: 32px;
     padding: 0 14px;
     border-radius: 999px;
     background: rgba(15, 20, 30, 0.74);
-    border: 1px solid rgba(255, 255, 255, 0.24);
+    border: 1px solid rgba(255, 255, 255, 0.22);
     backdrop-filter: blur(8px);
     -webkit-backdrop-filter: blur(8px);
     color: #F8FAFC;
     font-size: 12.5px;
     font-weight: 600;
+    display: inline-flex;
     align-items: center;
     justify-content: center;
+    gap: 7px;
     cursor: pointer;
-    opacity: 0.75;
-    transition: opacity 150ms ease, background 140ms ease, border-color 140ms ease, color 140ms ease;
+    transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
   }}
-  #hero-stage.mode-fullscreen #btn-exit-fullscreen {{
-    display: inline-flex;
-  }}
-  #hero-stage.mode-fullscreen:hover #btn-exit-fullscreen,
-  #btn-exit-fullscreen:hover {{
-    opacity: 1;
-  }}
-  #btn-exit-fullscreen:hover {{
+  .fs-top-pill:hover {{
     background: rgba(232, 176, 75, 0.26);
     border-color: #E8B04B;
     color: #FFFFFF;
+  }}
+  .fs-top-pill svg {{
+    width: 15px;
+    height: 15px;
+    flex: 0 0 15px;
+    pointer-events: none;
   }}
   #fullscreen-controls {{
     display: none;
@@ -844,13 +859,14 @@ pub fn build_embed_html_with_stage(
     bottom: 20px;
     z-index: 7;
     align-items: center;
-    gap: 12px;
+    gap: 10px;
     padding: 8px 14px;
     border-radius: 12px;
     background: rgba(8, 10, 15, 0.78);
     border: 1px solid rgba(148, 163, 184, 0.24);
     backdrop-filter: blur(10px);
     -webkit-backdrop-filter: blur(10px);
+    cursor: default;
     opacity: 0;
     transition: opacity 160ms ease;
   }}
@@ -865,6 +881,44 @@ pub fn build_embed_html_with_stage(
     flex: 1;
     width: auto;
     height: 6px;
+  }}
+  .seek-ctrl {{
+    position: relative;
+  }}
+  .seek-ctrl svg {{
+    width: 16px;
+    height: 16px;
+  }}
+  .seek-ctrl .seek-num {{
+    position: absolute;
+    font-size: 7.5px;
+    font-weight: 700;
+    line-height: 1;
+    color: currentColor;
+    margin-top: 1px;
+    pointer-events: none;
+  }}
+  #fs-volume-slider {{
+    -webkit-appearance: none;
+    appearance: none;
+    width: 86px;
+    height: 5px;
+    border-radius: 999px;
+    outline: none;
+    cursor: pointer;
+    --vol-pct: 100%;
+    background: linear-gradient(90deg, #E8B04B 0%, #E8B04B var(--vol-pct), rgba(255, 255, 255, 0.22) var(--vol-pct), rgba(255, 255, 255, 0.22) 100%);
+  }}
+  #fs-volume-slider::-webkit-slider-thumb {{
+    -webkit-appearance: none;
+    appearance: none;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: #F8FAFC;
+    border: 1.5px solid #E8B04B;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+    cursor: pointer;
   }}
 </style>
 </head>
@@ -894,7 +948,10 @@ pub fn build_embed_html_with_stage(
     </div>
   </div>
   <button id="btn-fullscreen" type="button" aria-label="Watch Trailer" title="Watch Trailer in Fullscreen" onclick="postIpc('fullscreen')">Watch Trailer</button>
-  <button id="btn-exit-fullscreen" type="button" aria-label="Exit Fullscreen" title="Exit Fullscreen (Esc)" onclick="postIpc('exit_fullscreen')">✕ Exit Fullscreen</button>
+  <div id="fullscreen-top-bar">
+    <button id="fs-btn-youtube" class="fs-top-pill" type="button" aria-label="Open in YouTube" title="Open trailer on YouTube"><svg viewBox="0 0 24 24"><path fill="#EF4444" d="M23.5 6.2a3 3 0 0 0-2.1-2.1C19.5 3.6 12 3.6 12 3.6s-7.5 0-9.4.5A3 3 0 0 0 .5 6.2 31.4 31.4 0 0 0 0 12a31.4 31.4 0 0 0 .5 5.8 3 3 0 0 0 2.1 2.1c1.9.5 9.4.5 9.4.5s7.5 0 9.4-.5a3 3 0 0 0 2.1-2.1A31.4 31.4 0 0 0 24 12a31.4 31.4 0 0 0-.5-5.8z"/><polygon fill="#FFFFFF" points="9.6 15.6 15.8 12 9.6 8.4 9.6 15.6"/></svg><span>Open in YouTube</span></button>
+    <button id="btn-exit-fullscreen" class="fs-top-pill" type="button" aria-label="Exit Fullscreen" title="Exit Fullscreen (Esc)">✕ Exit Fullscreen</button>
+  </div>
   <div id="scrubber-bar">
     <div id="scrub-track" class="scrub-track" onpointerdown="startScrub(event, this)">
       <div id="scrub-fill" class="scrub-fill"></div>
@@ -902,8 +959,11 @@ pub fn build_embed_html_with_stage(
     <span id="time-readout" class="time-readout">0:00 / 0:00</span>
   </div>
   <div id="fullscreen-controls">
-    <button id="fs-btn-play" class="icon-ctrl" type="button" aria-label="Pause trailer" title="Pause trailer" onclick="togglePlay()"><svg viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg></button>
-    <button id="fs-btn-mute" class="{mute_class}" type="button" aria-label="{mute_label}" title="{mute_label}" onclick="toggleMute()">{mute_svg}</button>
+    <button id="fs-btn-back5" class="icon-ctrl seek-ctrl" type="button" aria-label="Rewind 5 seconds" title="Back 5 seconds"><svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><polyline points="3 3 3 8 8 8"/></svg><span class="seek-num">5</span></button>
+    <button id="fs-btn-play" class="icon-ctrl" type="button" aria-label="Pause trailer" title="Pause trailer"><svg viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg></button>
+    <button id="fs-btn-fwd5" class="icon-ctrl seek-ctrl" type="button" aria-label="Forward 5 seconds" title="Forward 5 seconds"><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><polyline points="21 3 21 8 16 8"/></svg><span class="seek-num">5</span></button>
+    <button id="fs-btn-mute" class="{mute_class}" type="button" aria-label="{mute_label}" title="{mute_label}">{mute_svg}</button>
+    <input id="fs-volume-slider" type="range" min="0" max="100" step="1" value="100" aria-label="Volume" title="Volume">
     <div id="fs-scrub-track" class="scrub-track" onpointerdown="startScrub(event, this)">
       <div id="fs-scrub-fill" class="scrub-fill"></div>
     </div>
@@ -921,8 +981,11 @@ pub fn build_embed_html_with_stage(
   const VIDEO_ID = {vid_js};
   let stageMode = {mode_js};
   let isMuted = {muted_js};
+  let currentVolume = 100;
+  let lastNonZeroVolume = 100;
   let isPaused = false;
   let player = null;
+  let stagePointerDownValid = false;
 
   function postIpc(msg) {{
     try {{
@@ -967,11 +1030,15 @@ pub fn build_embed_html_with_stage(
 
   window.setMuted = function(muted) {{
     isMuted = !!muted;
+    if (!isMuted && currentVolume <= 0) {{
+      currentVolume = lastNonZeroVolume > 0 ? lastNonZeroVolume : 100;
+    }}
     if (player) {{
       try {{
         if (isMuted && typeof player.mute === 'function') {{
           player.mute();
         }} else if (!isMuted && typeof player.unMute === 'function') {{
+          if (typeof player.setVolume === 'function') player.setVolume(currentVolume);
           player.unMute();
         }}
       }} catch (_) {{}}
@@ -979,24 +1046,31 @@ pub fn build_embed_html_with_stage(
     syncMuteUi();
   }};
 
-  const SVG_UNMUTE = '<svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>';
-  const SVG_MUTE = '<svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></svg>';
+  const SVG_UNMUTED = '<svg viewBox="0 0 24 24" data-state="unmuted"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>';
+  const SVG_MUTED = '<svg viewBox="0 0 24 24" data-state="muted"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></svg>';
   const SVG_PAUSE = '<svg viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>';
   const SVG_PLAY = '<svg viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4"/></svg>';
 
   function syncMuteUi() {{
+    const effectiveMuted = isMuted || currentVolume <= 0;
     for (const id of ['btn-mute', 'fs-btn-mute']) {{
       const btn = document.getElementById(id);
       if (btn) {{
-        btn.className = isMuted ? 'icon-ctrl is-muted' : 'icon-ctrl';
-        const label = isMuted ? 'Unmute trailer' : 'Mute trailer';
+        btn.className = effectiveMuted ? 'icon-ctrl is-muted' : 'icon-ctrl';
+        const label = effectiveMuted ? 'Unmute trailer' : 'Mute trailer';
         btn.setAttribute('aria-label', label);
         btn.setAttribute('title', label);
-        btn.innerHTML = isMuted ? SVG_UNMUTE : SVG_MUTE;
+        btn.innerHTML = effectiveMuted ? SVG_MUTED : SVG_UNMUTED;
       }}
     }}
+    const slider = document.getElementById('fs-volume-slider');
+    if (slider) {{
+      const effectiveVol = effectiveMuted ? 0 : Math.max(0, Math.min(100, currentVolume));
+      slider.value = String(effectiveVol);
+      slider.style.setProperty('--vol-pct', effectiveVol + '%');
+    }}
     const pipBtn = document.getElementById('pip-btn-mute');
-    if (pipBtn) pipBtn.textContent = isMuted ? '🔇' : '🔊';
+    if (pipBtn) pipBtn.textContent = effectiveMuted ? '🔇' : '🔊';
   }}
 
   function syncPlayUi() {{
@@ -1015,12 +1089,15 @@ pub fn build_embed_html_with_stage(
 
   function toggleMute() {{
     if (!player) return;
-    if (isMuted) {{
-      player.unMute();
+    if (isMuted || currentVolume <= 0) {{
+      currentVolume = lastNonZeroVolume > 0 ? lastNonZeroVolume : 100;
+      if (typeof player.setVolume === 'function') player.setVolume(currentVolume);
+      if (typeof player.unMute === 'function') player.unMute();
       isMuted = false;
       postIpc('unmute');
     }} else {{
-      player.mute();
+      if (currentVolume > 0) lastNonZeroVolume = currentVolume;
+      if (typeof player.mute === 'function') player.mute();
       isMuted = true;
       postIpc('mute');
     }}
@@ -1039,6 +1116,17 @@ pub fn build_embed_html_with_stage(
       postIpc('pause');
     }}
     syncPlayUi();
+  }}
+  window.togglePlay = togglePlay;
+
+  function seekBy(deltaSeconds) {{
+    if (!player || typeof player.seekTo !== 'function') return;
+    const current = typeof player.getCurrentTime === 'function' ? (player.getCurrentTime() || 0) : 0;
+    const duration = typeof player.getDuration === 'function' ? (player.getDuration() || 0) : 0;
+    const target = duration > 0
+      ? Math.max(0, Math.min(duration, current + deltaSeconds))
+      : Math.max(0, current + deltaSeconds);
+    performSeek(target, duration);
   }}
 
   function updateScrubUi(cur, dur) {{
@@ -1223,6 +1311,9 @@ pub fn build_embed_html_with_stage(
           ev.target.playVideo();
           if (!isMuted) {{
             try {{
+              if (typeof ev.target.setVolume === 'function') {{
+                ev.target.setVolume(lastNonZeroVolume);
+              }}
               ev.target.unMute();
               setTimeout(() => {{
                 try {{
@@ -1277,8 +1368,99 @@ pub fn build_embed_html_with_stage(
       }} else {{
         postIpc('hide');
       }}
+    }} else if (stageMode === 'fullscreen' && (e.code === 'Space' || e.key === ' ')) {{
+      e.preventDefault();
+      if (!e.repeat) {{
+        togglePlay();
+      }}
     }}
   }});
+
+  const heroStageEl = document.getElementById('hero-stage');
+  if (heroStageEl) {{
+    heroStageEl.addEventListener('pointerdown', (e) => {{
+      stagePointerDownValid = (stageMode === 'fullscreen')
+        && !e.target.closest('#fullscreen-controls, #fullscreen-top-bar, #btn-exit-fullscreen, #fs-btn-youtube, button, input');
+    }});
+    heroStageEl.addEventListener('click', (e) => {{
+      if (stageMode !== 'fullscreen' || !stagePointerDownValid) {{
+        stagePointerDownValid = false;
+        return;
+      }}
+      stagePointerDownValid = false;
+      if (e.target.closest('#fullscreen-controls, #fullscreen-top-bar, button, input')) {{
+        return;
+      }}
+      togglePlay();
+    }});
+  }}
+
+  function bindFsButton(id, handler) {{
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener('click', (e) => {{
+      e.stopPropagation();
+      handler(e);
+      if (e.currentTarget && typeof e.currentTarget.blur === 'function') {{
+        e.currentTarget.blur();
+      }}
+    }});
+  }}
+
+  bindFsButton('fs-btn-back5', () => seekBy(-5));
+  bindFsButton('fs-btn-play', () => togglePlay());
+  bindFsButton('fs-btn-fwd5', () => seekBy(5));
+  bindFsButton('fs-btn-mute', () => toggleMute());
+  bindFsButton('btn-exit-fullscreen', () => postIpc('exit_fullscreen'));
+  bindFsButton('fs-btn-youtube', () => {{
+    if (player && typeof player.pauseVideo === 'function') {{
+      try {{
+        player.pauseVideo();
+        isPaused = true;
+        syncPlayUi();
+      }} catch (_) {{}}
+    }}
+    postIpc('open_youtube');
+  }});
+
+  const volSlider = document.getElementById('fs-volume-slider');
+  if (volSlider) {{
+    volSlider.addEventListener('pointerdown', (e) => e.stopPropagation());
+    volSlider.addEventListener('click', (e) => e.stopPropagation());
+    const onVolumeInput = (e) => {{
+      e.stopPropagation();
+      currentVolume = Number(volSlider.value);
+      if (currentVolume <= 0) {{
+        currentVolume = 0;
+        if (player) {{
+          try {{
+            if (typeof player.setVolume === 'function') player.setVolume(0);
+            if (typeof player.mute === 'function') player.mute();
+          }} catch (_) {{}}
+        }}
+        if (!isMuted) {{
+          isMuted = true;
+          postIpc('mute');
+        }}
+      }} else {{
+        lastNonZeroVolume = currentVolume;
+        if (player) {{
+          try {{
+            if (typeof player.setVolume === 'function') player.setVolume(currentVolume);
+            if (isMuted && typeof player.unMute === 'function') player.unMute();
+          }} catch (_) {{}}
+        }}
+        if (isMuted) {{
+          isMuted = false;
+          postIpc('unmute');
+        }}
+      }}
+      syncMuteUi();
+    }};
+    volSlider.addEventListener('input', onVolumeInput);
+    volSlider.addEventListener('change', onVolumeInput);
+  }}
+
   fitCoverVideo();
   syncMuteUi();
   syncPlayUi();
@@ -1286,7 +1468,7 @@ pub fn build_embed_html_with_stage(
 </script>
 <script src="https://www.youtube.com/iframe_api"></script>
 </body>
-</html>"#
+</html>"##
     )
 }
 
@@ -1581,6 +1763,16 @@ impl InlineTrailerPlayer {
         if self.webview.evaluate_script(&script).is_ok() {
             *self.last_mode.borrow_mut() = mode_norm.to_string();
         }
+        if mode_norm == "fullscreen" {
+            let _ = self.webview.focus();
+        }
+    }
+
+    /// Toggles play/pause inside the embedded YouTube player (host-window Spacebar fallback).
+    pub fn toggle_play(&self) {
+        let _ = self
+            .webview
+            .evaluate_script("window.togglePlay && window.togglePlay();");
     }
 
     /// Synchronizes mute/unmute state inside the live embedded YouTube player.
@@ -1936,6 +2128,12 @@ mod tests {
         assert!(response.contains("id=\"btn-exit-fullscreen\""));
         assert!(response.contains("postIpc('exit_fullscreen')"));
         assert!(response.contains("✕ Exit Fullscreen"));
+        assert!(response.contains("id=\"fs-btn-back5\""));
+        assert!(response.contains("id=\"fs-btn-fwd5\""));
+        assert!(response.contains("id=\"fs-volume-slider\""));
+        assert!(response.contains("id=\"fs-btn-youtube\""));
+        assert!(response.contains("postIpc('open_youtube')"));
+        assert!(response.contains("seekBy("));
         assert!(response.contains("object-fit: contain"));
         assert!(!response.contains("🔊 Unmute"));
         assert!(!response.contains("⏸ Pause"));
@@ -1947,6 +2145,19 @@ mod tests {
         assert!(response.contains("aria-hidden=\"true\""));
         assert!(response.contains("YT.PlayerState.ENDED"));
         assert!(response.contains("startScrub"));
+    }
+
+    #[test]
+    fn mute_button_svg_polarity_matches_muted_and_unmuted_states() {
+        let muted_html = build_embed_html_with_stage("dQw4w9WgXcQ", "hero", None, None, true);
+        assert!(muted_html.contains("id=\"btn-mute\" class=\"icon-ctrl is-muted\""));
+        assert!(muted_html.contains("data-state=\"muted\""));
+        assert!(muted_html.contains("aria-label=\"Unmute trailer\""));
+
+        let unmuted_html = build_embed_html_with_stage("dQw4w9WgXcQ", "hero", None, None, false);
+        assert!(unmuted_html.contains("id=\"btn-mute\" class=\"icon-ctrl\""));
+        assert!(unmuted_html.contains("data-state=\"unmuted\""));
+        assert!(unmuted_html.contains("aria-label=\"Mute trailer\""));
     }
 
     #[test]
