@@ -380,6 +380,7 @@ pub enum DetailsViewAction {
     OpenUrl { url: String, label: Option<&'static str> },
     TrailerFallback { url: String, message: String },
     BrowseGenre(MediaGenre),
+    ToggleIsAnime(bool),
 }
 
 pub fn render_details_view(
@@ -782,6 +783,9 @@ pub fn render_details_view(
     if let Some(genre) = hero_outcome.clicked_genre {
         action = Some(DetailsViewAction::BrowseGenre(genre));
     }
+    if let Some(new_is_anime) = hero_outcome.toggled_is_anime {
+        action = Some(DetailsViewAction::ToggleIsAnime(new_is_anime));
+    }
 
     if hero_outcome.exit_theatre {
         state.banner_video_enabled = false;
@@ -935,6 +939,7 @@ struct HeroCardOutcome {
     expand_to_banner: bool,
     enter_fullscreen_trailer: bool,
     clicked_genre: Option<MediaGenre>,
+    toggled_is_anime: Option<bool>,
 }
 
 fn draw_hero_card(
@@ -1070,6 +1075,72 @@ fn draw_hero_card(
                                                 .color(fg),
                                         );
                                     });
+
+                                let show_anime_toggle = state.item.media_type == "tv"
+                                    || state.item.is_anime
+                                    || state.item.genres.iter().any(|g| {
+                                        g.eq_ignore_ascii_case("Animation")
+                                            || g.eq_ignore_ascii_case("Anime")
+                                    });
+                                if show_anime_toggle {
+                                    let toggle_label = if state.item.is_anime {
+                                        if state.item.media_type == "movie" {
+                                            "Mark as Movie"
+                                        } else {
+                                            "Mark as Web Series"
+                                        }
+                                    } else {
+                                        "Mark as Anime"
+                                    };
+                                    let toggle_id =
+                                        ui.make_persistent_id("hero_toggle_is_anime_chip");
+                                    let was_hov = ui
+                                        .data(|d| d.get_temp::<bool>(toggle_id).unwrap_or(false));
+                                    let (t_fill, t_stroke, t_fg) = if was_hov {
+                                        (
+                                            Color32::from_rgb(0x28, 0x33, 0x45),
+                                            Stroke::new(1.0, Color32::from_rgb(0x63, 0x66, 0xF1)),
+                                            Color32::from_rgb(0xF8, 0xFA, 0xFC),
+                                        )
+                                    } else {
+                                        (
+                                            Color32::from_rgba_unmultiplied(0x1E, 0x29, 0x3B, 170),
+                                            Stroke::new(
+                                                1.0,
+                                                Color32::from_rgba_unmultiplied(0x47, 0x55, 0x69, 170),
+                                            ),
+                                            Color32::from_rgb(0x94, 0xA3, 0xB8),
+                                        )
+                                    };
+                                    let chip_resp = egui::Frame::new()
+                                        .fill(t_fill)
+                                        .stroke(t_stroke)
+                                        .corner_radius(CornerRadius::same(5))
+                                        .inner_margin(Margin::symmetric(8, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(toggle_label)
+                                                    .size(10.5)
+                                                    .color(t_fg),
+                                            );
+                                        })
+                                        .response
+                                        .interact(Sense::click())
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text(if state.item.is_anime {
+                                            "Reclassify this title out of the Anime shelf"
+                                        } else {
+                                            "Reclassify this title into the Anime shelf"
+                                        });
+                                    let is_hov = chip_resp.hovered();
+                                    if is_hov != was_hov {
+                                        ui.data_mut(|d| d.insert_temp(toggle_id, is_hov));
+                                        ui.ctx().request_repaint();
+                                    }
+                                    if chip_resp.clicked() {
+                                        outcome.toggled_is_anime = Some(!state.item.is_anime);
+                                    }
+                                }
 
                                 let bullet_col = Color32::from_rgb(0x64, 0x74, 0x8B);
                                 let meta_col = Color32::from_rgb(0xCB, 0xD5, 0xE1);

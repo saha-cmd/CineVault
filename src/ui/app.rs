@@ -133,6 +133,7 @@ pub struct CineVaultApp {
     loaded_rec_signature: String,
     pending_rec_signature: Option<String>,
     rec_genre_lookup_attempted: HashSet<String>,
+    rec_anime_check_attempted: HashSet<String>,
 
     // Inline details page & modals
     active_details: Option<DetailsViewState>,
@@ -332,6 +333,7 @@ impl CineVaultApp {
             loaded_rec_signature: String::new(),
             pending_rec_signature: None,
             rec_genre_lookup_attempted: HashSet::new(),
+            rec_anime_check_attempted: HashSet::new(),
             active_details: None,
             details_exit_anim: None,
             page_slide_transition: None,
@@ -389,17 +391,21 @@ impl CineVaultApp {
                 db.list_entries(Some(WatchStatus::Watching), "", LibrarySort::DateAdded)
             {
                 watching.sort_by(|a, b| b.date_updated.cmp(&a.date_updated));
-                let changed = watching.len() != self.continue_watching_entries.len()
+                let keys_changed = watching.len() != self.continue_watching_entries.len()
                     || watching
                         .iter()
                         .zip(self.continue_watching_entries.iter())
-                        .any(|(a, b)| {
-                            a.unique_key() != b.unique_key()
-                                || a.date_updated != b.date_updated
-                                || a.genres != b.genres
-                        });
+                        .any(|(a, b)| a.unique_key() != b.unique_key());
+                let changed = keys_changed
+                    || watching
+                        .iter()
+                        .zip(self.continue_watching_entries.iter())
+                        .any(|(a, b)| a.date_updated != b.date_updated || a.genres != b.genres);
                 if changed {
                     self.rec_genre_lookup_attempted.clear();
+                }
+                if keys_changed {
+                    self.rec_anime_check_attempted.clear();
                 }
                 self.continue_watching_entries = watching;
             }
@@ -905,6 +911,37 @@ impl CineVaultApp {
                             }
                         }
                     }
+                }
+                AppEvent::AnchorAnimeDetected {
+                    imdb_id,
+                    tmdb_id,
+                    media_type,
+                    is_anime,
+                } => {
+                    if let Some(ref db) = self.db {
+                        let _ = db.set_entry_is_anime(&imdb_id, tmdb_id, &media_type, is_anime);
+                    }
+                    let matches_target = |it: &MediaItem| -> bool {
+                        if !imdb_id.trim().is_empty() && !it.imdb_id.trim().is_empty() {
+                            it.imdb_id.eq_ignore_ascii_case(imdb_id.trim())
+                        } else {
+                            tmdb_id > 0 && it.tmdb_id == tmdb_id && it.media_type == media_type
+                        }
+                    };
+                    for existing in &mut self.discover_items {
+                        if matches_target(existing) {
+                            existing.is_anime = is_anime;
+                        }
+                    }
+                    if let Some(ref mut details) = self.active_details {
+                        if matches_target(&details.item) {
+                            details.item.is_anime = is_anime;
+                        }
+                    }
+                    self.refresh_library();
+                    self.loaded_rec_signature.clear();
+                    self.pending_rec_signature = None;
+                    self.maybe_refresh_recommendations(ctx);
                 }
                 AppEvent::RecommendationsLoaded { signature, shelves } => {
                     if self.pending_rec_signature.as_deref() == Some(signature.as_str())
@@ -1433,8 +1470,14 @@ impl CineVaultApp {
                 let genres = resolve_anchor_genres_sync(&anchor);
                 let key = anchor.unique_key();
                 let should_lookup =
-                    genres.is_empty() && self.rec_genre_lookup_attempted.insert(key);
-                anchor_plans.push((anchor, genres, should_lookup));
+                    genres.is_empty() && self.rec_genre_lookup_attempted.insert(key.clone());
+                let should_anime_check = !anchor.is_anime
+                    && (anchor.media_type == "tv"
+                        || anchor.genres.iter().any(|g| {
+                            g.eq_ignore_ascii_case("Animation") || g.eq_ignore_ascii_case("Anime")
+                        }))
+                    && self.rec_anime_check_attempted.insert(key);
+                anchor_plans.push((anchor, genres, should_lookup, should_anime_check));
             }
             plan.push((group.shelf_key, group.category, group.is_hero_fallback, anchor_plans));
         }
@@ -1448,25 +1491,26 @@ impl CineVaultApp {
 
         self.runtime.spawn(async move {
             let mut shelves = Vec::new();
+            let mut reclassified_any = false;
             for (shelf_key, category, is_hero_fallback, anchor_plans) in plan {
                 let anchor_keys: Vec<String> = anchor_plans
                     .iter()
-                    .map(|(a, _, _)| a.unique_key())
+                    .map(|(a, _, _, _)| a.unique_key())
                     .collect();
                 let anchor_titles: Vec<String> = anchor_plans
                     .iter()
-                    .map(|(a, _, _)| a.title.clone())
+                    .map(|(a, _, _, _)| a.title.clone())
                     .collect();
 
                 // Scale safely for large n: resolve/fetch up to 6 most recently updated anchors
                 let mut resolved_pairs: Vec<(MediaItem, Vec<MediaGenre>)> = Vec::new();
-                for (idx, (anchor, initial_genres, should_lookup)) in
+                for (idx, (anchor, initial_genres, should_lookup, should_anime_check)) in
                     anchor_plans.into_iter().enumerate()
                 {
                     if idx >= 6 {
                         break;
                     }
-                    let (resolved_anchor, genres) = if !initial_genres.is_empty() {
+                    let (mut resolved_anchor, genres) = if !initial_genres.is_empty() {
                         (anchor, initial_genres)
                     } else if should_lookup {
                         let enriched = service
@@ -1482,8 +1526,28 @@ impl CineVaultApp {
                     } else {
                         (anchor, Vec::new())
                     };
+                    if should_anime_check && !resolved_anchor.is_anime {
+                        if service
+                            .infer_is_anime_from_metadata(&resolved_anchor, &tmdb_key, &omdb_key)
+                            .await
+                        {
+                            resolved_anchor.is_anime = true;
+                            reclassified_any = true;
+                            let _ = tx.send(AppEvent::AnchorAnimeDetected {
+                                imdb_id: resolved_anchor.imdb_id.clone(),
+                                tmdb_id: resolved_anchor.tmdb_id,
+                                media_type: resolved_anchor.media_type.clone(),
+                                is_anime: true,
+                            });
+                        }
+                    }
                     // Never drop a Watching anchor even if genre resolution returned empty
                     resolved_pairs.push((resolved_anchor, genres));
+                }
+
+                if reclassified_any {
+                    ctx_clone.request_repaint();
+                    return;
                 }
 
                 let shared_genre = compute_group_shared_genre(
@@ -3962,6 +4026,57 @@ impl eframe::App for CineVaultApp {
                                 self.autocomplete_visible = false;
                                 self.start_discover_or_search(&ctx, 1, false);
                             }
+                            DetailsViewAction::ToggleIsAnime(new_is_anime) => {
+                                let imdb_id = details_state.item.imdb_id.clone();
+                                let tmdb_id = details_state.item.tmdb_id;
+                                let media_type = details_state.item.media_type.clone();
+                                let title = details_state.item.title.clone();
+                                details_state.item.is_anime = new_is_anime;
+                                self.rec_anime_check_attempted
+                                    .insert(details_state.item.unique_key());
+                                for existing in &mut self.discover_items {
+                                    if (!imdb_id.trim().is_empty()
+                                        && existing.imdb_id.eq_ignore_ascii_case(imdb_id.trim()))
+                                        || (tmdb_id > 0
+                                            && existing.tmdb_id == tmdb_id
+                                            && existing.media_type == media_type)
+                                    {
+                                        existing.is_anime = new_is_anime;
+                                    }
+                                }
+                                let mut saved_ok = !details_state.in_library;
+                                if details_state.in_library {
+                                    if let Some(ref db) = self.db {
+                                        match db.set_entry_is_anime(
+                                            &imdb_id,
+                                            tmdb_id,
+                                            &media_type,
+                                            new_is_anime,
+                                        ) {
+                                            Ok(_) => {
+                                                saved_ok = true;
+                                                self.schedule_google_drive_sync(&ctx);
+                                            }
+                                            Err(e) => self.set_toast(e, true),
+                                        }
+                                    }
+                                }
+                                self.refresh_library();
+                                self.recommendation_shelves.clear();
+                                self.loaded_rec_signature.clear();
+                                self.pending_rec_signature = None;
+                                self.maybe_refresh_recommendations(&ctx);
+                                if saved_ok {
+                                    let label = if new_is_anime {
+                                        "Anime"
+                                    } else if media_type == "movie" {
+                                        "Movie"
+                                    } else {
+                                        "Web Series"
+                                    };
+                                    self.set_toast(format!("Marked '{title}' as {label}."), false);
+                                }
+                            }
                         }
                     }
 
@@ -4480,6 +4595,7 @@ mod tests {
             loaded_rec_signature: String::new(),
             pending_rec_signature: None,
             rec_genre_lookup_attempted: HashSet::new(),
+            rec_anime_check_attempted: HashSet::new(),
             drive_connected: false,
             drive_connecting: false,
             drive_sync_in_progress: false,
@@ -5365,6 +5481,45 @@ mod tests {
         assert_eq!(hero_fallback.len(), 1);
         assert!(hero_fallback[0].is_hero_fallback);
         assert_eq!(hero_fallback[0].anchors[0].title, "Interstellar");
+    }
+
+    #[test]
+    fn derive_recommendation_groups_splits_instant_death_mentalist_and_ghost_soldier() {
+        let mut instant_death = sample_series("tt29927100", "My Instant Death Ability Is Overpowered");
+        instant_death.is_anime = true;
+        instant_death.genres = vec!["Animation".to_string(), "Fantasy".to_string()];
+        let mut e_instant_death = instant_death.to_library_entry(WatchStatus::Watching);
+        e_instant_death.date_updated = "2026-12-28T10:00:00Z".to_string();
+
+        let mut mentalist = sample_series("tt1196946", "The Mentalist");
+        mentalist.media_type = "tv".to_string();
+        mentalist.is_anime = false;
+        mentalist.genres = vec!["Crime".to_string(), "Drama".to_string()];
+        let mut e_mentalist = mentalist.to_library_entry(WatchStatus::Watching);
+        e_mentalist.date_updated = "2026-12-27T10:00:00Z".to_string();
+
+        let mut ghost_soldier = sample_series("tt9990001", "Ghost Soldier");
+        ghost_soldier.media_type = "movie".to_string();
+        ghost_soldier.is_anime = false;
+        ghost_soldier.genres = vec!["Action".to_string()];
+        let mut e_ghost = ghost_soldier.to_library_entry(WatchStatus::Watching);
+        e_ghost.date_updated = "2026-12-26T10:00:00Z".to_string();
+
+        let shelves = derive_recommendation_groups(
+            &[e_ghost, e_instant_death, e_mentalist],
+            &[],
+            &LibraryStatusIndex::default(),
+            0,
+            MediaCategory::All,
+        );
+        assert_eq!(shelves.len(), 3);
+        let keys: Vec<&str> = shelves.iter().map(|s| s.shelf_key.as_str()).collect();
+        assert_eq!(keys, vec!["cat:anime", "cat:web_series", "cat:movies"]);
+        assert!(shelves[0].anchors[0].is_anime);
+        assert!(!shelves[1].anchors[0].is_anime);
+        assert_eq!(shelves[1].anchors[0].media_type, "tv");
+        assert!(!shelves[2].anchors[0].is_anime);
+        assert_eq!(shelves[2].anchors[0].media_type, "movie");
     }
 
     #[test]

@@ -1064,6 +1064,12 @@ pub enum AppEvent {
     SpotlightEnriched {
         item: MediaItem,
     },
+    AnchorAnimeDetected {
+        imdb_id: String,
+        tmdb_id: i64,
+        media_type: String,
+        is_anime: bool,
+    },
     RecommendationsLoaded {
         signature: String,
         shelves: Vec<RecommendationShelf>,

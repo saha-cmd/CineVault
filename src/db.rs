@@ -709,6 +709,29 @@ impl Database {
         self.get_by_id(row_id)
     }
 
+    pub fn set_entry_is_anime(
+        &self,
+        imdb_id: &str,
+        tmdb_id: i64,
+        media_type: &str,
+        is_anime: bool,
+    ) -> Result<Option<LibraryEntry>, String> {
+        let Some(existing) = self.get_by_identity(imdb_id, tmdb_id, media_type)? else {
+            return Ok(None);
+        };
+        let Some(row_id) = existing.id else {
+            return Ok(None);
+        };
+        let now = utc_now_iso();
+        self.conn
+            .execute(
+                "UPDATE library SET is_anime = ?1, date_updated = ?2 WHERE id = ?3",
+                params![if is_anime { 1 } else { 0 }, now, row_id],
+            )
+            .map_err(|e| format!("Failed to update is_anime flag: {e}"))?;
+        self.get_by_id(row_id)
+    }
+
     #[allow(dead_code)]
     pub fn increment_episode(
         &self,
@@ -1742,6 +1765,23 @@ pub fn load_library_item_at_path(
         .ok()
         .flatten()
         .map(|entry| entry.to_media_item())
+}
+
+/// Persists `library.is_anime` (and `date_updated`) at `db_path` for async metadata backfills.
+pub fn set_entry_is_anime_at_path(
+    db_path: &Path,
+    imdb_id: &str,
+    tmdb_id: i64,
+    media_type: &str,
+    is_anime: bool,
+) -> Option<LibraryEntry> {
+    if !db_path.exists() {
+        return None;
+    }
+    let db = Database::open(db_path).ok()?;
+    db.set_entry_is_anime(imdb_id, tmdb_id, media_type, is_anime)
+        .ok()
+        .flatten()
 }
 
 pub fn utc_now_iso() -> String {

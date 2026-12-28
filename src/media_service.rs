@@ -1,13 +1,15 @@
 use crate::db::{
     load_discover_cache_at_path, load_library_item_at_path, load_related_cache_at_path,
     lookup_imdb_ratings_at_path, save_discover_cache_at_path, save_related_cache_at_path,
+    set_entry_is_anime_at_path,
 };
 use crate::imdb::{
     fetch_anilist_banner, fetch_imdb_episode_runtimes, fetch_jikan_anime_details,
     fetch_jikan_discover_by_genre, fetch_jikan_search, fetch_omdb_episode_runtimes,
-    fetch_tvmaze_details, fetch_wikidata_episode_runtime_minutes, fetch_wikipedia_synopsis,
-    genre_anime_titles, genre_movie_titles, genre_series_titles, infer_genres_from_seed_titles,
-    round_one_decimal, ImdbClient,
+    fetch_tvmaze_details, fetch_tvmaze_details_with_animation_flag,
+    fetch_wikidata_episode_runtime_minutes, fetch_wikipedia_synopsis, genre_anime_titles,
+    genre_movie_titles, genre_series_titles, infer_genres_from_seed_titles,
+    is_known_anime_seed_title, round_one_decimal, verify_jikan_exact_anime_match, ImdbClient,
 };
 use crate::models::{AppEvent, MediaCategory, MediaGenre, MediaItem, PaginatedResults};
 use crate::tmdb::{install_rustls_provider, TmdbClient};
@@ -814,6 +816,111 @@ impl MediaService {
         Ok(items)
     }
 
+    /// Infers whether `item` is Japanese anime strictly from origin-aware metadata:
+    /// existing `is_anime` flag -> exact anime seed match -> TVMaze (JP + Animation) ->
+    /// TMDB `/find` or `/details` -> OMDb (`Country`/`Language`) -> exact Jikan match
+    /// (only when Animation/Anime genre or TVMaze `type == "Animation"` was reported).
+    pub async fn infer_is_anime_from_metadata(
+        &self,
+        item: &MediaItem,
+        tmdb_api_key: &str,
+        omdb_api_key: &str,
+    ) -> bool {
+        if item.is_anime {
+            return true;
+        }
+        if is_known_anime_seed_title(&item.title) {
+            return true;
+        }
+
+        let has_anim_genre = |genres: &[String]| {
+            genres
+                .iter()
+                .any(|g| g.eq_ignore_ascii_case("Animation") || g.eq_ignore_ascii_case("Anime"))
+        };
+        let mut is_animation_hint = has_anim_genre(&item.genres);
+
+        if item.media_type == "tv" {
+            if let Some((tvm, tvm_is_anim_type)) = fetch_tvmaze_details_with_animation_flag(
+                self.imdb.http_client(),
+                &item.imdb_id,
+                &item.title,
+            )
+            .await
+            {
+                if tvm.is_anime {
+                    return true;
+                }
+                if tvm_is_anim_type || has_anim_genre(&tvm.genres) {
+                    is_animation_hint = true;
+                }
+            }
+        }
+
+        let tmdb_key = tmdb_api_key.trim();
+        if !tmdb_key.is_empty() {
+            if item.tmdb_id > 0 {
+                if let Ok(details) = self
+                    .tmdb
+                    .details(tmdb_key, &item.media_type, item.tmdb_id, "US")
+                    .await
+                {
+                    if details.is_anime {
+                        return true;
+                    }
+                    if has_anim_genre(&details.genres) {
+                        is_animation_hint = true;
+                    }
+                }
+            } else if !item.imdb_id.trim().is_empty() {
+                if let Ok(Some((mtype, tid, found))) = self
+                    .tmdb
+                    .find_by_imdb_id_for_type(tmdb_key, &item.imdb_id, item.media_type == "tv")
+                    .await
+                {
+                    if found.is_anime {
+                        return true;
+                    }
+                    if has_anim_genre(&found.genres) {
+                        is_animation_hint = true;
+                    }
+                    if let Ok(details) = self.tmdb.details(tmdb_key, &mtype, tid, "US").await {
+                        if details.is_anime {
+                            return true;
+                        }
+                        if has_anim_genre(&details.genres) {
+                            is_animation_hint = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let omdb_key = omdb_api_key.trim();
+        let imdb_id = item.imdb_id.trim();
+        if !omdb_key.is_empty() && imdb_id.starts_with("tt") {
+            if let Ok(omdb_item) = self.imdb.fetch_omdb_title_details(omdb_key, imdb_id).await {
+                if omdb_item.is_anime {
+                    return true;
+                }
+                if has_anim_genre(&omdb_item.genres) {
+                    is_animation_hint = true;
+                }
+            }
+        }
+
+        if is_animation_hint && !item.title.trim().is_empty() {
+            return verify_jikan_exact_anime_match(
+                self.imdb.http_client(),
+                &item.title,
+                &item.release_year,
+            )
+            .await;
+        }
+
+        false
+    }
+
     /// Always resolve `imdb_id` first, preserve saved library fields, apply `imdb_ratings` dataset
     /// + OMDb (if set) + keyless Jikan/TVMaze/Wikidata+Wikipedia metadata, optionally enrich via
     /// TMDB when configured, and fetch keyless YouTube trailers for Movies.
@@ -864,6 +971,7 @@ impl MediaService {
         {
             fill_missing_imdb_details(&mut current, &saved);
         }
+        let was_anime = current.is_anime;
 
         // 2. Official IMDb dataset rating (imdb_ratings) + OMDb API (if OMDB_API_KEY is configured)
         hydrate_items_from_ratings_db(std::slice::from_mut(&mut current), db_path);
@@ -1056,7 +1164,46 @@ impl MediaService {
             }
         }
 
-        // 5a. Keyless Wikidata P2047 (commercial-free duration) fallback when IMDb/OMDb/TMDB failed or only 60/30m slot exists
+        // 5a. If TVMaze / OMDb / TMDB flipped `is_anime` from `false` to `true`, backfill SQLite
+        // and enrich missing overview / genres / episode counts from Jikan.
+        if !was_anime && current.is_anime {
+            let db_path_owned = db_path.to_path_buf();
+            let imdb_id_owned = current.imdb_id.clone();
+            let tmdb_id = current.tmdb_id;
+            let media_type_owned = current.media_type.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = set_entry_is_anime_at_path(
+                    &db_path_owned,
+                    &imdb_id_owned,
+                    tmdb_id,
+                    &media_type_owned,
+                    true,
+                );
+            })
+            .await;
+            if current.overview.trim().is_empty()
+                || current.genres.is_empty()
+                || current.total_episodes <= 0
+            {
+                if let Some(jikan_item) = fetch_jikan_anime_details(
+                    self.imdb.http_client(),
+                    &current.title,
+                    &current.release_year,
+                )
+                .await
+                {
+                    fill_missing_imdb_details(&mut current, &jikan_item);
+                }
+            }
+            let _ = tx.send(AppEvent::AnchorAnimeDetected {
+                imdb_id: current.imdb_id.clone(),
+                tmdb_id: current.tmdb_id,
+                media_type: current.media_type.clone(),
+                is_anime: true,
+            });
+        }
+
+        // 5b. Keyless Wikidata P2047 (commercial-free duration) fallback when IMDb/OMDb/TMDB failed or only 60/30m slot exists
         if current.is_episodic()
             && !current.imdb_id.trim().is_empty()
             && has_missing_episode_runtimes(&current)
@@ -1700,6 +1847,7 @@ pub fn merge_imdb_details(target: &mut MediaItem, imdb: &MediaItem) {
 /// Fill only missing core fields from keyless IMDb JSON-LD scraping without overwriting
 /// official dataset ratings or OMDb critic scores.
 pub fn fill_missing_imdb_details(target: &mut MediaItem, fallback: &MediaItem) {
+    target.is_anime = target.is_anime || fallback.is_anime;
     if target.title.is_empty() && !fallback.title.is_empty() {
         target.title = fallback.title.clone();
     }
@@ -2370,5 +2518,102 @@ mod tests {
         );
         let anime_titles: Vec<&str> = merged_anime.iter().map(|it| it.title.as_str()).collect();
         assert_eq!(anime_titles, vec!["Anime Leak"]);
+    }
+
+    #[test]
+    fn fill_missing_imdb_details_propagates_is_anime_flag() {
+        let mut target = MediaItem {
+            imdb_id: "tt29927100".to_string(),
+            tmdb_id: 0,
+            media_type: "tv".to_string(),
+            is_anime: false,
+            title: "My Instant Death Ability Is Overpowered".to_string(),
+            original_title: String::new(),
+            tagline: String::new(),
+            overview: "Existing synopsis".to_string(),
+            release_year: "2024".to_string(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            imdb_rating: 6.5,
+            tmdb_rating: 0.0,
+            data_source: "IMDb".to_string(),
+            genres: vec!["Animation".to_string()],
+            runtime: 24,
+            total_seasons: 1,
+            total_episodes: 12,
+            season_episode_counts: Vec::new(),
+            season_episode_runtimes: Vec::new(),
+            cast: Vec::new(),
+            trailer_url: None,
+            watch_providers: None,
+            rotten_tomatoes: None,
+            metacritic_score: None,
+        };
+        let mut fallback = target.clone();
+        fallback.is_anime = true;
+
+        fill_missing_imdb_details(&mut target, &fallback);
+        assert!(target.is_anime);
+    }
+
+    #[test]
+    fn merge_group_recommendations_anime_drops_non_anime_movies_and_web_series() {
+        let make = |imdb: &str, title: &str, media_type: &str, is_anime: bool, rating: f64| {
+            MediaItem {
+                imdb_id: imdb.to_string(),
+                tmdb_id: 0,
+                media_type: media_type.to_string(),
+                is_anime,
+                title: title.to_string(),
+                original_title: String::new(),
+                tagline: String::new(),
+                overview: String::new(),
+                release_year: "2024".to_string(),
+                poster_path: "https://example.com/p.jpg".to_string(),
+                backdrop_path: String::new(),
+                imdb_rating: rating,
+                tmdb_rating: 0.0,
+                data_source: "IMDb".to_string(),
+                genres: vec!["Action".to_string(), "Animation".to_string()],
+                runtime: 24,
+                total_seasons: 0,
+                total_episodes: 0,
+                season_episode_counts: Vec::new(),
+                season_episode_runtimes: Vec::new(),
+                cast: Vec::new(),
+                trailer_url: None,
+                watch_providers: None,
+                rotten_tomatoes: None,
+                metacritic_score: None,
+            }
+        };
+
+        let anchor = make(
+            "tt29927100",
+            "My Instant Death Ability Is Overpowered",
+            "tv",
+            true,
+            6.5,
+        );
+        let candidates = vec![
+            make("tt11126994", "Arcane", "tv", false, 9.0),
+            make("tt0903747", "Breaking Bad", "tv", false, 9.5),
+            make("tt9990001", "Ghost Soldier", "movie", false, 7.2),
+            make("tt2948356", "Frieren: Beyond Journey's End", "tv", true, 8.9),
+            make("tt21209876", "Solo Leveling", "tv", true, 8.3),
+        ];
+
+        let merged = merge_group_recommendations(
+            vec![candidates],
+            &[vec![MediaGenre::Action]],
+            MediaCategory::Anime,
+            &[anchor],
+        );
+        assert!(merged.iter().all(|it| it.is_anime));
+        let titles: Vec<&str> = merged.iter().map(|it| it.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec!["Frieren: Beyond Journey's End", "Solo Leveling"]
+        );
     }
 }

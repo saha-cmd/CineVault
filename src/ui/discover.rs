@@ -1872,6 +1872,16 @@ fn render_continue_watching_row(
     action
 }
 
+fn split_recommendation_heading(heading: &str) -> (Option<&'static str>, &str) {
+    if let Some(rest) = heading.trim().strip_prefix("Because You're Watching ") {
+        let rest_trimmed = rest.trim();
+        if !rest_trimmed.is_empty() {
+            return (Some("Because You're Watching"), rest_trimmed);
+        }
+    }
+    (None, heading)
+}
+
 fn render_recommendation_shelf_row(
     ui: &mut egui::Ui,
     shelf: &RecommendationShelf,
@@ -1884,40 +1894,80 @@ fn render_recommendation_shelf_row(
 ) -> Option<DiscoverUiAction> {
     let mut action: Option<DiscoverUiAction> = None;
 
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(&shelf.heading)
-                .size(17.0)
-                .strong()
-                .color(theme::TEXT_PRIMARY),
-        );
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let see_all_label = match shelf.genre {
-                Some(genre) => format!("See all {} →", genre.label()),
-                None => format!("See all {} →", shelf.category.label()),
-            };
-            let see_all_btn = egui::Button::new(
-                RichText::new(see_all_label)
-                    .size(12.5)
-                    .strong()
-                    .color(theme::PRIMARY),
-            )
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(10));
-            if ui
-                .add(see_all_btn)
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .clicked()
-            {
-                action = Some(match shelf.genre {
-                    Some(genre) => DiscoverUiAction::BrowseGenre(genre),
-                    None => DiscoverUiAction::BrowseCategory(shelf.category),
-                });
+    let row_w = ui.available_width();
+    ui.allocate_ui_with_layout(
+        vec2(row_w, 0.0),
+        Layout::left_to_right(Align::Max),
+        |ui| {
+            match split_recommendation_heading(&shelf.heading) {
+                (Some(eyebrow), titles_text) => {
+                    let title_max_w = (row_w - 180.0).clamp(240.0, 460.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(title_max_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(
+                                RichText::new(eyebrow)
+                                    .size(13.0)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                            let mut job = egui::text::LayoutJob::default();
+                            job.wrap.max_width = title_max_w;
+                            job.append(
+                                titles_text,
+                                0.0,
+                                egui::text::TextFormat {
+                                    font_id: egui::FontId::new(
+                                        26.0,
+                                        egui::FontFamily::Proportional,
+                                    ),
+                                    color: theme::TEXT_PRIMARY,
+                                    line_height: Some(30.0),
+                                    ..Default::default()
+                                },
+                            );
+                            ui.add(egui::Label::new(job).wrap());
+                        },
+                    );
+                }
+                (None, fallback_heading) => {
+                    ui.label(
+                        RichText::new(fallback_heading)
+                            .size(17.0)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                }
             }
-        });
-    });
+
+            ui.with_layout(Layout::right_to_left(Align::Max), |ui| {
+                let see_all_label = match shelf.genre {
+                    Some(genre) => format!("See all {} →", genre.label()),
+                    None => format!("See all {} →", shelf.category.label()),
+                };
+                let see_all_btn = egui::Button::new(
+                    RichText::new(see_all_label)
+                        .size(12.5)
+                        .strong()
+                        .color(theme::PRIMARY),
+                )
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(10));
+                if ui
+                    .add(see_all_btn)
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    action = Some(match shelf.genre {
+                        Some(genre) => DiscoverUiAction::BrowseGenre(genre),
+                        None => DiscoverUiAction::BrowseCategory(shelf.category),
+                    });
+                }
+            });
+        },
+    );
 
     ui.add_space(12.0);
 
@@ -3946,6 +3996,26 @@ mod tests {
     }
 
     #[test]
+    fn split_recommendation_heading_splits_because_youre_watching_prefix() {
+        assert_eq!(
+            split_recommendation_heading("Because You're Watching A & B"),
+            (Some("Because You're Watching"), "A & B")
+        );
+        assert_eq!(
+            split_recommendation_heading("  Because You're Watching   Dune: Part Two  "),
+            (Some("Because You're Watching"), "Dune: Part Two")
+        );
+        assert_eq!(
+            split_recommendation_heading("More Sci-Fi Like Dune"),
+            (None, "More Sci-Fi Like Dune")
+        );
+        assert_eq!(
+            split_recommendation_heading("Because You're Watching   "),
+            (None, "Because You're Watching   ")
+        );
+    }
+
+    #[test]
     fn multiple_category_shelves_emit_browse_genre_and_browse_category_without_collisions() {
         let ctx = egui::Context::default();
         theme::apply_theme(&ctx);
@@ -4054,6 +4124,26 @@ mod tests {
         };
 
         let (rects, _) = render(vec![]);
+        let eyebrow_rect = rects
+            .iter()
+            .find(|(t, _)| t == "Because You're Watching")
+            .expect("missing eyebrow text")
+            .1;
+        let title_rect = rects
+            .iter()
+            .find(|(t, _)| t == "Dune: Part Two")
+            .expect("missing stacked title text")
+            .1;
+        assert!(
+            eyebrow_rect.bottom() <= title_rect.top() + 4.0,
+            "expected eyebrow ({eyebrow_rect:?}) above title ({title_rect:?})"
+        );
+        assert!(
+            eyebrow_rect.height() < title_rect.height(),
+            "expected eyebrow height ({}) < title height ({})",
+            eyebrow_rect.height(),
+            title_rect.height()
+        );
         let genre_link_pos = rects
             .iter()
             .find(|(t, _)| t == "See all Sci-Fi →")

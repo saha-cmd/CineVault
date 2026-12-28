@@ -237,6 +237,30 @@ fn normalize_seed_match_text(input: &str) -> String {
     out.trim().to_string()
 }
 
+/// Returns `true` only on an exact normalized match against `DISCOVER_ANIME_SEEDS`
+/// or any `genre_anime_titles` seed list (never partial substring matches).
+pub(crate) fn is_known_anime_seed_title(title: &str) -> bool {
+    let norm = normalize_seed_match_text(title);
+    if norm.is_empty() {
+        return false;
+    }
+    if DISCOVER_ANIME_SEEDS
+        .iter()
+        .any(|&seed| normalize_seed_match_text(seed) == norm)
+    {
+        return true;
+    }
+    for &genre in &MediaGenre::ALL {
+        if genre_anime_titles(genre)
+            .iter()
+            .any(|&seed| normalize_seed_match_text(seed) == norm)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn has_word_bounded_match(haystack: &str, needle: &str) -> bool {
     if haystack.is_empty() || needle.is_empty() {
         return false;
@@ -793,7 +817,7 @@ impl ImdbClient {
         parse_omdb_search_response(&val, page)
     }
 
-    async fn fetch_omdb_title_details(
+    pub(crate) async fn fetch_omdb_title_details(
         &self,
         api_key: &str,
         imdb_id: &str,
@@ -1443,6 +1467,13 @@ pub async fn fetch_wikipedia_synopsis(
     wikidata_desc
 }
 
+fn tvmaze_show_is_animation_type(val: &Value) -> bool {
+    val.get("type")
+        .and_then(Value::as_str)
+        .map(|t| t.trim().eq_ignore_ascii_case("animation"))
+        .unwrap_or(false)
+}
+
 /// Parses a single TVMaze show JSON object (with optional `_embedded.cast`) into a partial `MediaItem`.
 pub fn parse_tvmaze_show_json(val: &Value) -> Option<MediaItem> {
     let mut item = empty_keyless_media_item("tv", false, "TVMaze");
@@ -1537,10 +1568,37 @@ pub fn parse_tvmaze_show_json(val: &Value) -> Option<MediaItem> {
         }
     }
 
+    let is_anim = tvmaze_show_is_animation_type(val)
+        || item
+            .genres
+            .iter()
+            .any(|g| g.eq_ignore_ascii_case("Animation") || g.eq_ignore_ascii_case("Anime"));
+    let is_jp = val
+        .get("network")
+        .and_then(|n| n.get("country"))
+        .and_then(|c| c.get("code"))
+        .and_then(Value::as_str)
+        .map(|c| c.trim().eq_ignore_ascii_case("JP"))
+        .unwrap_or(false)
+        || val
+            .get("webChannel")
+            .and_then(|w| w.get("country"))
+            .and_then(|c| c.get("code"))
+            .and_then(Value::as_str)
+            .map(|c| c.trim().eq_ignore_ascii_case("JP"))
+            .unwrap_or(false)
+        || val
+            .get("language")
+            .and_then(Value::as_str)
+            .map(|l| l.trim().eq_ignore_ascii_case("japanese"))
+            .unwrap_or(false);
+    item.is_anime = is_anim && is_jp;
+
     if item.overview.is_empty()
         && item.genres.is_empty()
         && item.runtime <= 0
         && item.cast.is_empty()
+        && !item.is_anime
     {
         None
     } else {
@@ -2187,12 +2245,13 @@ async fn populate_tvmaze_seasons(client: &reqwest::Client, show_id: i64, item: &
     }
 }
 
-/// Keyless TVMaze lookup for Web Series (`media_type == "tv"`).
-pub async fn fetch_tvmaze_details(
+/// Keyless TVMaze lookup for Web Series (`media_type == "tv"`), also reporting whether
+/// TVMaze classified the show's `type` as `"Animation"`.
+pub async fn fetch_tvmaze_details_with_animation_flag(
     client: &reqwest::Client,
     imdb_id: &str,
     title: &str,
-) -> Option<MediaItem> {
+) -> Option<(MediaItem, bool)> {
     let clean_imdb = imdb_id.trim();
     if clean_imdb.starts_with("tt") {
         let lookup_url = format!(
@@ -2201,18 +2260,21 @@ pub async fn fetch_tvmaze_details(
         );
         if let Some(lookup_val) = send_keyless_json_get(client, &lookup_url).await {
             let show_id = lookup_val.get("id").and_then(Value::as_i64).unwrap_or(0);
+            let lookup_is_anim_type = tvmaze_show_is_animation_type(&lookup_val);
             if show_id > 0 && lookup_val.get("_embedded").is_none() {
                 let embed_url = format!("https://api.tvmaze.com/shows/{show_id}?embed=cast");
                 if let Some(full_val) = send_keyless_json_get(client, &embed_url).await {
+                    let is_anim_type =
+                        tvmaze_show_is_animation_type(&full_val) || lookup_is_anim_type;
                     if let Some(mut parsed) = parse_tvmaze_show_json(&full_val) {
                         populate_tvmaze_seasons(client, show_id, &mut parsed).await;
-                        return Some(parsed);
+                        return Some((parsed, is_anim_type));
                     }
                 }
             }
             if let Some(mut parsed) = parse_tvmaze_show_json(&lookup_val) {
                 populate_tvmaze_seasons(client, show_id, &mut parsed).await;
-                return Some(parsed);
+                return Some((parsed, lookup_is_anim_type));
             }
         }
     }
@@ -2225,14 +2287,26 @@ pub async fn fetch_tvmaze_details(
         );
         if let Some(val) = send_keyless_json_get(client, &search_url).await {
             let show_id = val.get("id").and_then(Value::as_i64).unwrap_or(0);
+            let is_anim_type = tvmaze_show_is_animation_type(&val);
             if let Some(mut parsed) = parse_tvmaze_show_json(&val) {
                 populate_tvmaze_seasons(client, show_id, &mut parsed).await;
-                return Some(parsed);
+                return Some((parsed, is_anim_type));
             }
         }
     }
 
     None
+}
+
+/// Keyless TVMaze lookup for Web Series (`media_type == "tv"`).
+pub async fn fetch_tvmaze_details(
+    client: &reqwest::Client,
+    imdb_id: &str,
+    title: &str,
+) -> Option<MediaItem> {
+    fetch_tvmaze_details_with_animation_flag(client, imdb_id, title)
+        .await
+        .map(|(item, _)| item)
 }
 
 /// Parses an AniList GraphQL `Media.bannerImage` payload into a clean HTTPS/HTTP URL.
@@ -2563,6 +2637,83 @@ pub async fn fetch_jikan_search(
         .map_err(|e| format!("Failed parsing Jikan search JSON: {e}"))?;
     let (items, _) = parse_jikan_anime_list_response(&val);
     Ok(items)
+}
+
+/// Returns `true` if a Jikan `/v4/anime?q=...&limit=5` response contains an exact
+/// normalized `title` or `title_english` match (and matching `release_year` when both
+/// are non-empty).
+pub fn parse_jikan_exact_anime_match(val: &Value, target_title: &str, target_year: &str) -> bool {
+    let target_norm = normalize_title_for_match(target_title);
+    if target_norm.is_empty() {
+        return false;
+    }
+    let Some(data) = val.get("data").and_then(Value::as_array) else {
+        return false;
+    };
+    let target_year_clean = target_year.trim();
+
+    for entry in data {
+        let main_norm = entry
+            .get("title")
+            .and_then(Value::as_str)
+            .map(normalize_title_for_match)
+            .unwrap_or_default();
+        let en_norm = entry
+            .get("title_english")
+            .and_then(Value::as_str)
+            .map(normalize_title_for_match)
+            .unwrap_or_default();
+
+        if main_norm != target_norm && en_norm != target_norm {
+            continue;
+        }
+
+        let entry_year = entry
+            .get("year")
+            .and_then(Value::as_i64)
+            .or_else(|| {
+                entry
+                    .get("aired")
+                    .and_then(|a| a.get("prop"))
+                    .and_then(|p| p.get("from"))
+                    .and_then(|f| f.get("year"))
+                    .and_then(Value::as_i64)
+            })
+            .map(|y| y.to_string())
+            .unwrap_or_default();
+
+        if !target_year_clean.is_empty()
+            && !entry_year.is_empty()
+            && entry_year != target_year_clean
+        {
+            continue;
+        }
+        return true;
+    }
+
+    false
+}
+
+/// Verifies against Jikan `/v4/anime?q={title}&limit=5` accepting only an exact
+/// normalized `title` or `title_english` match (and matching `release_year` if both
+/// are non-empty).
+pub async fn verify_jikan_exact_anime_match(
+    client: &reqwest::Client,
+    title: &str,
+    year: &str,
+) -> bool {
+    let clean_title = title.trim();
+    if clean_title.is_empty() {
+        return false;
+    }
+    let url = format!(
+        "https://api.jikan.moe/v4/anime?q={}&limit=5",
+        encode_uri_component(clean_title)
+    );
+    let Some(val) = send_keyless_json_get(client, &url).await else {
+        return false;
+    };
+    parse_jikan_exact_anime_match(&val, clean_title, year)
 }
 
 /// Keyless Jikan (MyAnimeList) lookup for Anime (`is_anime == true`), walking sequel/prequel
@@ -3439,6 +3590,99 @@ mod tests {
             parsed.cast[0].profile_path,
             "https://static.tvmaze.com/cast/bryan.jpg"
         );
+        assert!(!parsed.is_anime);
+    }
+
+    #[test]
+    fn parse_tvmaze_show_json_distinguishes_japanese_anime_from_western_animation() {
+        let jp_network_anime = serde_json::json!({
+            "id": 70001,
+            "name": "My Instant Death Ability Is Overpowered",
+            "type": "Animation",
+            "language": "Japanese",
+            "premiered": "2024-01-05",
+            "averageRuntime": 24,
+            "genres": ["Anime", "Action", "Fantasy"],
+            "network": { "name": "Tokyo MX", "country": { "code": "JP" } },
+            "summary": "<p>An ordinary high school student awakens an instant death ability.</p>",
+            "externals": { "imdb": "tt29927100" }
+        });
+        let parsed_jp =
+            parse_tvmaze_show_json(&jp_network_anime).expect("should parse Japanese anime");
+        assert!(parsed_jp.is_anime);
+
+        let jp_lang_only_anime = serde_json::json!({
+            "id": 70002,
+            "name": "Test JP WebChannel Anime",
+            "type": "Animation",
+            "language": "Japanese",
+            "genres": ["Adventure"],
+            "webChannel": { "name": "ABEMA", "country": { "code": "JP" } }
+        });
+        let parsed_jp_web =
+            parse_tvmaze_show_json(&jp_lang_only_anime).expect("should parse JP webChannel anime");
+        assert!(parsed_jp_web.is_anime);
+
+        let jp_language_no_country = serde_json::json!({
+            "id": 70003,
+            "name": "Language Only Anime",
+            "type": "Animation",
+            "language": "Japanese",
+            "genres": []
+        });
+        let parsed_lang =
+            parse_tvmaze_show_json(&jp_language_no_country).expect("should parse JP language anime");
+        assert!(parsed_lang.is_anime);
+
+        let western_arcane = serde_json::json!({
+            "id": 43865,
+            "name": "Arcane",
+            "type": "Animation",
+            "language": "English",
+            "premiered": "2021-11-06",
+            "averageRuntime": 42,
+            "genres": ["Drama", "Action", "Science-Fiction"],
+            "network": null,
+            "webChannel": { "name": "Netflix", "country": { "code": "US" } },
+            "summary": "<p>Set in utopian Piltover and the oppressed underground of Zaun.</p>",
+            "externals": { "imdb": "tt11126994" }
+        });
+        let parsed_arcane =
+            parse_tvmaze_show_json(&western_arcane).expect("should parse Arcane");
+        assert!(!parsed_arcane.is_anime);
+    }
+
+    #[test]
+    fn parse_jikan_exact_anime_match_requires_exact_title_and_matching_year() {
+        let payload = serde_json::json!({
+            "data": [
+                {
+                    "title": "Sokushi Cheat ga Saikyou sugite, Isekai no Yatsura ga Marude Aite ni Naranai n desu ga.",
+                    "title_english": "My Instant Death Ability Is Overpowered",
+                    "year": 2024
+                }
+            ]
+        });
+        assert!(parse_jikan_exact_anime_match(
+            &payload,
+            "My Instant Death Ability Is Overpowered",
+            "2024"
+        ));
+        assert!(parse_jikan_exact_anime_match(
+            &payload,
+            "My Instant Death Ability Is Overpowered",
+            ""
+        ));
+        assert!(!parse_jikan_exact_anime_match(
+            &payload,
+            "My Instant Death Ability Is Overpowered",
+            "2019"
+        ));
+        assert!(!parse_jikan_exact_anime_match(
+            &payload,
+            "Instant Death",
+            "2024"
+        ));
     }
 
     #[test]
