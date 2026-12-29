@@ -448,6 +448,120 @@ impl TmdbClient {
         let parsed = parse_paginated_list(&val, Some(normalized_type), false)?;
         Ok(parsed.items)
     }
+
+    pub async fn fetch_clean_backdrop(
+        &self,
+        api_key: &str,
+        media_type: &str,
+        tmdb_id: i64,
+    ) -> Result<Option<String>, String> {
+        if api_key.trim().is_empty() || tmdb_id <= 0 {
+            return Ok(None);
+        }
+        let normalized_type = if media_type == "tv" { "tv" } else { "movie" };
+        let path = format!("/{normalized_type}/{tmdb_id}/images");
+        let mut val = self
+            .get_json(
+                api_key,
+                &path,
+                &[("include_image_language", "en-US,null".to_string())],
+            )
+            .await?;
+        let mut backdrops = parse_tmdb_image_list(&val);
+        if backdrops.is_empty() {
+            val = self
+                .get_json(
+                    api_key,
+                    &path,
+                    &[("include_image_language", "en,null".to_string())],
+                )
+                .await?;
+            backdrops = parse_tmdb_image_list(&val);
+        }
+        Ok(select_best_tmdb_backdrop(&backdrops))
+    }
+}
+
+#[derive(Debug, Clone, serde::Deserialize, PartialEq)]
+pub struct TmdbImageInfo {
+    #[serde(default)]
+    pub file_path: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub aspect_ratio: f32,
+    #[serde(default)]
+    pub iso_639_1: Option<String>,
+    #[serde(default)]
+    pub vote_average: f32,
+    #[serde(default)]
+    pub vote_count: u32,
+}
+
+pub fn parse_tmdb_image_list(val: &Value) -> Vec<TmdbImageInfo> {
+    val.get("backdrops")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|entry| serde_json::from_value::<TmdbImageInfo>(entry.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn select_best_tmdb_backdrop(backdrops: &[TmdbImageInfo]) -> Option<String> {
+    let target_ar = 16.0_f32 / 9.0_f32;
+    let best = backdrops
+        .iter()
+        .filter_map(|b| {
+            let path = b.file_path.trim();
+            if path.is_empty() || b.width < 600 {
+                return None;
+            }
+            let ar = if b.aspect_ratio > 0.0 {
+                b.aspect_ratio
+            } else if b.height > 0 {
+                b.width as f32 / b.height as f32
+            } else {
+                0.0
+            };
+            if ar < 1.35 {
+                return None;
+            }
+            let lang_tier: u8 = match b.iso_639_1.as_deref().map(str::trim) {
+                None | Some("") => 3,
+                Some(lang)
+                    if lang.eq_ignore_ascii_case("en") || lang.eq_ignore_ascii_case("en-US") =>
+                {
+                    2
+                }
+                Some(_) => 1,
+            };
+            let in_ideal_ar = (1.45..=2.15).contains(&ar);
+            let is_hd = b.width >= 1280;
+            let area = (b.width as u64).saturating_mul(b.height as u64);
+            let ar_dist = (ar - target_ar).abs();
+            Some((b, lang_tier, in_ideal_ar, is_hd, area, ar_dist))
+        })
+        .max_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| a.0.vote_count.cmp(&b.0.vote_count))
+                .then_with(|| a.0.vote_average.total_cmp(&b.0.vote_average))
+                .then_with(|| a.4.cmp(&b.4))
+                .then_with(|| b.5.total_cmp(&a.5))
+        })?;
+
+    let clean_path = best.0.file_path.trim();
+    let prefixed = if clean_path.starts_with('/') {
+        clean_path.to_string()
+    } else {
+        format!("/{clean_path}")
+    };
+    Some(format!("https://image.tmdb.org/t/p/w1280{prefixed}"))
 }
 
 pub fn parse_tmdb_season_episodes_json(val: &Value) -> Vec<(i32, i32)> {
@@ -1139,5 +1253,89 @@ mod tests {
         assert_eq!(parsed.items.len(), 1);
         assert_eq!(parsed.items[0].title, "Arrival");
         assert_eq!(parsed.items[0].media_type, "movie");
+    }
+
+    #[test]
+    fn select_best_tmdb_backdrop_prefers_textless_16_9_and_rejects_vertical() {
+        let candidates = vec![
+            TmdbImageInfo {
+                file_path: "/vertical_poster.jpg".to_string(),
+                width: 1000,
+                height: 1500,
+                aspect_ratio: 0.67,
+                iso_639_1: None,
+                vote_average: 9.0,
+                vote_count: 500,
+            },
+            TmdbImageInfo {
+                file_path: "/english_text.jpg".to_string(),
+                width: 1920,
+                height: 1080,
+                aspect_ratio: 1.778,
+                iso_639_1: Some("en".to_string()),
+                vote_average: 8.5,
+                vote_count: 100,
+            },
+            TmdbImageInfo {
+                file_path: "/foreign_text.jpg".to_string(),
+                width: 3840,
+                height: 2160,
+                aspect_ratio: 1.778,
+                iso_639_1: Some("fr".to_string()),
+                vote_average: 9.5,
+                vote_count: 200,
+            },
+            TmdbImageInfo {
+                file_path: "/textless_lower_votes.jpg".to_string(),
+                width: 1920,
+                height: 1080,
+                aspect_ratio: 1.778,
+                iso_639_1: None,
+                vote_average: 7.0,
+                vote_count: 10,
+            },
+            TmdbImageInfo {
+                file_path: "/textless_best.jpg".to_string(),
+                width: 1920,
+                height: 1080,
+                aspect_ratio: 1.778,
+                iso_639_1: None,
+                vote_average: 7.8,
+                vote_count: 42,
+            },
+        ];
+        assert_eq!(
+            select_best_tmdb_backdrop(&candidates).as_deref(),
+            Some("https://image.tmdb.org/t/p/w1280/textless_best.jpg")
+        );
+
+        let only_vertical = vec![candidates[0].clone()];
+        assert_eq!(select_best_tmdb_backdrop(&only_vertical), None);
+
+        // Tie-breaker by vote_average then pixel area
+        let tie_candidates = vec![
+            TmdbImageInfo {
+                file_path: "/hd_1280.jpg".to_string(),
+                width: 1280,
+                height: 720,
+                aspect_ratio: 1.778,
+                iso_639_1: Some("".to_string()),
+                vote_average: 8.0,
+                vote_count: 20,
+            },
+            TmdbImageInfo {
+                file_path: "/fhd_1920.jpg".to_string(),
+                width: 1920,
+                height: 1080,
+                aspect_ratio: 1.778,
+                iso_639_1: None,
+                vote_average: 8.0,
+                vote_count: 20,
+            },
+        ];
+        assert_eq!(
+            select_best_tmdb_backdrop(&tie_candidates).as_deref(),
+            Some("https://image.tmdb.org/t/p/w1280/fhd_1920.jpg")
+        );
     }
 }

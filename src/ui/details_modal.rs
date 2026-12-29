@@ -1,4 +1,5 @@
 use crate::image_cache::ImageCache;
+use crate::media_service::has_distinct_backdrop;
 use crate::models::{
     clamp_season_and_episode, format_timestamp, parse_timestamp, AppEvent, LibraryEntry,
     MediaGenre, MediaItem, WatchPriority, WatchProvider, WatchStatus,
@@ -7,6 +8,12 @@ pub use crate::trailer_player::supports_inline_trailer;
 use crate::trailer_player::{
     extract_youtube_video_id, playable_trailer_video_id, set_session_muted, HeroStageMeta,
     InlineTrailerPlayer, TrailerIpcEvent,
+};
+use crate::ui::hero_banner::{
+    ambient_blur_uv_rect, build_feathered_panoramic_mesh, build_left_cinema_fade_mesh,
+    build_top_edge_vignette_mesh, build_vertical_cinema_melt_mesh, classify_hero_banner_mode,
+    compute_landscape_cover_uv, compute_panoramic_fit_rect, compute_poster_rect,
+    paint_rounded_poster_card, HeroBannerMode,
 };
 use crate::ui::theme;
 use egui::{
@@ -92,6 +99,7 @@ pub struct DetailsViewState {
     pub trailer_player: Option<InlineTrailerPlayer>,
     pub opened_at: std::time::Instant,
     pub origin_rect: Option<egui::Rect>,
+    pub resolved_hero_backdrop: Option<Option<String>>,
 }
 
 impl DetailsViewState {
@@ -198,6 +206,7 @@ impl DetailsViewState {
                     trailer_player: None,
                     opened_at: std::time::Instant::now(),
                     origin_rect: None,
+                    resolved_hero_backdrop: None,
                 }
             }
             None => {
@@ -226,6 +235,7 @@ impl DetailsViewState {
                     trailer_player: None,
                     opened_at: std::time::Instant::now(),
                     origin_rect: None,
+                    resolved_hero_backdrop: None,
                 }
             }
         }
@@ -990,7 +1000,19 @@ fn draw_hero_card(
 
     let bg_base_idx = ui.painter().add(Shape::Noop);
     let bg_img_idx = ui.painter().add(Shape::Noop);
-    let bg_scrim_idx = ui.painter().add(Shape::Noop);
+    let bg_pano_idx = ui.painter().add(Shape::Noop);
+    let bg_top_fade_idx = ui.painter().add(Shape::Noop);
+    let bg_left_fade_idx = ui.painter().add(Shape::Noop);
+    let bg_bottom_fade_idx = ui.painter().add(Shape::Noop);
+
+    let viewport_h = ctx.viewport_rect().height().max(600.0);
+    let hero_h = (viewport_h * 0.44).clamp(340.0, 460.0);
+    let poster_tex = image_cache
+        .get_or_request_with_size(ctx, "w500", &state.item.poster_path, runtime, tx)
+        .or_else(|| image_cache.get_cached_with_size("w342", &state.item.poster_path));
+    let poster_aspect = poster_tex.map(|t| t.size.x / t.size.y.max(1.0));
+    let (poster_w, poster_h) = compute_poster_rect(hero_h, poster_aspect, 340.0, 240.0);
+    let poster_size = vec2(poster_w, poster_h);
 
     let hero_resp = egui::Frame::new()
         .fill(Color32::TRANSPARENT)
@@ -1001,47 +1023,22 @@ fn draw_hero_card(
             let inner_w = (content_w - 44.0).max(260.0);
             ui.set_width(inner_w);
             ui.set_max_width(inner_w);
-            ui.set_min_height(HERO_MIN_HEIGHT - 40.0);
+            ui.set_min_height((hero_h - 40.0).max(HERO_MIN_HEIGHT - 40.0));
 
             ui.scope(|ui| {
                 ui.spacing_mut().item_spacing = vec2(24.0, 0.0);
                 ui.horizontal_top(|ui| {
-                    // Left — Poster (210.0 x 304.0)
-                    let poster_size = vec2(210.0, 304.0);
+                    // Left — Crisp uncropped 2:3 rounded poster
                     let (poster_rect, _) = ui.allocate_exact_size(poster_size, Sense::hover());
-                    if let Some(tid) = image_cache.get_or_request(
-                        ctx,
-                        "w500",
-                        &state.item.poster_path,
-                        runtime,
-                        tx,
-                    ) {
-                        egui::Image::new((tid, poster_size))
-                            .corner_radius(CornerRadius::same(12))
-                            .paint_at(ui, poster_rect);
-                    } else {
-                        ui.painter().rect_filled(
-                            poster_rect,
-                            CornerRadius::same(12),
-                            Color32::from_rgb(0x1B, 0x22, 0x2F),
-                        );
-                        ui.painter().text(
-                            poster_rect.center(),
-                            Align2::CENTER_CENTER,
-                            "No Poster",
-                            egui::FontId::proportional(13.5),
-                            theme::TEXT_MUTED,
-                        );
-                    }
-                    ui.painter().rect_stroke(
+                    paint_rounded_poster_card(
+                        ui,
                         poster_rect,
                         CornerRadius::same(12),
-                        Stroke::new(1.5, Color32::from_rgb(0x33, 0x41, 0x55)),
-                        StrokeKind::Inside,
+                        poster_tex,
                     );
 
                     // Right — Info & Action Buttons Column (capped at 560px)
-                    let avail_info_w = (inner_w - 210.0 - 24.0).max(220.0);
+                    let avail_info_w = (inner_w - poster_w - 24.0).max(220.0);
                     let info_w = avail_info_w.min(HERO_MAX_INFO_WIDTH);
                     ui.vertical(|ui| {
                         ui.set_width(info_w);
@@ -1445,68 +1442,91 @@ fn draw_hero_card(
         });
 
     let hero_rect = hero_resp.response.rect;
-    ui.painter().set(
-        bg_base_idx,
-        Shape::rect_filled(hero_rect, CornerRadius::same(14), Color32::from_rgb(0x0F, 0x14, 0x1C)),
-    );
+    let hero_rounding = CornerRadius::same(14);
+    ui.painter()
+        .set(bg_base_idx, Shape::rect_filled(hero_rect, hero_rounding, theme::BG_WINDOW));
 
-    let backdrop_trimmed = state.item.backdrop_path.trim();
-    let poster_trimmed = state.item.poster_path.trim();
-    let banner_source = if !backdrop_trimmed.is_empty() {
-        backdrop_trimmed
-    } else {
-        poster_trimmed
+    let resolved_bg: Option<&str> = match state.resolved_hero_backdrop.as_ref() {
+        Some(Some(url)) => Some(url.as_str()),
+        Some(None) => None,
+        None => has_distinct_backdrop(&state.item.backdrop_path, &state.item.poster_path)
+            .then_some(state.item.backdrop_path.trim()),
     };
 
-    if !banner_source.is_empty() {
-        let banner_tid = image_cache
-            .get_cached("banner", banner_source)
-            .or_else(|| {
-                if !backdrop_trimmed.is_empty() {
-                    image_cache
-                        .get_or_request_hero_banner(ctx, banner_source, runtime, tx)
-                        .or_else(|| image_cache.get_or_request(ctx, "w780", banner_source, runtime, tx))
-                } else {
-                    image_cache.get_or_request(ctx, "banner", banner_source, runtime, tx)
-                }
-            })
-            .or_else(|| {
-                (!poster_trimmed.is_empty())
-                    .then(|| {
-                        image_cache
-                            .get_cached("w500", poster_trimmed)
-                            .or_else(|| {
-                                image_cache.get_or_request(ctx, "w342", poster_trimmed, runtime, tx)
-                            })
-                    })
-                    .flatten()
-            });
+    let mut painted_bg = false;
+    if let Some(bg_url) = resolved_bg {
+        let bg_tex = image_cache
+            .get_or_request_with_size(ctx, "w1280", bg_url, runtime, tx)
+            .or_else(|| image_cache.get_cached_with_size("banner", bg_url))
+            .or_else(|| image_cache.get_cached_with_size("w780", bg_url));
 
-        if let Some(tid) = banner_tid {
-            let tex_size = ctx
-                .tex_manager()
-                .read()
-                .meta(tid)
-                .filter(|m| m.resolution[0] > 0 && m.resolution[1] > 0)
-                .map(|m| vec2(m.resolution[0] as f32, m.resolution[1] as f32))
-                .unwrap_or_else(|| vec2(1280.0, 720.0));
-            let uv = compute_cover_uv_with_focal(tex_size, hero_rect, 0.65, 0.30);
-            ui.painter().set(
-                bg_img_idx,
-                Shape::Rect(
-                    egui::epaint::RectShape::filled(hero_rect, CornerRadius::same(14), Color32::WHITE)
-                        .with_texture(tid, uv),
-                ),
-            );
+        if let Some(cached) = bg_tex {
+            match classify_hero_banner_mode(cached.size.x, cached.size.y, false) {
+                HeroBannerMode::LandscapeFill => {
+                    let uv = compute_landscape_cover_uv(cached.size, hero_rect, 0.58, 0.26);
+                    ui.painter().set(
+                        bg_img_idx,
+                        Shape::Rect(
+                            egui::epaint::RectShape::filled(hero_rect, hero_rounding, Color32::WHITE)
+                                .with_texture(cached.id, uv),
+                        ),
+                    );
+                    painted_bg = true;
+                }
+                HeroBannerMode::PanoramicFitWithAmbient => {
+                    if let Some(amb_tid) =
+                        image_cache.get_or_request_ambient_blur(ctx, "w1280", bg_url, runtime, tx)
+                    {
+                        ui.painter().set(
+                            bg_img_idx,
+                            Shape::Rect(
+                                egui::epaint::RectShape::filled(
+                                    hero_rect,
+                                    hero_rounding,
+                                    Color32::WHITE,
+                                )
+                                .with_texture(amb_tid, ambient_blur_uv_rect()),
+                            ),
+                        );
+                    }
+                    let pano_rect = compute_panoramic_fit_rect(cached.size, hero_rect, 0.86);
+                    ui.painter()
+                        .set(bg_pano_idx, build_feathered_panoramic_mesh(pano_rect, cached.id));
+                    painted_bg = true;
+                }
+                HeroBannerMode::PortraitAmbientBlur => {}
+            }
         }
     }
 
-    ui.painter().set(bg_scrim_idx, build_hero_scrim_mesh(hero_rect, 14.0));
-    ui.painter().rect_stroke(
-        hero_rect,
-        CornerRadius::same(14),
-        Stroke::new(1.0, Color32::from_rgb(0x25, 0x2E, 0x3D)),
-        StrokeKind::Inside,
+    if !painted_bg {
+        let poster_trimmed = state.item.poster_path.trim();
+        if !poster_trimmed.is_empty() {
+            if let Some(amb_tid) =
+                image_cache.get_or_request_ambient_blur(ctx, "w500", poster_trimmed, runtime, tx)
+            {
+                ui.painter().set(
+                    bg_img_idx,
+                    Shape::Rect(
+                        egui::epaint::RectShape::filled(hero_rect, hero_rounding, Color32::WHITE)
+                            .with_texture(amb_tid, ambient_blur_uv_rect()),
+                    ),
+                );
+            }
+        }
+    }
+
+    ui.painter().set(
+        bg_top_fade_idx,
+        build_top_edge_vignette_mesh(hero_rect, 14.0, theme::BG_WINDOW),
+    );
+    ui.painter().set(
+        bg_left_fade_idx,
+        build_left_cinema_fade_mesh(hero_rect, 14.0, theme::BG_WINDOW),
+    );
+    ui.painter().set(
+        bg_bottom_fade_idx,
+        build_vertical_cinema_melt_mesh(hero_rect, 14.0, theme::BG_WINDOW, 255),
     );
 
     if !suppress_trailer && (state.item.trailer_url.is_some() || state.is_loading_details) {
@@ -3450,35 +3470,6 @@ fn widescreen_container_metrics(available_width: f32) -> (f32, f32) {
     (content_w, side_pad)
 }
 
-fn compute_cover_uv_with_focal(
-    tex_size: egui::Vec2,
-    target_rect: Rect,
-    focal_x: f32,
-    focal_y: f32,
-) -> Rect {
-    if tex_size.x <= 0.0 || tex_size.y <= 0.0 {
-        return Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-    }
-    let tex_aspect = tex_size.x / tex_size.y.max(1.0);
-    let rect_aspect = target_rect.width() / target_rect.height().max(1.0);
-    if tex_aspect < rect_aspect {
-        let uv_h = (tex_aspect / rect_aspect).clamp(0.18, 1.0);
-        let uv_top = ((1.0 - uv_h) * focal_y).clamp(0.0, 1.0 - uv_h);
-        let uv_bottom = (uv_top + uv_h).clamp(0.0, 1.0);
-        Rect::from_min_max(Pos2::new(0.0, uv_top), Pos2::new(1.0, uv_bottom))
-    } else {
-        let uv_w = (rect_aspect / tex_aspect).clamp(0.18, 1.0);
-        let uv_left = ((1.0 - uv_w) * focal_x).clamp(0.0, 1.0 - uv_w);
-        let uv_right = (uv_left + uv_w).clamp(0.0, 1.0);
-        Rect::from_min_max(Pos2::new(uv_left, 0.0), Pos2::new(uv_right, 1.0))
-    }
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn compute_cover_uv(tex_size: egui::Vec2, target_rect: Rect, focal_y: f32) -> Rect {
-    compute_cover_uv_with_focal(tex_size, target_rect, 0.5, focal_y)
-}
-
 pub fn cover_uv_rect(ctx: &egui::Context, tid: egui::TextureId, target_rect: Rect) -> Rect {
     let tex_size = ctx
         .tex_manager()
@@ -3487,72 +3478,7 @@ pub fn cover_uv_rect(ctx: &egui::Context, tid: egui::TextureId, target_rect: Rec
         .filter(|m| m.resolution[0] > 0 && m.resolution[1] > 0)
         .map(|m| vec2(m.resolution[0] as f32, m.resolution[1] as f32))
         .unwrap_or_else(|| vec2(1000.0, 1500.0));
-    compute_cover_uv_with_focal(tex_size, target_rect, 0.5, 0.24)
-}
-
-fn scrim_color_at_fraction(x_frac: f32) -> Color32 {
-    let f = x_frac.clamp(0.0, 1.0);
-    let alpha = if f <= 0.46 {
-        242.0
-    } else if f <= 0.66 {
-        let t = (f - 0.46) / 0.20;
-        242.0 + (145.0 - 242.0) * t
-    } else {
-        let t = (f - 0.66) / 0.34;
-        145.0 + (45.0 - 145.0) * t
-    };
-    Color32::from_rgba_unmultiplied(15, 20, 28, alpha.round() as u8)
-}
-
-fn build_hero_scrim_mesh(rect: Rect, radius: f32) -> Shape {
-    let w = rect.width().max(1.0);
-    let h = rect.height().max(1.0);
-    let r = radius.min(w * 0.5).min(h * 0.5);
-
-    let mut xs = Vec::with_capacity(20);
-    let corner_steps = 6usize;
-    for i in 0..=corner_steps {
-        let theta = std::f32::consts::FRAC_PI_2 * (i as f32 / corner_steps as f32);
-        xs.push(rect.left() + r * (1.0 - theta.cos()));
-    }
-    let mid1 = rect.left() + w * 0.46;
-    let mid2 = rect.left() + w * 0.66;
-    if mid1 > rect.left() + r && mid1 < rect.right() - r {
-        xs.push(mid1);
-    }
-    if mid2 > rect.left() + r && mid2 < rect.right() - r {
-        xs.push(mid2);
-    }
-    for i in 0..=corner_steps {
-        let theta = std::f32::consts::FRAC_PI_2 * (i as f32 / corner_steps as f32);
-        xs.push(rect.right() - r * (1.0 - theta.sin()));
-    }
-    xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    xs.dedup_by(|a, b| (*a - *b).abs() < 0.05);
-
-    let mut mesh = egui::epaint::Mesh::default();
-    for (idx, &x) in xs.iter().enumerate() {
-        let dy = if x < rect.left() + r {
-            let dx = (rect.left() + r) - x;
-            r - (r * r - dx * dx).max(0.0).sqrt()
-        } else if x > rect.right() - r {
-            let dx = x - (rect.right() - r);
-            r - (r * r - dx * dx).max(0.0).sqrt()
-        } else {
-            0.0
-        };
-        let top_y = rect.top() + dy;
-        let bot_y = rect.bottom() - dy;
-        let col = scrim_color_at_fraction((x - rect.left()) / w);
-        mesh.colored_vertex(Pos2::new(x, top_y), col);
-        mesh.colored_vertex(Pos2::new(x, bot_y), col);
-        if idx > 0 {
-            let base = ((idx - 1) * 2) as u32;
-            mesh.add_triangle(base, base + 1, base + 2);
-            mesh.add_triangle(base + 1, base + 3, base + 2);
-        }
-    }
-    Shape::mesh(mesh)
+    compute_landscape_cover_uv(tex_size, target_rect, 0.5, 0.24)
 }
 
 fn format_duration_parts(item: &MediaItem) -> Vec<String> {
@@ -3575,7 +3501,7 @@ fn format_duration_parts(item: &MediaItem) -> Vec<String> {
             parts.push(format!("{} {word}", item.total_episodes));
         }
         if item.runtime > 0 {
-            parts.push(format!("~{}m / ep", item.runtime));
+            parts.push(format!("~{}m\u{00A0}/\u{00A0}ep", item.runtime));
         }
     } else if item.runtime > 0 {
         let hrs = item.runtime / 60;
@@ -4847,7 +4773,7 @@ mod tests {
     #[test]
     fn compute_cover_uv_preserves_aspect_and_upper_focal_for_portrait_poster() {
         let hero_rect = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 350.0));
-        let uv = compute_cover_uv(vec2(500.0, 750.0), hero_rect, 0.24);
+        let uv = compute_landscape_cover_uv(vec2(500.0, 750.0), hero_rect, 0.5, 0.24);
 
         assert!(uv.min.x >= 0.0 && uv.max.x <= 1.0);
         assert!(uv.min.y >= 0.0 && uv.max.y <= 1.0);
@@ -4858,7 +4784,7 @@ mod tests {
 
         // Landscape texture inside narrower target -> horizontal center crop
         let narrow_rect = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 400.0));
-        let land_uv = compute_cover_uv(vec2(1600.0, 900.0), narrow_rect, 0.24);
+        let land_uv = compute_landscape_cover_uv(vec2(1600.0, 900.0), narrow_rect, 0.5, 0.24);
         assert!((land_uv.min.y - 0.0).abs() < 1e-5);
         assert!((land_uv.max.y - 1.0).abs() < 1e-5);
         assert!(land_uv.min.x > 0.0 && land_uv.max.x < 1.0);
@@ -4893,7 +4819,7 @@ mod tests {
     }
 
     #[test]
-    fn hero_banner_uses_poster_for_movie_series_and_anime_without_backdrop() {
+    fn hero_banner_uses_ambient_blur_for_poster_only_and_handles_all_three_modes() {
         use crate::image_cache::make_cache_key;
         use crate::models::DecodedImage;
 
@@ -4903,26 +4829,64 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         let mut cache = test_image_cache();
 
-        let cases = [
-            ("movie", false, "/movie_poster.jpg", "banner"),
-            ("tv", false, "/series_poster.jpg", "banner"),
-            ("tv", true, "/anime_poster.jpg", "w342"),
-        ];
+        let collect_all_textured = |shapes: &[egui::epaint::ClippedShape]| -> Vec<(Rect, Rect, egui::TextureId)> {
+            fn walk(shape: &Shape, out: &mut Vec<(Rect, Rect, egui::TextureId)>) {
+                match shape {
+                    Shape::Vec(children) => {
+                        for ch in children {
+                            walk(ch, out);
+                        }
+                    }
+                    Shape::Rect(rs) => {
+                        if let Some(ref brush) = rs.brush {
+                            if brush.fill_texture_id != egui::TextureId::default() {
+                                out.push((rs.rect, brush.uv, brush.fill_texture_id));
+                            }
+                        }
+                    }
+                    Shape::Mesh(mesh) => {
+                        if mesh.texture_id != egui::TextureId::default() {
+                            let bounds = mesh.calc_bounds();
+                            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                            out.push((bounds, uv, mesh.texture_id));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for cs in shapes {
+                walk(&cs.shape, &mut out);
+            }
+            out
+        };
 
-        for (media_type, is_anime, poster_path, preload_size) in cases {
-            let key = make_cache_key(preload_size, poster_path);
+        // 1. PortraitAmbientBlur: poster-only Movie, Series, Anime render ambient_blur across hero + crisp 2:3 poster
+        for (media_type, is_anime, poster_path) in [
+            ("movie", false, "/movie_poster.jpg"),
+            ("tv", false, "/series_poster.jpg"),
+            ("tv", true, "/anime_poster.jpg"),
+        ] {
             cache.on_image_ready(
                 &ctx,
-                key,
+                make_cache_key("w500", poster_path),
                 Ok(DecodedImage {
                     width: 500,
                     height: 750,
                     rgba: vec![180; 500 * 750 * 4],
                 }),
             );
-            let expected_tid = cache
-                .get_cached(preload_size, poster_path)
-                .expect("preloaded texture should exist");
+            cache.on_image_ready(
+                &ctx,
+                format!("ambient_blur:{poster_path}"),
+                Ok(DecodedImage {
+                    width: 64,
+                    height: 96,
+                    rgba: vec![90; 64 * 96 * 4],
+                }),
+            );
+            let expected_poster_tid = cache.get_cached("w500", poster_path).unwrap();
+            let expected_amb_tid = cache.get_cached("ambient_blur", poster_path).unwrap();
 
             let mut state = sample_details_state();
             state.item.media_type = media_type.to_string();
@@ -4951,21 +4915,131 @@ mod tests {
                     });
                 },
             );
-            let tex_rects = collect_textured_rects(&out.shapes);
+            let tex_rects = collect_all_textured(&out.shapes);
             out.textures_delta.clear();
 
-            let hero_banner = tex_rects
+            // Ambient blur fills hero width with inset 0.03..0.97 UVs
+            let hero_amb = tex_rects
                 .iter()
-                .find(|(rect, _, tid)| rect.width() > 800.0 && *tid == expected_tid)
-                .expect("expected full-bleed hero poster banner for category");
+                .find(|(rect, _, tid)| rect.width() > 800.0 && *tid == expected_amb_tid)
+                .expect("expected ambient_blur across hero background");
+            assert!((hero_amb.1.min.x - 0.03).abs() < 1e-4);
+            assert!((hero_amb.1.max.x - 0.97).abs() < 1e-4);
+
+            // Sharp poster is NEVER sliced into hero (>800px) — stays crisp 2:3 on left
             assert!(
-                hero_banner.1.min.y < 0.25 && hero_banner.1.max.y <= 1.0,
-                "expected upper-focal cover UV for hero banner, got {:?}",
-                hero_banner.1
+                !tex_rects
+                    .iter()
+                    .any(|(rect, _, tid)| rect.width() > 800.0 && *tid == expected_poster_tid),
+                "raw vertical poster must not be stretched across hero width"
             );
-            assert!((hero_banner.1.min.x - 0.0).abs() < 1e-5);
-            assert!((hero_banner.1.max.x - 1.0).abs() < 1e-5);
+            let poster_draw = tex_rects
+                .iter()
+                .find(|(rect, _, tid)| rect.width() < 400.0 && *tid == expected_poster_tid)
+                .expect("expected uncropped 2:3 poster card");
+            assert!((poster_draw.0.width() / poster_draw.0.height() - (2.0 / 3.0)).abs() < 0.02);
         }
+
+        // 2. LandscapeFill: 16:9 w1280 backdrop renders edge-to-edge
+        let bd_path = "/landscape_backdrop.jpg";
+        cache.on_image_ready(
+            &ctx,
+            make_cache_key("w1280", bd_path),
+            Ok(DecodedImage {
+                width: 1280,
+                height: 720,
+                rgba: vec![140; 1280 * 720 * 4],
+            }),
+        );
+        let bd_tid = cache.get_cached("w1280", bd_path).unwrap();
+        let mut land_state = sample_details_state();
+        land_state.item.poster_path = "/movie_poster.jpg".to_string();
+        land_state.resolved_hero_backdrop = Some(Some(bd_path.to_string()));
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 900.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_details_view(
+                        ui,
+                        None,
+                        &mut land_state,
+                        "Discover",
+                        "US",
+                        true,
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    );
+                });
+            },
+        );
+        let land_tex = collect_all_textured(&out.shapes);
+        out.textures_delta.clear();
+        assert!(land_tex
+            .iter()
+            .any(|(r, _, tid)| r.width() > 800.0 && *tid == bd_tid));
+
+        // 3. PanoramicFitWithAmbient: 1920x400 anime banner renders ambient blur + full-width feathered mesh
+        let pano_url = "https://s4.anilist.co/file/anilistcdn/media/anime/banner/99-test.jpg";
+        cache.on_image_ready(
+            &ctx,
+            make_cache_key("w1280", pano_url),
+            Ok(DecodedImage {
+                width: 1920,
+                height: 400,
+                rgba: vec![200; 1920 * 400 * 4],
+            }),
+        );
+        cache.on_image_ready(
+            &ctx,
+            format!("ambient_blur:{pano_url}"),
+            Ok(DecodedImage {
+                width: 96,
+                height: 24,
+                rgba: vec![70; 96 * 24 * 4],
+            }),
+        );
+        let pano_tid = cache.get_cached("w1280", pano_url).unwrap();
+        let pano_amb_tid = cache.get_cached("ambient_blur", pano_url).unwrap();
+        let mut pano_state = sample_details_state();
+        pano_state.item.media_type = "tv".to_string();
+        pano_state.item.is_anime = true;
+        pano_state.item.poster_path = "/anime_poster.jpg".to_string();
+        pano_state.resolved_hero_backdrop = Some(Some(pano_url.to_string()));
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 900.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_details_view(
+                        ui,
+                        None,
+                        &mut pano_state,
+                        "Discover",
+                        "US",
+                        true,
+                        &mut cache,
+                        &rt,
+                        &tx,
+                    );
+                });
+            },
+        );
+        let pano_tex = collect_all_textured(&out.shapes);
+        out.textures_delta.clear();
+        assert!(pano_tex
+            .iter()
+            .any(|(r, _, tid)| r.width() > 800.0 && *tid == pano_amb_tid));
+        let pano_mesh = pano_tex
+            .iter()
+            .find(|(r, _, tid)| r.width() > 800.0 && *tid == pano_tid)
+            .expect("expected feathered full-width panoramic mesh");
+        assert!((pano_mesh.0.width() / pano_mesh.0.height() - 4.8).abs() < 0.05);
     }
 
     #[test]
@@ -5003,19 +5077,28 @@ mod tests {
         let poster_path = "/series_anime_banner_poster.jpg";
         cache.on_image_ready(
             &ctx,
-            make_cache_key("banner", poster_path),
+            make_cache_key("w500", poster_path),
             Ok(DecodedImage {
                 width: 500,
                 height: 750,
                 rgba: vec![200; 500 * 750 * 4],
             }),
         );
+        cache.on_image_ready(
+            &ctx,
+            format!("ambient_blur:{poster_path}"),
+            Ok(DecodedImage {
+                width: 64,
+                height: 96,
+                rgba: vec![90; 64 * 96 * 4],
+            }),
+        );
         let expected_tid = cache
-            .get_cached("banner", poster_path)
-            .expect("poster banner texture should be cached");
+            .get_cached("ambient_blur", poster_path)
+            .expect("poster ambient_blur texture should be cached");
 
         let cases = [
-            // Anime with valid YouTube trailer -> video UI removed, poster banner shown
+            // Anime with valid YouTube trailer -> video UI removed, ambient poster banner shown
             (
                 "tv",
                 true,
@@ -5023,7 +5106,7 @@ mod tests {
             ),
             // Anime with no trailer
             ("tv", true, None),
-            // Web Series with valid YouTube trailer -> video UI removed, poster banner shown
+            // Web Series with valid YouTube trailer -> video UI removed, ambient poster banner shown
             (
                 "tv",
                 false,
@@ -5102,8 +5185,9 @@ mod tests {
             let hero_banner = tex_rects
                 .iter()
                 .find(|(rect, _, tid)| rect.width() > 800.0 && *tid == expected_tid)
-                .expect("poster should paint across full Hero Banner");
-            assert!(hero_banner.1.min.y < 0.25 && hero_banner.1.max.y <= 1.0);
+                .expect("ambient blur should paint across full Hero Banner");
+            assert!((hero_banner.1.min.x - 0.03).abs() < 1e-4);
+            assert!((hero_banner.1.max.x - 0.97).abs() < 1e-4);
         }
 
         // Movies still keep inline trailer enabled

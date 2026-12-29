@@ -2453,6 +2453,7 @@ mod tests {
                                 is_loading_more: false,
                                 error_message: None,
                                 library_statuses: &statuses,
+                                resolved_hero_backdrops: &Default::default(),
                             },
                             &mut cache,
                             &rt,

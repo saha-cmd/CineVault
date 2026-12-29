@@ -1,5 +1,5 @@
 use crate::google_drive::{DriveSyncSummary, GoogleDriveTokens};
-use crate::updater::ReleaseInfo;
+use crate::updater::{PendingWhatsNew, ReleaseInfo};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 use std::path::PathBuf;
@@ -1064,6 +1064,10 @@ pub enum AppEvent {
     SpotlightEnriched {
         item: MediaItem,
     },
+    HeroBackdropResolved {
+        identity_key: String,
+        url: Option<String>,
+    },
     AnchorAnimeDetected {
         imdb_id: String,
         tmdb_id: i64,
@@ -1092,6 +1096,8 @@ pub enum AppEvent {
     UpdateDownloadFinished {
         result: Result<(ReleaseInfo, PathBuf), String>,
     },
+    UpdateDownloadCancelled,
+    WhatsNewNotesLoaded(Option<PendingWhatsNew>),
     GoogleDriveConnected {
         result: Result<GoogleDriveTokens, String>,
     },

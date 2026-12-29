@@ -1604,16 +1604,16 @@ fn render_updates_card(
                     if !info.asset_download_url.is_empty() {
                         let dl_label = if info.asset_size_bytes > 0 {
                             let size_mb = info.asset_size_bytes as f64 / (1024.0 * 1024.0);
-                            format!("Download Update ({size_mb:.1} MB)")
+                            format!("Download & Install ({size_mb:.1} MB)")
                         } else {
-                            "Download Update".to_string()
+                            "Download & Install".to_string()
                         };
                         let dl_btn = egui::Button::new(
                             RichText::new(dl_label).strong().color(MODAL_BG),
                         )
                         .fill(theme::PRIMARY)
                         .corner_radius(CornerRadius::same(7))
-                        .min_size(vec2(160.0, 28.0));
+                        .min_size(vec2(180.0, 28.0));
                         if ui.add(dl_btn).clicked() {
                             *action = Some(SettingsModalAction::DownloadUpdate(info.clone()));
                         }

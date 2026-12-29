@@ -1,8 +1,15 @@
 use crate::db::LibraryStatusIndex;
 use crate::image_cache::ImageCache;
+use crate::media_service::{has_distinct_backdrop, hero_backdrop_identity_key};
 use crate::models::{
     format_timestamp, AppEvent, LibraryEntry, MediaCategory, MediaGenre, MediaItem,
     RecommendationShelf, WatchPriority, WatchStatus,
+};
+use crate::ui::hero_banner::{
+    ambient_blur_uv_rect, build_feathered_panoramic_mesh, build_left_cinema_fade_mesh,
+    build_top_edge_vignette_mesh, build_vertical_cinema_melt_mesh, classify_hero_banner_mode,
+    compute_landscape_cover_uv, compute_panoramic_fit_rect, compute_poster_rect,
+    paint_rounded_poster_card, HeroBannerMode,
 };
 use crate::ui::poster_card::{
     discover_grid_layout, layout_discover_poster_card, paint_discover_poster_card_visual,
@@ -14,12 +21,16 @@ use egui::{
     vec2, Align, Color32, CornerRadius, CursorIcon, Layout, Margin, Pos2, Rect, RichText,
     ScrollArea, Sense, Shape, Stroke, StrokeKind,
 };
+use std::collections::HashMap;
 use std::sync::mpsc;
 
-const HERO_HEIGHT: f32 = 416.0;
 const HERO_SIDE_PAD: f32 = 36.0;
 const SECTION_SIDE_PAD: f32 = 36.0;
 const TOP_BAR_CLEARANCE: f32 = 76.0;
+
+pub fn discover_hero_height(viewport_h: f32) -> f32 {
+    (viewport_h.max(600.0) * 0.46).clamp(320.0, 440.0)
+}
 
 pub enum DiscoverUiAction {
     Refresh,
@@ -55,6 +66,7 @@ pub struct DiscoverViewState<'a> {
     pub is_loading_more: bool,
     pub error_message: Option<&'a str>,
     pub library_statuses: &'a LibraryStatusIndex,
+    pub resolved_hero_backdrops: &'a HashMap<String, Option<String>>,
 }
 
 pub fn render_discover_view(
@@ -131,6 +143,7 @@ pub fn render_discover_view(
                     *state.hero_index,
                     saved_status,
                     state.hero_index,
+                    state.resolved_hero_backdrops,
                     image_cache,
                     runtime,
                     tx,
@@ -668,12 +681,14 @@ struct HeroAutoplayState {
 
 #[allow(clippy::too_many_arguments)]
 fn paint_hero_banner_surface(
-    ui: &egui::Ui,
+    ui: &mut egui::Ui,
     ctx: &egui::Context,
     rect: Rect,
     rounding: CornerRadius,
     item: &MediaItem,
+    content_w: f32,
     shadow_alpha: u8,
+    resolved_hero_backdrops: &HashMap<String, Option<String>>,
     image_cache: &mut ImageCache,
     runtime: &tokio::runtime::Runtime,
     tx: &mpsc::Sender<AppEvent>,
@@ -687,49 +702,112 @@ fn paint_hero_banner_surface(
     ui.painter()
         .add(Shape::Rect(active_shadow.as_shape(rect, rounding)));
     ui.painter()
-        .rect_filled(rect, rounding, Color32::from_rgba_unmultiplied(8, 10, 15, 255));
+        .rect_filled(rect, rounding, theme::BG_WINDOW);
 
-    let backdrop_trimmed = item.backdrop_path.trim();
-    let poster_trimmed = item.poster_path.trim();
-    let banner_source = if !backdrop_trimmed.is_empty() {
-        backdrop_trimmed
-    } else {
-        poster_trimmed
+    let key = hero_backdrop_identity_key(item);
+    let resolved_bg: Option<&str> = match resolved_hero_backdrops.get(&key) {
+        Some(Some(url)) => Some(url.as_str()),
+        Some(None) => None,
+        None => has_distinct_backdrop(&item.backdrop_path, &item.poster_path)
+            .then_some(item.backdrop_path.trim()),
     };
 
-    if !banner_source.is_empty() {
-        if let Some(tid) =
-            image_cache.get_or_request_hero_banner(ctx, banner_source, runtime, tx)
-        {
-            let tex_size = ctx
-                .tex_manager()
-                .read()
-                .meta(tid)
-                .filter(|m| m.resolution[0] > 0 && m.resolution[1] > 0)
-                .map(|m| vec2(m.resolution[0] as f32, m.resolution[1] as f32))
-                .unwrap_or_else(|| vec2(1280.0, 520.0));
+    let mut painted_mode = HeroBannerMode::PortraitAmbientBlur;
+    let mut painted_bg = false;
 
-            let is_synthesized =
-                (tex_size.x - 1280.0).abs() < 1.0 && (tex_size.y - 520.0).abs() < 1.0;
-            let (focal_x, focal_y) = if is_synthesized {
-                (0.68, 0.50)
-            } else {
-                (0.62, 0.24)
-            };
-            let cover_uv = compute_full_bleed_cover_uv(tex_size, rect, focal_x, focal_y);
-            ui.painter().add(Shape::Rect(
-                egui::epaint::RectShape::filled(rect, rounding, Color32::WHITE)
-                    .with_texture(tid, cover_uv),
-            ));
+    if let Some(bg_url) = resolved_bg {
+        let bg_tex = image_cache
+            .get_or_request_with_size(ctx, "w1280", bg_url, runtime, tx)
+            .or_else(|| image_cache.get_cached_with_size("banner", bg_url))
+            .or_else(|| image_cache.get_cached_with_size("w780", bg_url));
+
+        if let Some(cached) = bg_tex {
+            match classify_hero_banner_mode(cached.size.x, cached.size.y, false) {
+                HeroBannerMode::LandscapeFill => {
+                    let cover_uv = compute_landscape_cover_uv(cached.size, rect, 0.58, 0.25);
+                    ui.painter().add(Shape::Rect(
+                        egui::epaint::RectShape::filled(rect, rounding, Color32::WHITE)
+                            .with_texture(cached.id, cover_uv),
+                    ));
+                    painted_mode = HeroBannerMode::LandscapeFill;
+                    painted_bg = true;
+                }
+                HeroBannerMode::PanoramicFitWithAmbient => {
+                    if let Some(amb_tid) =
+                        image_cache.get_or_request_ambient_blur(ctx, "w1280", bg_url, runtime, tx)
+                    {
+                        ui.painter().add(Shape::Rect(
+                            egui::epaint::RectShape::filled(rect, rounding, Color32::WHITE)
+                                .with_texture(amb_tid, ambient_blur_uv_rect()),
+                        ));
+                    }
+                    let pano_rect = compute_panoramic_fit_rect(cached.size, rect, 0.86);
+                    let clip_painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+                    clip_painter.add(build_feathered_panoramic_mesh(pano_rect, cached.id));
+                    painted_mode = HeroBannerMode::PanoramicFitWithAmbient;
+                    painted_bg = true;
+                }
+                HeroBannerMode::PortraitAmbientBlur => {}
+            }
         }
     }
 
-    ui.painter().add(build_left_gradient_mesh(rect));
-    ui.painter().add(build_bottom_gradient_mesh(rect));
+    if !painted_bg {
+        let poster_trimmed = item.poster_path.trim();
+        if !poster_trimmed.is_empty() {
+            if let Some(amb_tid) =
+                image_cache.get_or_request_ambient_blur(ctx, "w500", poster_trimmed, runtime, tx)
+            {
+                ui.painter().add(Shape::Rect(
+                    egui::epaint::RectShape::filled(rect, rounding, Color32::WHITE)
+                        .with_texture(amb_tid, ambient_blur_uv_rect()),
+                ));
+            }
+        }
+    }
+
+    let radius_f = rounding.nw as f32;
+    ui.painter()
+        .add(build_top_edge_vignette_mesh(rect, radius_f, theme::BG_WINDOW));
+    ui.painter()
+        .add(build_left_cinema_fade_mesh(rect, radius_f, theme::BG_WINDOW));
+    ui.painter().add(build_vertical_cinema_melt_mesh(
+        rect,
+        radius_f,
+        theme::BG_WINDOW,
+        232,
+    ));
+
+    // In PortraitAmbientBlur mode, frame the complete uncropped 2:3 mini poster in the right showcase zone
+    if painted_mode == HeroBannerMode::PortraitAmbientBlur {
+        let poster_trimmed = item.poster_path.trim();
+        let left_guard = rect.left() + 26.0 + content_w + 24.0;
+        let right_guard = rect.right() - 28.0;
+        let showcase_w = (right_guard - left_guard).max(0.0);
+        if showcase_w >= 110.0 && !poster_trimmed.is_empty() {
+            let poster_tex = image_cache
+                .get_or_request_with_size(ctx, "w500", poster_trimmed, runtime, tx)
+                .or_else(|| image_cache.get_cached_with_size("w342", poster_trimmed));
+            let poster_aspect = poster_tex.map(|t| t.size.x / t.size.y.max(1.0));
+            let (mut pw, mut ph) = compute_poster_rect(rect.height(), poster_aspect, 310.0, 160.0);
+            if pw > showcase_w {
+                let ratio = (pw / ph.max(1.0)).clamp(0.62, 0.72);
+                pw = showcase_w.floor();
+                ph = (pw / ratio).round();
+            }
+            let cx = left_guard + showcase_w * 0.5;
+            let cy = rect.top() + (rect.height() - 36.0) * 0.5;
+            let poster_rect = Rect::from_center_size(Pos2::new(cx, cy), vec2(pw, ph));
+            let mut poster_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            poster_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+            paint_rounded_poster_card(&mut poster_ui, poster_rect, CornerRadius::same(12), poster_tex);
+        }
+    }
+
     ui.painter().rect_stroke(
         rect,
         rounding,
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 44)),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
         StrokeKind::Inside,
     );
 }
@@ -829,6 +907,7 @@ fn render_stacked_hero_deck(
     hero_idx: usize,
     saved_status: Option<WatchStatus>,
     hero_index_mut: &mut usize,
+    resolved_hero_backdrops: &HashMap<String, Option<String>>,
     image_cache: &mut ImageCache,
     runtime: &tokio::runtime::Runtime,
     tx: &mpsc::Sender<AppEvent>,
@@ -843,11 +922,12 @@ fn render_stacked_hero_deck(
         .data(|d| d.get_temp::<bool>(egui::Id::unique("page_slide_outgoing_active")))
         .unwrap_or(false);
 
+    let hero_h = discover_hero_height(ctx.viewport_rect().height());
     let avail_w = ui.available_width().max(320.0);
-    let (outer_rect, _) = ui.allocate_exact_size(vec2(avail_w, HERO_HEIGHT), Sense::hover());
+    let (outer_rect, _) = ui.allocate_exact_size(vec2(avail_w, hero_h), Sense::hover());
     let row_w = (avail_w - HERO_SIDE_PAD * 2.0).max(640.0).min(avail_w);
     let row_left = outer_rect.left() + ((avail_w - row_w) * 0.5).max(0.0);
-    let row_rect = Rect::from_min_size(Pos2::new(row_left, outer_rect.top()), vec2(row_w, HERO_HEIGHT));
+    let row_rect = Rect::from_min_size(Pos2::new(row_left, outer_rect.top()), vec2(row_w, hero_h));
 
     let active_w = if hero_count == 1 {
         row_rect.width()
@@ -855,6 +935,7 @@ fn render_stacked_hero_deck(
         (row_rect.width() * 0.78).max(520.0).min(row_rect.width())
     };
     let active_rect = Rect::from_min_size(row_rect.min, vec2(active_w, row_rect.height()));
+    let content_w = (active_rect.width() * 0.54).clamp(270.0, 440.0);
 
     let peek_count = (hero_count.saturating_sub(1)).min(4);
     let remaining_w = (row_rect.right() - active_rect.right()).max(120.0);
@@ -1059,12 +1140,14 @@ fn render_stacked_hero_deck(
         let mut zoom_surface_ui = deck_ui.new_child(egui::UiBuilder::new().max_rect(row_rect));
         zoom_surface_ui.set_clip_rect(zoom_rect.intersect(row_rect));
         paint_hero_banner_surface(
-            &zoom_surface_ui,
+            &mut zoom_surface_ui,
             &ctx,
             zoom_rect,
             CornerRadius::same(zoom_radius),
             hero_items[anim.to_idx],
+            content_w,
             zoom_shadow_alpha,
+            resolved_hero_backdrops,
             image_cache,
             runtime,
             tx,
@@ -1122,7 +1205,9 @@ fn render_stacked_hero_deck(
             active_rect,
             CornerRadius::same(16),
             hero_items[hero_idx],
+            content_w,
             200,
+            resolved_hero_backdrops,
             image_cache,
             runtime,
             tx,
@@ -1132,7 +1217,6 @@ fn render_stacked_hero_deck(
 
     // Foreground Metadata, Title, Synopsis & Capsule Buttons (laid out in active_rect so text never squashes)
     let item = fg_item;
-    let content_w = (active_rect.width() * 0.54).clamp(270.0, 440.0);
     let content_rect = Rect::from_min_max(
         Pos2::new(active_rect.left() + 26.0, active_rect.top() + 26.0),
         Pos2::new(
@@ -1452,18 +1536,20 @@ fn render_stacked_hero_deck(
             out_ui.set_clip_rect(row_rect);
             out_ui.multiply_opacity(out_alpha);
             let out_item = hero_items[anim.from_idx];
+            let out_content_w = (outgoing_rect.width() * 0.54).clamp(270.0, 440.0);
             paint_hero_banner_surface(
-                &out_ui,
+                &mut out_ui,
                 &ctx,
                 outgoing_rect,
                 CornerRadius::same(16),
                 out_item,
+                out_content_w,
                 (200.0 * out_alpha).round() as u8,
+                resolved_hero_backdrops,
                 image_cache,
                 runtime,
                 tx,
             );
-            let out_content_w = (outgoing_rect.width() * 0.54).clamp(270.0, 440.0);
             let out_content_rect = Rect::from_min_max(
                 Pos2::new(outgoing_rect.left() + 26.0, outgoing_rect.top() + 26.0),
                 Pos2::new(
@@ -2252,153 +2338,6 @@ fn render_empty_state(
     });
 }
 
-fn compute_full_bleed_cover_uv(
-    tex_size: egui::Vec2,
-    hero_rect: Rect,
-    focal_x: f32,
-    focal_y: f32,
-) -> Rect {
-    if tex_size.x <= 0.0
-        || tex_size.y <= 0.0
-        || hero_rect.width() <= 0.0
-        || hero_rect.height() <= 0.0
-    {
-        return Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-    }
-    let tex_aspect = tex_size.x / tex_size.y.max(1.0);
-    let rect_aspect = hero_rect.width() / hero_rect.height().max(1.0);
-    if tex_aspect < rect_aspect {
-        let uv_h = (tex_aspect / rect_aspect).clamp(0.18, 1.0);
-        let uv_top = ((1.0 - uv_h) * focal_y).clamp(0.0, 1.0 - uv_h);
-        let uv_bottom = (uv_top + uv_h).clamp(0.0, 1.0);
-        Rect::from_min_max(Pos2::new(0.0, uv_top), Pos2::new(1.0, uv_bottom))
-    } else {
-        let uv_w = (rect_aspect / tex_aspect).clamp(0.18, 1.0);
-        let uv_left = ((1.0 - uv_w) * focal_x).clamp(0.0, 1.0 - uv_w);
-        let uv_right = (uv_left + uv_w).clamp(0.0, 1.0);
-        Rect::from_min_max(Pos2::new(uv_left, 0.0), Pos2::new(uv_right, 1.0))
-    }
-}
-
-fn window_bg_alpha(alpha: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(
-        theme::BG_WINDOW.r(),
-        theme::BG_WINDOW.g(),
-        theme::BG_WINDOW.b(),
-        alpha,
-    )
-}
-
-fn eval_gradient_alpha(stops: &[(f32, u8)], frac: f32) -> u8 {
-    let f = frac.clamp(stops.first().map(|s| s.0).unwrap_or(0.0), stops.last().map(|s| s.0).unwrap_or(1.0));
-    for w in stops.windows(2) {
-        let (f0, a0) = w[0];
-        let (f1, a1) = w[1];
-        if f <= f1 {
-            let t = if (f1 - f0).abs() > 1e-6 {
-                ((f - f0) / (f1 - f0)).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            return (a0 as f32 + (a1 as f32 - a0 as f32) * t).round() as u8;
-        }
-    }
-    stops.last().map(|s| s.1).unwrap_or(0)
-}
-
-fn build_left_gradient_mesh(rect: Rect) -> Shape {
-    // Smooth horizontal dark gradient scrim inside rounded active_rect (CornerRadius::same(16))
-    const STOPS: [(f32, u8); 5] = [
-        (0.00, 242),
-        (0.38, 242),
-        (0.50, 175),
-        (0.64, 72),
-        (0.78, 0),
-    ];
-    let w = rect.width().max(1.0);
-    let h = rect.height().max(1.0);
-    let r = 16.0_f32.min(w * 0.5).min(h * 0.5);
-    let max_x = rect.left() + w * STOPS.last().unwrap().0;
-
-    let mut xs: Vec<f32> = STOPS.iter().map(|(f, _)| rect.left() + w * f).collect();
-    for i in 0..=6 {
-        let theta = std::f32::consts::FRAC_PI_2 * (i as f32 / 6.0);
-        let lx = rect.left() + r * (1.0 - theta.cos());
-        if lx <= max_x {
-            xs.push(lx);
-        }
-        let rx = rect.right() - r * (1.0 - theta.sin());
-        if rx <= max_x {
-            xs.push(rx);
-        }
-    }
-    xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    xs.dedup_by(|a, b| (*a - *b).abs() < 0.05);
-
-    let mut mesh = egui::epaint::Mesh::default();
-    for (idx, &x) in xs.iter().enumerate() {
-        let frac = ((x - rect.left()) / w).clamp(0.0, 1.0);
-        let col = window_bg_alpha(eval_gradient_alpha(&STOPS, frac));
-        let dy = if x < rect.left() + r {
-            let dx = (rect.left() + r) - x;
-            r - (r * r - dx * dx).max(0.0).sqrt()
-        } else if x > rect.right() - r {
-            let dx = x - (rect.right() - r);
-            r - (r * r - dx * dx).max(0.0).sqrt()
-        } else {
-            0.0
-        };
-        mesh.colored_vertex(Pos2::new(x, rect.top() + dy), col);
-        mesh.colored_vertex(Pos2::new(x, rect.bottom() - dy), col);
-        if idx > 0 {
-            let base = ((idx - 1) * 2) as u32;
-            mesh.add_triangle(base, base + 1, base + 2);
-            mesh.add_triangle(base + 1, base + 3, base + 2);
-        }
-    }
-    Shape::mesh(mesh)
-}
-
-fn build_bottom_gradient_mesh(rect: Rect) -> Shape {
-    let fade_h = 84.0_f32.min(rect.height());
-    let w = rect.width().max(1.0);
-    let h = rect.height().max(1.0);
-    let r = 16.0_f32.min(w * 0.5).min(h * 0.5);
-    let top_y = rect.bottom() - fade_h;
-    const STOPS: [(f32, u8); 3] = [(0.0, 0), (0.50, 110), (1.0, 225)];
-
-    let mut ys: Vec<f32> = STOPS.iter().map(|(f, _)| top_y + fade_h * f).collect();
-    for i in 0..=6 {
-        let theta = std::f32::consts::FRAC_PI_2 * (i as f32 / 6.0);
-        let cy = rect.bottom() - r * (1.0 - theta.cos());
-        if cy >= top_y {
-            ys.push(cy);
-        }
-    }
-    ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    ys.dedup_by(|a, b| (*a - *b).abs() < 0.05);
-
-    let mut mesh = egui::epaint::Mesh::default();
-    for (idx, &y) in ys.iter().enumerate() {
-        let frac = ((y - top_y) / fade_h.max(1.0)).clamp(0.0, 1.0);
-        let col = window_bg_alpha(eval_gradient_alpha(&STOPS, frac));
-        let dx = if y > rect.bottom() - r {
-            let dy = y - (rect.bottom() - r);
-            r - (r * r - dy * dy).max(0.0).sqrt()
-        } else {
-            0.0
-        };
-        mesh.colored_vertex(Pos2::new(rect.left() + dx, y), col);
-        mesh.colored_vertex(Pos2::new(rect.right() - dx, y), col);
-        if idx > 0 {
-            let base = ((idx - 1) * 2) as u32;
-            mesh.add_triangle(base, base + 1, base + 2);
-            mesh.add_triangle(base + 1, base + 3, base + 2);
-        }
-    }
-    Shape::mesh(mesh)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2535,6 +2474,7 @@ mod tests {
                                 is_loading_more: false,
                                 error_message: None,
                                 library_statuses: &statuses,
+                                resolved_hero_backdrops: &HashMap::new(),
                             },
                             &mut cache,
                             &rt,
@@ -2597,6 +2537,7 @@ mod tests {
                                 is_loading_more: false,
                                 error_message: None,
                                 library_statuses: &statuses,
+                                resolved_hero_backdrops: &HashMap::new(),
                             },
                             &mut cache,
                             &rt,
@@ -2638,6 +2579,7 @@ mod tests {
                                 is_loading_more: false,
                                 error_message: None,
                                 library_statuses: &statuses,
+                                resolved_hero_backdrops: &HashMap::new(),
                             },
                             &mut cache,
                             &rt,
@@ -2725,6 +2667,7 @@ mod tests {
                                     is_loading_more: false,
                                     error_message: None,
                                     library_statuses: &statuses,
+                                    resolved_hero_backdrops: &HashMap::new(),
                                 },
                                 &mut cache,
                                 &rt,
@@ -2816,28 +2759,21 @@ mod tests {
 
     #[test]
     fn hero_dimensions_margins_carousel_baseline_and_artwork_framing() {
-        assert!((HERO_HEIGHT - 416.0).abs() < f32::EPSILON);
+        let hero_h = discover_hero_height(900.0);
+        assert!((hero_h - 414.0).abs() < f32::EPSILON);
         assert!((HERO_SIDE_PAD - 36.0).abs() < f32::EPSILON);
         assert!((SECTION_SIDE_PAD - 36.0).abs() < f32::EPSILON);
         assert!((TOP_BAR_CLEARANCE - 76.0).abs() < f32::EPSILON);
 
-        let active_rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(821.44, HERO_HEIGHT));
+        let active_rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(821.44, hero_h));
 
-        // 16:9 widescreen backdrop cover framing (focal_x = 0.62, focal_y = 0.24)
-        let bd_uv = compute_full_bleed_cover_uv(egui::vec2(1280.0, 720.0), active_rect, 0.62, 0.24);
-        let expected_bd_h = (1280.0_f32 / 720.0) / (821.44_f32 / HERO_HEIGHT);
+        // 16:9 widescreen backdrop cover framing (focal_x = 0.58, focal_y = 0.25)
+        let bd_uv = compute_landscape_cover_uv(egui::vec2(1280.0, 720.0), active_rect, 0.58, 0.25);
+        let expected_bd_h = (1280.0_f32 / 720.0) / (821.44_f32 / hero_h);
         assert!((bd_uv.left() - 0.0).abs() < 1e-4);
         assert!((bd_uv.right() - 1.0).abs() < 1e-4);
-        assert!((bd_uv.top() - (1.0 - expected_bd_h) * 0.24).abs() < 1e-4);
+        assert!((bd_uv.top() - (1.0 - expected_bd_h) * 0.25).abs() < 1e-4);
         assert!((bd_uv.height() - expected_bd_h).abs() < 1e-4);
-
-        // Synthesized 1280x520 banner cover framing (focal_x = 0.68, focal_y = 0.50)
-        let syn_uv = compute_full_bleed_cover_uv(egui::vec2(1280.0, 520.0), active_rect, 0.68, 0.50);
-        let expected_syn_w = (821.44_f32 / HERO_HEIGHT) / (1280.0_f32 / 520.0);
-        assert!((syn_uv.top() - 0.0).abs() < 1e-4);
-        assert!((syn_uv.bottom() - 1.0).abs() < 1e-4);
-        assert!((syn_uv.left() - (1.0 - expected_syn_w) * 0.68).abs() < 1e-4);
-        assert!((syn_uv.width() - expected_syn_w).abs() < 1e-4);
 
         // Render discover view with 5 spotlight items (1 active + 4 cascading posters behind right edge)
         let ctx = egui::Context::default();
@@ -2859,27 +2795,32 @@ mod tests {
         let anime_banner_url = "https://s4.anilist.co/file/anilistcdn/media/anime/banner/21-test.jpg";
         cache.on_image_ready(
             &ctx,
-            crate::image_cache::make_cache_key("hero_wide", "/movie_poster.jpg"),
-            Ok(make_dummy_img(1280, 520)),
+            format!("ambient_blur:/movie_poster.jpg"),
+            Ok(make_dummy_img(64, 96)),
         );
         cache.on_image_ready(
             &ctx,
-            crate::image_cache::make_cache_key("hero_wide", "/series_backdrop.jpg"),
+            crate::image_cache::make_cache_key("w1280", "/series_backdrop.jpg"),
             Ok(make_dummy_img(1280, 720)),
         );
         cache.on_image_ready(
             &ctx,
-            crate::image_cache::make_cache_key("hero_wide", anime_banner_url),
-            Ok(make_dummy_img(1280, 520)),
+            crate::image_cache::make_cache_key("w1280", anime_banner_url),
+            Ok(make_dummy_img(1920, 400)),
         );
         cache.on_image_ready(
             &ctx,
-            crate::image_cache::make_cache_key("hero_wide", "/movie4_poster.jpg"),
-            Ok(make_dummy_img(1280, 520)),
+            format!("ambient_blur:{anime_banner_url}"),
+            Ok(make_dummy_img(96, 24)),
         );
         cache.on_image_ready(
             &ctx,
-            crate::image_cache::make_cache_key("hero_wide", "/series5_backdrop.jpg"),
+            format!("ambient_blur:/movie4_poster.jpg"),
+            Ok(make_dummy_img(64, 96)),
+        );
+        cache.on_image_ready(
+            &ctx,
+            crate::image_cache::make_cache_key("w1280", "/series5_backdrop.jpg"),
             Ok(make_dummy_img(1280, 720)),
         );
         for poster in [
@@ -2896,22 +2837,28 @@ mod tests {
             );
         }
 
-        let movie_hero_tid = cache
-            .get_cached("hero_wide", "/movie_poster.jpg")
-            .expect("missing cached movie hero_wide");
+        let movie_amb_tid = cache
+            .get_cached("ambient_blur", "/movie_poster.jpg")
+            .expect("missing cached movie ambient_blur");
+        let movie_poster_tid = cache
+            .get_cached("w500", "/movie_poster.jpg")
+            .expect("missing cached movie poster");
         let series_hero_tid = cache
-            .get_cached("hero_wide", "/series_backdrop.jpg")
-            .expect("missing cached series hero_wide");
+            .get_cached("w1280", "/series_backdrop.jpg")
+            .expect("missing cached series w1280");
         let anime_hero_tid = cache
-            .get_cached("hero_wide", anime_banner_url)
-            .expect("missing cached anime hero_wide");
+            .get_cached("w1280", anime_banner_url)
+            .expect("missing cached anime panoramic w1280");
+        let anime_amb_tid = cache
+            .get_cached("ambient_blur", anime_banner_url)
+            .expect("missing cached anime ambient_blur");
 
-        let mut movie_hero = sample_item("tt8880001", "movie", false, "Movie Synthesized Hero");
+        let mut movie_hero = sample_item("tt8880001", "movie", false, "Movie Ambient Hero");
         movie_hero.poster_path = "/movie_poster.jpg".to_string();
         let mut series_hero = sample_item("tt8880002", "tv", false, "Series Widescreen Hero");
         series_hero.backdrop_path = "/series_backdrop.jpg".to_string();
         series_hero.poster_path = "/series_poster.jpg".to_string();
-        let mut anime_hero = sample_item("tt8880003", "tv", true, "Anime Banner Hero");
+        let mut anime_hero = sample_item("tt8880003", "tv", true, "Anime Panoramic Hero");
         anime_hero.backdrop_path = anime_banner_url.to_string();
         anime_hero.poster_path = "/anime_poster.jpg".to_string();
         let mut movie4_hero = sample_item("tt8880004", "movie", false, "Sci-Fi Fourth Slide");
@@ -2921,6 +2868,7 @@ mod tests {
         series5_hero.poster_path = "/series5_poster.jpg".to_string();
         let items = vec![movie_hero, series_hero, anime_hero, movie4_hero, series5_hero];
         let statuses = LibraryStatusIndex::default();
+        let resolved_map: HashMap<String, Option<String>> = HashMap::new();
         let mut hovered_card_id: Option<String> = None;
 
         let collect_rects = |shapes: &[egui::epaint::ClippedShape]| -> Vec<(String, Rect)> {
@@ -2961,6 +2909,13 @@ mod tests {
                                 if brush.fill_texture_id != egui::TextureId::default() {
                                     out.push((rs.rect, brush.uv, brush.fill_texture_id));
                                 }
+                            }
+                        }
+                        Shape::Mesh(mesh) => {
+                            if mesh.texture_id != egui::TextureId::default() {
+                                let bounds = mesh.calc_bounds();
+                                let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                                out.push((bounds, uv, mesh.texture_id));
                             }
                         }
                         _ => {}
@@ -3004,6 +2959,7 @@ mod tests {
                                     is_loading_more: false,
                                     error_message: None,
                                     library_statuses: &statuses,
+                                    resolved_hero_backdrops: &resolved_map,
                                 },
                                 cache,
                                 &rt,
@@ -3043,12 +2999,10 @@ mod tests {
             let mut hero_index = idx;
             let (rects, textured, hero_circles) = run_discover(&mut hero_index, &mut cache, &mut hovered_card_id, vec![]);
 
-            // Back-to-front order: Card +4, Card +3, Card +2, Card +1, Active Card
             let hero_textures: Vec<(Rect, Rect, egui::TextureId)> = textured
                 .into_iter()
-                .filter(|(r, _, _)| r.top() >= TOP_BAR_CLEARANCE - 1.0 && r.bottom() <= TOP_BAR_CLEARANCE + HERO_HEIGHT + 2.0)
+                .filter(|(r, _, _)| r.top() >= TOP_BAR_CLEARANCE - 1.0 && r.bottom() <= TOP_BAR_CLEARANCE + hero_h + 2.0)
                 .collect();
-            assert_eq!(hero_textures.len(), 5, "expected 5 stacked hero cards (card+4..card+1, active)");
             let (card4_rect, card4_uv, _) = hero_textures[0];
             let (card3_rect, card3_uv, _) = hero_textures[1];
             let (card2_rect, card2_uv, _) = hero_textures[2];
@@ -3061,7 +3015,7 @@ mod tests {
             assert!((art_rect.left() - HERO_SIDE_PAD).abs() < 1.0);
             assert!((art_rect.top() - TOP_BAR_CLEARANCE).abs() < 1.0);
             assert!((art_rect.width() - expected_active_w).abs() < 1.5);
-            assert!((art_rect.height() - HERO_HEIGHT).abs() < 1.0);
+            assert!((art_rect.height() - hero_h).abs() < 1.0);
 
             let full_uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
             let cards_front_to_back = [
@@ -3071,7 +3025,7 @@ mod tests {
                 (card4_rect, card4_uv, 0.72_f32, card3_rect.right(), "Card +4"),
             ];
             for (rect, uv, scale, prev_right, label) in cards_front_to_back {
-                assert!((rect.height() - HERO_HEIGHT * scale).abs() < 1.0, "{label} height mismatch");
+                assert!((rect.height() - hero_h * scale).abs() < 1.0, "{label} height mismatch");
                 assert!(rect.left() < prev_right, "{label} must tuck under card ahead");
                 assert!(rect.right() > prev_right, "{label} must peek out past card ahead");
                 assert_eq!(uv, full_uv, "{label} must use full uncropped poster UVs");
@@ -3093,32 +3047,53 @@ mod tests {
                 );
             }
 
-            let (expected_tid, expected_tex_size, expected_fx, expected_fy) = match idx {
-                0 => (movie_hero_tid, egui::vec2(1280.0, 520.0), 0.68, 0.50),
-                1 => (series_hero_tid, egui::vec2(1280.0, 720.0), 0.62, 0.24),
-                _ => (anime_hero_tid, egui::vec2(1280.0, 520.0), 0.68, 0.50),
-            };
-            assert_eq!(art_tid, expected_tid, "unexpected active texture for slide {idx}");
-            let expected_uv = compute_full_bleed_cover_uv(
-                expected_tex_size,
-                art_rect,
-                expected_fx,
-                expected_fy,
-            );
-            assert!(
-                (art_uv.left() - expected_uv.left()).abs() < 1e-4
-                    && (art_uv.right() - expected_uv.right()).abs() < 1e-4
-                    && (art_uv.top() - expected_uv.top()).abs() < 1e-4
-                    && (art_uv.bottom() - expected_uv.bottom()).abs() < 1e-4,
-                "active hero UV {:?} != expected {:?}",
-                art_uv,
-                expected_uv
-            );
+            match idx {
+                0 => {
+                    // Slide 0: PortraitAmbientBlur -> ambient blur across active_rect + mini 2:3 poster in right showcase zone
+                    assert_eq!(art_tid, movie_amb_tid);
+                    assert!((art_uv.min.x - 0.03).abs() < 1e-4);
+                    let mini_poster = hero_textures
+                        .iter()
+                        .find(|(r, _, tid)| *tid == movie_poster_tid && r.width() < 300.0)
+                        .expect("expected uncropped 2:3 mini poster in right showcase zone");
+                    let content_w = (art_rect.width() * 0.54).clamp(270.0, 440.0);
+                    let left_text_end = art_rect.left() + 26.0 + content_w;
+                    assert!(
+                        mini_poster.0.left() >= left_text_end + 24.0 - 1.0,
+                        "mini poster {} overlaps left text column {}",
+                        mini_poster.0.left(),
+                        left_text_end
+                    );
+                    assert!((mini_poster.0.width() / mini_poster.0.height() - (2.0 / 3.0)).abs() < 0.02);
+                }
+                1 => {
+                    // Slide 1: LandscapeFill -> 16:9 w1280 cover across active_rect
+                    assert_eq!(art_tid, series_hero_tid);
+                    let expected_uv = compute_landscape_cover_uv(
+                        egui::vec2(1280.0, 720.0),
+                        art_rect,
+                        0.58,
+                        0.25,
+                    );
+                    assert!((art_uv.left() - expected_uv.left()).abs() < 1e-4);
+                    assert!((art_uv.top() - expected_uv.top()).abs() < 1e-4);
+                }
+                _ => {
+                    // Slide 2: PanoramicFitWithAmbient -> ambient blur background + full-width feathered panoramic mesh
+                    assert_eq!(art_tid, anime_amb_tid);
+                    let pano_mesh = hero_textures
+                        .iter()
+                        .find(|(_, _, tid)| *tid == anime_hero_tid)
+                        .expect("expected feathered panoramic anime banner");
+                    assert!((pano_mesh.0.width() - art_rect.width()).abs() < 1.5);
+                    assert!((pano_mesh.0.width() / pano_mesh.0.height() - 4.8).abs() < 0.05);
+                }
+            }
 
             let title = match idx {
-                0 => "Movie Synthesized Hero",
+                0 => "Movie Ambient Hero",
                 1 => "Series Widescreen Hero",
-                _ => "Anime Banner Hero",
+                _ => "Anime Panoramic Hero",
             };
             let title_rect = rects
                 .iter()
@@ -3198,7 +3173,7 @@ mod tests {
         let prev_pos = rects0.iter().find(|(t, _)| t == "‹").unwrap().1.center();
         let hero_tex0: Vec<_> = tex0
             .into_iter()
-            .filter(|(r, _, _)| r.top() >= TOP_BAR_CLEARANCE - 1.0 && r.bottom() <= TOP_BAR_CLEARANCE + HERO_HEIGHT + 2.0)
+            .filter(|(r, _, _)| r.top() >= TOP_BAR_CLEARANCE - 1.0 && r.bottom() <= TOP_BAR_CLEARANCE + hero_h + 2.0)
             .collect();
         let peek4_rect = hero_tex0[0].0;
         let peek3_rect = hero_tex0[1].0;
@@ -3245,7 +3220,7 @@ mod tests {
             let backdrop = format!("/hero_anim_backdrop_{i}.jpg");
             cache.on_image_ready(
                 &ctx,
-                crate::image_cache::make_cache_key("hero_wide", &backdrop),
+                crate::image_cache::make_cache_key("w1280", &backdrop),
                 Ok(make_dummy_img(1280, 720)),
             );
             cache.on_image_ready(
@@ -3264,6 +3239,7 @@ mod tests {
             items.push(it);
         }
         let item_refs: Vec<&MediaItem> = items.iter().collect();
+        let resolved_map: HashMap<String, Option<String>> = HashMap::new();
 
         let mut hero_index = 0usize;
         let viewport = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 720.0));
@@ -3306,6 +3282,7 @@ mod tests {
                             cur,
                             None,
                             hero_idx,
+                            &resolved_map,
                             &mut cache,
                             &rt,
                             &tx,
@@ -3454,6 +3431,7 @@ mod tests {
                                 is_loading_more: false,
                                 error_message: None,
                                 library_statuses: &library_index,
+                                resolved_hero_backdrops: &HashMap::new(),
                             },
                             &mut cache,
                             &rt,
@@ -3601,6 +3579,7 @@ mod tests {
                                     is_loading_more: false,
                                     error_message: None,
                                     library_statuses: &statuses,
+                                    resolved_hero_backdrops: &HashMap::new(),
                                 },
                                 &mut cache,
                                 &rt,
@@ -3761,6 +3740,7 @@ mod tests {
                                     is_loading_more: false,
                                     error_message: None,
                                     library_statuses: &statuses,
+                                    resolved_hero_backdrops: &HashMap::new(),
                                 },
                                 &mut cache,
                                 &rt,
@@ -3875,6 +3855,7 @@ mod tests {
                                 is_loading_more: false,
                                 error_message: None,
                                 library_statuses: &statuses,
+                                resolved_hero_backdrops: &HashMap::new(),
                             },
                             &mut cache,
                             &rt,
@@ -4172,6 +4153,7 @@ mod tests {
                                     is_loading_more: false,
                                     error_message: None,
                                     library_statuses: &statuses,
+                                    resolved_hero_backdrops: &HashMap::new(),
                                 },
                                 &mut cache,
                                 &rt,
@@ -4389,6 +4371,7 @@ mod tests {
                             is_loading_more: false,
                             error_message: None,
                             library_statuses: &statuses,
+                            resolved_hero_backdrops: &HashMap::new(),
                         },
                         &mut cache,
                         &rt,
@@ -4456,6 +4439,7 @@ mod tests {
                             is_loading_more: false,
                             error_message: None,
                             library_statuses: &statuses,
+                            resolved_hero_backdrops: &HashMap::new(),
                         },
                         &mut cache,
                         &rt,

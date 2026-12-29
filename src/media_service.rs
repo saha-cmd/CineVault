@@ -1385,6 +1385,203 @@ impl MediaService {
 
         current
     }
+
+    /// Transient, keyless-first waterfall to resolve a clean 16:9 hero backdrop URL:
+    /// 1. TMDB textless `w1280` backdrop (when TMDB key is configured)
+    /// 2. Keyless MetaHub `image/*` background -> Cinemeta `meta.background` (for valid `tt...` IMDb IDs)
+    /// 3. Distinct existing `backdrop_path` (or AniList banner for Anime) if it isn't a poster duplicate.
+    pub async fn resolve_clean_hero_backdrop(
+        &self,
+        item: &MediaItem,
+        tmdb_api_key: &str,
+        cache_dir: &Path,
+    ) -> Option<String> {
+        let tmdb_key = tmdb_api_key.trim();
+        let imdb_id = item.imdb_id.trim();
+
+        // Priority 1: TMDB clean textless backdrops
+        if !tmdb_key.is_empty() {
+            let prefer_tv = item.media_type == "tv";
+            let tmdb_target = if item.tmdb_id > 0 {
+                Some((item.media_type.clone(), item.tmdb_id))
+            } else if !imdb_id.is_empty() {
+                self.tmdb
+                    .find_by_imdb_id_for_type(tmdb_key, imdb_id, prefer_tv)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|(mtype, tid, _)| (mtype, tid))
+            } else {
+                None
+            };
+            if let Some((mtype, tid)) = tmdb_target {
+                if let Ok(Some(url)) = self
+                    .tmdb
+                    .fetch_clean_backdrop(tmdb_key, &mtype, tid)
+                    .await
+                {
+                    if has_distinct_backdrop(&url, &item.poster_path) {
+                        return Some(url);
+                    }
+                }
+            }
+        }
+
+        // Priority 2: Keyless MetaHub & Cinemeta for valid IMDb IDs
+        if imdb_id.starts_with("tt") {
+            let metahub_url = format!("https://images.metahub.space/background/medium/{imdb_id}/img");
+            if let Ok(resp) = self
+                .imdb
+                .http_client()
+                .get(&metahub_url)
+                .header(reqwest::header::ACCEPT, "image/*")
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+            {
+                let ct = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                if validate_metahub_response_meta(resp.status(), ct.as_deref()) {
+                    if let Ok(bytes) = resp.bytes().await {
+                        if !bytes.is_empty() && image::guess_format(&bytes).is_ok() {
+                            let disk_path =
+                                crate::image_cache::disk_cache_path(cache_dir, "w1280", &metahub_url);
+                            let bytes_vec = bytes.to_vec();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                if let Some(parent) = disk_path.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                                let _ = std::fs::write(&disk_path, &bytes_vec);
+                            })
+                            .await;
+                            return Some(metahub_url);
+                        }
+                    }
+                }
+            }
+
+            let kind = cinemeta_media_kind(&item.media_type);
+            let cinemeta_url = format!("https://v3-cinemeta.strem.io/meta/{kind}/{imdb_id}.json");
+            if let Ok(resp) = self
+                .imdb
+                .http_client()
+                .get(&cinemeta_url)
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(json) = resp.json::<serde_json::Value>().await {
+                        if let Some(bg) = parse_cinemeta_background(&json, &item.poster_path) {
+                            return Some(bg);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Priority 3: Distinct existing backdrop or AniList banner for Anime
+        if has_distinct_backdrop(&item.backdrop_path, &item.poster_path) {
+            return Some(item.backdrop_path.trim().to_string());
+        }
+        if item.is_anime && !item.title.trim().is_empty() {
+            if let Some(banner_url) =
+                fetch_anilist_banner(self.imdb.http_client(), &item.title).await
+            {
+                if has_distinct_backdrop(&banner_url, &item.poster_path) {
+                    return Some(banner_url);
+                }
+            }
+        }
+
+        None
+    }
+}
+
+pub fn hero_backdrop_identity_key(item: &MediaItem) -> String {
+    let imdb = item.imdb_id.trim();
+    if !imdb.is_empty() {
+        imdb.to_ascii_lowercase()
+    } else {
+        format!("{}:{}", item.media_type.trim(), item.tmdb_id)
+    }
+}
+
+pub fn normalize_image_identity_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let no_query = no_frag.split('?').next().unwrap_or(no_frag).trim();
+    let lower = no_query.to_ascii_lowercase();
+
+    if lower.contains("m.media-amazon.com") {
+        if let Some(idx) = lower.rfind("_v1_") {
+            let tail = &lower[idx..];
+            if !tail.contains('/') {
+                return lower[..idx].trim_end_matches('.').to_string();
+            }
+        }
+    }
+
+    if let Some(tp_idx) = lower.find("image.tmdb.org/t/p/") {
+        let rest = &lower[tp_idx + "image.tmdb.org/t/p/".len()..];
+        if let Some(slash_idx) = rest.find('/') {
+            return rest[slash_idx..].to_string();
+        }
+    }
+
+    lower
+}
+
+pub fn has_distinct_backdrop(backdrop: &str, poster: &str) -> bool {
+    let b = backdrop.trim();
+    if b.is_empty() {
+        return false;
+    }
+    let p = poster.trim();
+    if p.is_empty() {
+        return true;
+    }
+    normalize_image_identity_url(b) != normalize_image_identity_url(p)
+}
+
+pub fn validate_metahub_response_meta(
+    status: reqwest::StatusCode,
+    content_type: Option<&str>,
+) -> bool {
+    status == reqwest::StatusCode::OK
+        && content_type
+            .map(|ct| ct.trim().to_ascii_lowercase().starts_with("image/"))
+            .unwrap_or(false)
+}
+
+pub fn cinemeta_media_kind(media_type: &str) -> &'static str {
+    if media_type.trim().eq_ignore_ascii_case("movie") {
+        "movie"
+    } else {
+        "series"
+    }
+}
+
+pub fn parse_cinemeta_background(val: &serde_json::Value, poster_path: &str) -> Option<String> {
+    let bg = val
+        .get("meta")
+        .and_then(|m| m.get("background"))
+        .and_then(|b| b.as_str())?
+        .trim();
+    if !(bg.starts_with("http://") || bg.starts_with("https://")) {
+        return None;
+    }
+    if has_distinct_backdrop(bg, poster_path) {
+        Some(bg.to_string())
+    } else {
+        None
+    }
 }
 
 async fn load_discover_cache_async(
@@ -2641,5 +2838,77 @@ mod tests {
             titles,
             vec!["Frieren: Beyond Journey's End", "Solo Leveling"]
         );
+    }
+
+    #[test]
+    fn normalize_image_identity_url_and_has_distinct_backdrop_catch_amazon_duplicates() {
+        let sx342 = "https://m.media-amazon.com/images/M/MV5BXYZ123@._V1_SX342.jpg";
+        let sx1280 = "https://m.media-amazon.com/images/M/MV5BXYZ123@._V1_SX1280.jpg?foo=1";
+        assert_eq!(
+            normalize_image_identity_url(sx342),
+            normalize_image_identity_url(sx1280)
+        );
+        assert!(!has_distinct_backdrop(sx1280, sx342));
+
+        let tmdb_rel = "/poster123.jpg";
+        let tmdb_full = "https://image.tmdb.org/t/p/w500/poster123.jpg";
+        assert_eq!(
+            normalize_image_identity_url(tmdb_rel),
+            normalize_image_identity_url(tmdb_full)
+        );
+        assert!(!has_distinct_backdrop(tmdb_full, tmdb_rel));
+
+        assert!(has_distinct_backdrop(
+            "https://images.metahub.space/background/medium/tt0903747/img",
+            sx342
+        ));
+        assert!(!has_distinct_backdrop("", sx342));
+    }
+
+    #[test]
+    fn metahub_validation_and_cinemeta_helpers_work_cleanly() {
+        assert!(validate_metahub_response_meta(
+            reqwest::StatusCode::OK,
+            Some("image/jpeg")
+        ));
+        assert!(validate_metahub_response_meta(
+            reqwest::StatusCode::OK,
+            Some("Image/WebP; charset=binary")
+        ));
+        assert!(!validate_metahub_response_meta(
+            reqwest::StatusCode::OK,
+            Some("text/html; charset=utf-8")
+        ));
+        assert!(!validate_metahub_response_meta(
+            reqwest::StatusCode::NOT_FOUND,
+            Some("image/jpeg")
+        ));
+        assert!(!validate_metahub_response_meta(reqwest::StatusCode::OK, None));
+
+        assert_eq!(cinemeta_media_kind("movie"), "movie");
+        assert_eq!(cinemeta_media_kind("tv"), "series");
+
+        let poster = "https://m.media-amazon.com/images/M/MV5BPOSTER._V1_SX342.jpg";
+        let valid_meta = serde_json::json!({
+            "meta": {
+                "background": "https://images.metahub.space/background/medium/tt0903747/img"
+            }
+        });
+        assert_eq!(
+            parse_cinemeta_background(&valid_meta, poster).as_deref(),
+            Some("https://images.metahub.space/background/medium/tt0903747/img")
+        );
+
+        let same_as_poster = serde_json::json!({
+            "meta": {
+                "background": "https://m.media-amazon.com/images/M/MV5BPOSTER._V1_SX1280.jpg"
+            }
+        });
+        assert_eq!(parse_cinemeta_background(&same_as_poster, poster), None);
+
+        let invalid_scheme = serde_json::json!({
+            "meta": { "background": "ftp://example.com/bg.jpg" }
+        });
+        assert_eq!(parse_cinemeta_background(&invalid_scheme, poster), None);
     }
 }

@@ -3,7 +3,9 @@ use crate::db::{Database, LibraryStatusIndex};
 use crate::google_drive;
 use crate::image_cache::ImageCache;
 use crate::imdb::infer_genres_from_seed_titles;
-use crate::media_service::{hydrate_items_from_ratings_db, MediaService};
+use crate::media_service::{
+    has_distinct_backdrop, hero_backdrop_identity_key, hydrate_items_from_ratings_db, MediaService,
+};
 use crate::models::{
     format_group_recommendation_heading, format_recommendation_heading, format_timestamp, AppEvent,
     LibraryEntry, LibrarySort, MediaCategory, MediaGenre, MediaItem, RecommendationShelf,
@@ -19,13 +21,18 @@ use crate::ui::settings_modal::{
     render_settings_modal, SettingsModalAction, SettingsModalState,
 };
 use crate::ui::theme;
-use crate::updater::{self, ReleaseInfo, UpdateStatus};
+use crate::ui::update_modal::{render_update_modal, UpdateModalAction, UpdateModalState};
+use crate::updater::{
+    self, DownloadOutcome, PendingWhatsNew, ReleaseInfo, UpdateStatus, UpdaterPersistedState,
+};
 use egui::{
     vec2, Align, Color32, CornerRadius, CursorIcon, Key, Layout, Margin, Modifiers, Order, Pos2,
     Rect, RichText, Sense, Stroke,
 };
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +44,42 @@ pub enum ActiveTab {
 struct StatusToast {
     message: String,
     is_error: bool,
+    created_at: Instant,
     expires_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToastTone {
+    Success,
+    Error,
+    Info,
+}
+
+fn classify_toast_tone(message: &str, is_error: bool) -> ToastTone {
+    if is_error {
+        return ToastTone::Error;
+    }
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("removed")
+        || lower.contains("disconnected")
+        || lower.contains("cleared")
+        || lower.contains("skipped")
+    {
+        ToastTone::Info
+    } else if lower.contains("saved")
+        || lower.contains("updated")
+        || lower.contains("added")
+        || lower.contains("synced")
+        || lower.contains("exported")
+        || lower.contains("imported")
+        || lower.contains("connected")
+        || lower.contains("marked")
+        || lower.contains("up to date")
+    {
+        ToastTone::Success
+    } else {
+        ToastTone::Info
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -129,6 +171,8 @@ pub struct CineVaultApp {
     hovered_card_id: Option<String>,
     genres_popover_open: bool,
     spotlight_enriched_keys: HashSet<String>,
+    resolved_hero_backdrops: HashMap<String, Option<String>>,
+    hero_backdrop_in_flight: HashSet<String>,
     recommendation_shelves: Vec<RecommendationShelf>,
     loaded_rec_signature: String,
     pending_rec_signature: Option<String>,
@@ -155,6 +199,12 @@ pub struct CineVaultApp {
     update_status: UpdateStatus,
     last_update_check: Option<String>,
     is_portable: bool,
+    active_update_modal: Option<UpdateModalState>,
+    deferred_whats_new: Option<PendingWhatsNew>,
+    deferred_update_available: Option<ReleaseInfo>,
+    update_download_cancel: Option<Arc<AtomicBool>>,
+    updater_state: UpdaterPersistedState,
+    needs_whats_new_tag_fetch: bool,
 
     // Google Drive cloud sync
     drive_connected: bool,
@@ -291,6 +341,9 @@ impl CineVaultApp {
             .map(|t| t.account_email.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        let (updater_state, deferred_whats_new, needs_whats_new_tag_fetch) =
+            init_startup_updater_state(&config.base_dir, updater::current_version());
+
         let mut app = Self {
             config,
             db,
@@ -329,6 +382,8 @@ impl CineVaultApp {
             hovered_card_id: None,
             genres_popover_open: false,
             spotlight_enriched_keys: HashSet::new(),
+            resolved_hero_backdrops: HashMap::new(),
+            hero_backdrop_in_flight: HashSet::new(),
             recommendation_shelves: Vec::new(),
             loaded_rec_signature: String::new(),
             pending_rec_signature: None,
@@ -349,6 +404,12 @@ impl CineVaultApp {
             update_status: UpdateStatus::Idle,
             last_update_check: None,
             is_portable: updater::is_portable_mode(),
+            active_update_modal: None,
+            deferred_whats_new,
+            deferred_update_available: None,
+            update_download_cancel: None,
+            updater_state,
+            needs_whats_new_tag_fetch,
             drive_connected,
             drive_connecting: false,
             drive_sync_in_progress: false,
@@ -368,10 +429,12 @@ impl CineVaultApp {
     }
 
     fn set_toast(&mut self, msg: impl Into<String>, is_error: bool) {
+        let now = Instant::now();
         self.toast = Some(StatusToast {
             message: msg.into(),
             is_error,
-            expires_at: Instant::now() + Duration::from_secs(3),
+            created_at: now,
+            expires_at: now + Duration::from_millis(3200),
         });
     }
 
@@ -447,6 +510,25 @@ impl CineVaultApp {
         });
     }
 
+    fn has_blocking_modal(&self) -> bool {
+        self.settings_modal.is_some() || self.active_update_modal.is_some()
+    }
+
+    fn start_whats_new_tag_fetch(&mut self, ctx: &egui::Context) {
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+        let ver = updater::current_version().to_string();
+
+        self.runtime.spawn(async move {
+            let notes = match updater::fetch_release_by_tag(&ver).await {
+                Ok(Some(info)) => Some(PendingWhatsNew::from_release(&info)),
+                _ => None,
+            };
+            let _ = tx.send(AppEvent::WhatsNewNotesLoaded(notes));
+            ctx_clone.request_repaint();
+        });
+    }
+
     fn start_update_check(&mut self, ctx: &egui::Context, silent: bool) {
         if matches!(
             self.update_status,
@@ -470,17 +552,38 @@ impl CineVaultApp {
         if matches!(self.update_status, UpdateStatus::Downloading { .. }) {
             return;
         }
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.update_download_cancel = Some(cancel_flag.clone());
         self.update_status = UpdateStatus::Downloading {
             info: info.clone(),
             downloaded_bytes: 0,
             total_bytes: info.asset_size_bytes,
         };
+        self.active_update_modal = Some(UpdateModalState::Downloading {
+            info: info.clone(),
+            downloaded_bytes: 0,
+            total_bytes: info.asset_size_bytes,
+        });
+        self.settings_modal = None;
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
 
         self.runtime.spawn(async move {
-            let result = updater::download_update(info, tx.clone(), ctx_clone.clone()).await;
-            let _ = tx.send(AppEvent::UpdateDownloadFinished { result });
+            let outcome =
+                updater::download_update(info, tx.clone(), ctx_clone.clone(), cancel_flag).await;
+            match outcome {
+                Ok(DownloadOutcome::Completed(info, local_path)) => {
+                    let _ = tx.send(AppEvent::UpdateDownloadFinished {
+                        result: Ok((info, local_path)),
+                    });
+                }
+                Ok(DownloadOutcome::Cancelled) => {
+                    let _ = tx.send(AppEvent::UpdateDownloadCancelled);
+                }
+                Err(err) => {
+                    let _ = tx.send(AppEvent::UpdateDownloadFinished { result: Err(err) });
+                }
+            }
             ctx_clone.request_repaint();
         });
     }
@@ -756,6 +859,8 @@ impl CineVaultApp {
 
         let mut details = DetailsViewState::from_media_item(item.clone(), existing.as_ref());
         details.origin_rect = origin_rect;
+        let backdrop_key = hero_backdrop_identity_key(&details.item);
+        details.resolved_hero_backdrop = self.resolved_hero_backdrops.get(&backdrop_key).cloned();
 
         let Some(service) = self.media_service.clone() else {
             details.is_loading_details = false;
@@ -765,6 +870,7 @@ impl CineVaultApp {
 
         let merged_item = details.item.clone();
         self.active_details = Some(details);
+        self.maybe_resolve_hero_backdrops(ctx, &[merged_item.clone()]);
         self.details_req_id = self.details_req_id.wrapping_add(1);
         let req_id = self.details_req_id;
         let tmdb_key = self.config.tmdb_api_key.clone();
@@ -912,6 +1018,25 @@ impl CineVaultApp {
                         }
                     }
                 }
+                AppEvent::HeroBackdropResolved { identity_key, url } => {
+                    self.hero_backdrop_in_flight.remove(&identity_key);
+                    self.resolved_hero_backdrops
+                        .insert(identity_key.clone(), url.clone());
+                    if let Some(ref bg_url) = url {
+                        let _ = self.image_cache.get_or_request_with_size(
+                            ctx,
+                            "w1280",
+                            bg_url,
+                            &self.runtime,
+                            &self.tx,
+                        );
+                    }
+                    if let Some(ref mut details) = self.active_details {
+                        if hero_backdrop_identity_key(&details.item) == identity_key {
+                            details.resolved_hero_backdrop = Some(url);
+                        }
+                    }
+                }
                 AppEvent::AnchorAnimeDetected {
                     imdb_id,
                     tmdb_id,
@@ -992,8 +1117,31 @@ impl CineVaultApp {
                     match result {
                         Ok(Some(info)) => {
                             let ver = info.version.clone();
-                            self.update_status = UpdateStatus::Available(info);
-                            self.set_toast(format!("Update available: v{ver}"), false);
+                            self.update_status = UpdateStatus::Available(info.clone());
+                            if silent {
+                                let skipped = self.updater_state.skipped_version.as_deref()
+                                    == Some(ver.as_str());
+                                if !skipped {
+                                    let whats_new_active_or_pending = self.deferred_whats_new.is_some()
+                                        || matches!(
+                                            self.active_update_modal,
+                                            Some(UpdateModalState::WhatsNew(_))
+                                        );
+                                    if whats_new_active_or_pending
+                                        || self.active_update_modal.is_some()
+                                        || self.settings_modal.is_some()
+                                    {
+                                        self.deferred_update_available = Some(info);
+                                    } else {
+                                        self.active_update_modal =
+                                            Some(UpdateModalState::Available(info));
+                                    }
+                                }
+                            } else {
+                                self.settings_modal = None;
+                                self.active_update_modal =
+                                    Some(UpdateModalState::Available(info));
+                            }
                         }
                         Ok(None) => {
                             self.update_status = UpdateStatus::UpToDate;
@@ -1026,21 +1174,74 @@ impl CineVaultApp {
                             *total = total_bytes;
                         }
                     }
+                    if let Some(UpdateModalState::Downloading {
+                        downloaded_bytes: ref mut dl,
+                        total_bytes: ref mut total,
+                        ..
+                    }) = self.active_update_modal
+                    {
+                        *dl = downloaded_bytes;
+                        if total_bytes > 0 {
+                            *total = total_bytes;
+                        }
+                    }
                 }
-                AppEvent::UpdateDownloadFinished { result } => match result {
-                    Ok((info, local_path)) => {
-                        let ver = info.version.clone();
-                        self.update_status = UpdateStatus::ReadyToInstall { info, local_path };
-                        self.set_toast(
-                            format!("Update v{ver} downloaded and ready to install."),
-                            false,
+                AppEvent::UpdateDownloadCancelled => {
+                    self.update_download_cancel = None;
+                    if let UpdateStatus::Downloading { info, .. } = self.update_status.clone() {
+                        self.update_status = UpdateStatus::Available(info);
+                    }
+                    if matches!(
+                        self.active_update_modal,
+                        Some(UpdateModalState::Downloading { .. })
+                    ) {
+                        self.active_update_modal = None;
+                    }
+                }
+                AppEvent::UpdateDownloadFinished { result } => {
+                    self.update_download_cancel = None;
+                    match result {
+                        Ok((info, local_path)) => {
+                            self.active_update_modal =
+                                Some(UpdateModalState::Installing(info.clone()));
+                            if let Err(err) = updater::launch_installer_and_exit(
+                                &info,
+                                &local_path,
+                                &self.config.base_dir,
+                                ctx,
+                            ) {
+                                self.active_update_modal = None;
+                                self.update_status =
+                                    UpdateStatus::ReadyToInstall { info, local_path };
+                                self.set_toast(err, true);
+                            }
+                        }
+                        Err(err) => {
+                            self.active_update_modal = None;
+                            self.update_status = UpdateStatus::Error(err.clone());
+                            self.set_toast(format!("Update download failed: {err}"), true);
+                        }
+                    }
+                }
+                AppEvent::WhatsNewNotesLoaded(maybe_notes) => {
+                    if let Some(notes) = maybe_notes {
+                        if self.boot_started_at.is_none()
+                            && self.active_update_modal.is_none()
+                            && self.settings_modal.is_none()
+                        {
+                            self.active_update_modal = Some(UpdateModalState::WhatsNew(notes));
+                        } else {
+                            self.deferred_whats_new = Some(notes);
+                        }
+                    } else {
+                        self.updater_state.last_seen_version =
+                            Some(updater::current_version().to_string());
+                        let _ = updater::save_updater_state(
+                            &self.config.base_dir,
+                            &self.updater_state,
                         );
                     }
-                    Err(err) => {
-                        self.update_status = UpdateStatus::Error(err.clone());
-                        self.set_toast(format!("Update download failed: {err}"), true);
-                    }
-                },
+                }
                 AppEvent::GoogleDriveConnected { result } => {
                     self.drive_connecting = false;
                     match result {
@@ -1371,11 +1572,12 @@ impl CineVaultApp {
         let Some(service) = self.media_service.clone() else {
             return;
         };
-        let visible: Vec<&MediaItem> = self
+        let visible: Vec<MediaItem> = self
             .discover_items
             .iter()
             .filter(|it| !self.library_status_index.is_completed(it))
             .take(5)
+            .cloned()
             .collect();
         if visible.is_empty() {
             return;
@@ -1389,7 +1591,7 @@ impl CineVaultApp {
         let omdb_key = self.config.omdb_api_key.clone();
         let db_path = self.config.db_path.clone();
 
-        for target_idx in target_indices {
+        for &target_idx in &target_indices {
             let hero = visible[target_idx].clone();
             let key = hero.unique_key();
             if (!hero.overview.trim().is_empty() && !hero.backdrop_path.trim().is_empty())
@@ -1413,6 +1615,72 @@ impl CineVaultApp {
                 let _ = tx.send(AppEvent::SpotlightEnriched { item: enriched });
                 ctx_clone.request_repaint();
             });
+        }
+
+        // Resolve clean 16:9 hero backdrops for top 5 spotlight items & pre-warm active + next slide textures
+        let ordered_visible: Vec<MediaItem> =
+            target_indices.iter().map(|&i| visible[i].clone()).collect();
+        self.maybe_resolve_hero_backdrops(ctx, &ordered_visible);
+        self.prewarm_spotlight_slide_textures(ctx, &ordered_visible);
+    }
+
+    fn maybe_resolve_hero_backdrops(&mut self, ctx: &egui::Context, items: &[MediaItem]) {
+        let Some(service) = self.media_service.clone() else {
+            return;
+        };
+        let tmdb_key = self.config.tmdb_api_key.clone();
+        let cache_dir = self.config.image_cache_dir.clone();
+
+        for item in items {
+            let identity_key = hero_backdrop_identity_key(item);
+            if self.resolved_hero_backdrops.contains_key(&identity_key)
+                || !self.hero_backdrop_in_flight.insert(identity_key.clone())
+            {
+                continue;
+            }
+            let service_clone = service.clone();
+            let item_clone = item.clone();
+            let tmdb_key = tmdb_key.clone();
+            let cache_dir = cache_dir.clone();
+            let tx = self.tx.clone();
+            let ctx_clone = ctx.clone();
+
+            self.runtime.spawn(async move {
+                let url = service_clone
+                    .resolve_clean_hero_backdrop(&item_clone, &tmdb_key, &cache_dir)
+                    .await;
+                let _ = tx.send(AppEvent::HeroBackdropResolved { identity_key, url });
+                ctx_clone.request_repaint();
+            });
+        }
+    }
+
+    fn prewarm_spotlight_slide_textures(&mut self, ctx: &egui::Context, ordered_items: &[MediaItem]) {
+        for item in ordered_items.iter().take(2) {
+            let key = hero_backdrop_identity_key(item);
+            let resolved_url = match self.resolved_hero_backdrops.get(&key) {
+                Some(Some(url)) => Some(url.as_str()),
+                Some(None) => None,
+                None => has_distinct_backdrop(&item.backdrop_path, &item.poster_path)
+                    .then_some(item.backdrop_path.trim()),
+            };
+            if let Some(url) = resolved_url {
+                let _ = self.image_cache.get_or_request_with_size(
+                    ctx,
+                    "w1280",
+                    url,
+                    &self.runtime,
+                    &self.tx,
+                );
+            } else if !item.poster_path.trim().is_empty() {
+                let _ = self.image_cache.get_or_request_ambient_blur(
+                    ctx,
+                    "w500",
+                    &item.poster_path,
+                    &self.runtime,
+                    &self.tx,
+                );
+            }
         }
     }
 
@@ -1878,7 +2146,7 @@ impl CineVaultApp {
         let nav_pill_gap = if narrow { 4.0_f32 } else { 6.0_f32 };
         let right_gap = if narrow { 6.0_f32 } else { 8.0_f32 };
         let inner_w = (screen.width() - pad_x * 2.0).max(300.0);
-        let interactive = self.settings_modal.is_none();
+        let interactive = !self.has_blocking_modal();
 
         let has_update_badge = matches!(
             self.update_status,
@@ -2383,6 +2651,71 @@ impl CineVaultApp {
                                         }
                                     }
                                 }
+
+                                // Subtle Top-Bar Update Pill (allows reopening after Remind me Later)
+                                match self.update_status.clone() {
+                                    UpdateStatus::Available(info) => {
+                                        let label = format!("⬆ Update v{}", info.version);
+                                        let pill_btn = egui::Button::new(
+                                            RichText::new(label)
+                                                .size(11.5)
+                                                .strong()
+                                                .color(theme::PRIMARY),
+                                        )
+                                        .fill(Color32::from_rgba_unmultiplied(232, 176, 75, 24))
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            Color32::from_rgba_unmultiplied(232, 176, 75, 110),
+                                        ))
+                                        .corner_radius(CornerRadius::same(16))
+                                        .min_size(vec2(106.0, 32.0));
+                                        let up_resp = pill_btn_ui_helper(ui, pill_btn);
+                                        occupied_rects.push(up_resp.rect);
+                                        if up_resp.clicked() {
+                                            self.genres_popover_open = false;
+                                            self.autocomplete_visible = false;
+                                            self.active_update_modal =
+                                                Some(UpdateModalState::Available(info));
+                                        }
+                                    }
+                                    UpdateStatus::Downloading {
+                                        info,
+                                        downloaded_bytes,
+                                        total_bytes,
+                                    } => {
+                                        let pct = if total_bytes > 0 {
+                                            ((downloaded_bytes as f32 / total_bytes as f32) * 100.0)
+                                                .clamp(0.0, 100.0)
+                                        } else {
+                                            0.0
+                                        };
+                                        let label = format!("⬇ Updating {pct:.0}%");
+                                        let pill_btn = egui::Button::new(
+                                            RichText::new(label)
+                                                .size(11.5)
+                                                .strong()
+                                                .color(theme::PRIMARY),
+                                        )
+                                        .fill(Color32::from_rgba_unmultiplied(232, 176, 75, 24))
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            Color32::from_rgba_unmultiplied(232, 176, 75, 110),
+                                        ))
+                                        .corner_radius(CornerRadius::same(16))
+                                        .min_size(vec2(108.0, 32.0));
+                                        let up_resp = pill_btn_ui_helper(ui, pill_btn);
+                                        occupied_rects.push(up_resp.rect);
+                                        if up_resp.clicked() {
+                                            self.active_update_modal =
+                                                Some(UpdateModalState::Downloading {
+                                                    info,
+                                                    downloaded_bytes,
+                                                    total_bytes,
+                                                });
+                                        }
+                                    }
+                                    _ => {}
+                                }
                             });
                         });
                     });
@@ -2411,7 +2744,7 @@ impl CineVaultApp {
     fn render_genres_popover(&mut self, ctx: &egui::Context, anchor_rect: Option<Rect>) {
         if !self.genres_popover_open
             || self.active_details.is_some()
-            || self.settings_modal.is_some()
+            || self.has_blocking_modal()
         {
             return;
         }
@@ -2538,6 +2871,7 @@ impl CineVaultApp {
             || self.autocomplete_items.is_empty()
             || self.active_tab != ActiveTab::Discover
             || self.search_input.trim().len() < 2
+            || self.has_blocking_modal()
         {
             return;
         }
@@ -2678,34 +3012,185 @@ impl CineVaultApp {
             self.toast = None;
             return;
         }
-        ctx.request_repaint_after(toast.expires_at.saturating_duration_since(now));
 
-        let color = if toast.is_error {
-            theme::TEXT_DANGER
+        let elapsed = now.saturating_duration_since(toast.created_at).as_secs_f32();
+        let remaining = toast.expires_at.saturating_duration_since(now).as_secs_f32();
+        let fade_in = (elapsed / 0.16).clamp(0.0, 1.0);
+        let fade_out = (remaining / 0.20).clamp(0.0, 1.0);
+        let alpha = fade_in.min(fade_out);
+        let glide_y = (1.0 - theme::ease_out_cubic(fade_in)) * 8.0;
+
+        if elapsed < 0.16 || remaining < 0.20 {
+            ctx.request_repaint();
         } else {
-            theme::TEXT_SUCCESS
+            let until_fade_out = toast
+                .expires_at
+                .saturating_duration_since(now)
+                .saturating_sub(Duration::from_millis(200));
+            ctx.request_repaint_after(until_fade_out.max(Duration::from_millis(16)));
+        }
+
+        let tone = classify_toast_tone(&toast.message, toast.is_error);
+        let (border_col, badge_bg, icon_col) = match tone {
+            ToastTone::Success => (
+                Color32::from_rgba_unmultiplied(52, 211, 153, 95),
+                Color32::from_rgba_unmultiplied(52, 211, 153, 34),
+                Color32::from_rgb(0x34, 0xD3, 0x99),
+            ),
+            ToastTone::Error => (
+                Color32::from_rgba_unmultiplied(248, 113, 113, 110),
+                Color32::from_rgba_unmultiplied(248, 113, 113, 36),
+                Color32::from_rgb(0xF8, 0x71, 0x71),
+            ),
+            ToastTone::Info => (
+                Color32::from_rgba_unmultiplied(232, 176, 75, 95),
+                Color32::from_rgba_unmultiplied(232, 176, 75, 34),
+                Color32::from_rgb(0xE8, 0xB0, 0x4B),
+            ),
         };
-        let border = if toast.is_error {
-            Color32::from_rgb(0x7F, 0x1D, 0x1D)
-        } else {
-            theme::BORDER_CARD
-        };
+
+        let screen = ctx.viewport_rect();
+        let max_text_w = (screen.width() * 0.42).clamp(240.0, 420.0);
         let msg = toast.message.clone();
+        let mut dismissed = false;
 
         egui::Area::new(egui::Id::unique("floating_toast_pill"))
             .order(Order::Foreground)
-            .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-20.0, -18.0))
-            .interactable(false)
+            .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-24.0, -24.0 + glide_y))
+            .movable(false)
+            .interactable(true)
             .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(0x16, 0x1B, 0x24, 238))
-                    .stroke(Stroke::new(1.0, border))
-                    .corner_radius(CornerRadius::same(18))
-                    .inner_margin(Margin::symmetric(14, 8))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(msg).size(12.5).strong().color(color));
-                    });
+                ui.multiply_opacity(alpha);
+
+                let text_color = Color32::from_rgb(0xF1, 0xF5, 0xF9);
+                let mut job = egui::text::LayoutJob::single_section(
+                    msg,
+                    egui::TextFormat {
+                        font_id: egui::FontId::proportional(13.0),
+                        color: text_color,
+                        ..Default::default()
+                    },
+                );
+                job.wrap = egui::text::TextWrapping {
+                    max_width: max_text_w,
+                    max_rows: 2,
+                    break_anywhere: false,
+                    overflow_character: Some('…'),
+                };
+                let galley = ui.painter().layout_job(job);
+
+                let pad_x = 14.0_f32;
+                let pad_y = 10.0_f32;
+                let badge_size = 22.0_f32;
+                let gap = 10.0_f32;
+                let close_size = 18.0_f32;
+
+                let text_w = galley.size().x;
+                let text_h = galley.size().y;
+                let toast_w = (pad_x + badge_size + gap + text_w + gap + close_size + pad_x)
+                    .clamp(200.0, max_text_w + 88.0);
+                let toast_h = text_h.max(badge_size) + pad_y * 2.0;
+
+                let (toast_rect, _) =
+                    ui.allocate_exact_size(vec2(toast_w, toast_h), Sense::hover());
+
+                let rounding = CornerRadius::same(12);
+                let shadow = egui::epaint::Shadow {
+                    offset: [0, 8],
+                    blur: 22,
+                    spread: 0,
+                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 130),
+                };
+                ui.painter().add(shadow.as_shape(toast_rect, rounding));
+                ui.painter().rect(
+                    toast_rect,
+                    rounding,
+                    Color32::from_rgba_unmultiplied(16, 21, 30, 246),
+                    Stroke::new(1.0, border_col),
+                    egui::StrokeKind::Inside,
+                );
+
+                // Left 22x22 status circle badge
+                let badge_center = Pos2::new(
+                    toast_rect.left() + pad_x + badge_size * 0.5,
+                    toast_rect.center().y,
+                );
+                ui.painter()
+                    .circle_filled(badge_center, badge_size * 0.5, badge_bg);
+                match tone {
+                    ToastTone::Success => {
+                        let st = Stroke::new(2.0, icon_col);
+                        ui.painter().line_segment(
+                            [badge_center + vec2(-4.2, 0.3), badge_center + vec2(-1.2, 3.3)],
+                            st,
+                        );
+                        ui.painter().line_segment(
+                            [badge_center + vec2(-1.2, 3.3), badge_center + vec2(4.6, -3.1)],
+                            st,
+                        );
+                    }
+                    ToastTone::Error => {
+                        ui.painter().line_segment(
+                            [badge_center + vec2(0.0, -4.6), badge_center + vec2(0.0, 1.3)],
+                            Stroke::new(2.0, icon_col),
+                        );
+                        ui.painter()
+                            .circle_filled(badge_center + vec2(0.0, 4.1), 1.25, icon_col);
+                    }
+                    ToastTone::Info => {
+                        ui.painter()
+                            .circle_filled(badge_center + vec2(0.0, -3.8), 1.25, icon_col);
+                        ui.painter().line_segment(
+                            [badge_center + vec2(0.0, -0.8), badge_center + vec2(0.0, 4.4)],
+                            Stroke::new(2.0, icon_col),
+                        );
+                    }
+                }
+
+                // Message text
+                let text_pos = Pos2::new(
+                    toast_rect.left() + pad_x + badge_size + gap,
+                    toast_rect.center().y - text_h * 0.5,
+                );
+                ui.painter().galley(text_pos, galley, text_color);
+
+                // Right-aligned dismiss X button (18x18)
+                let close_rect = Rect::from_center_size(
+                    Pos2::new(
+                        toast_rect.right() - pad_x - close_size * 0.5,
+                        toast_rect.center().y,
+                    ),
+                    vec2(close_size, close_size),
+                );
+                let close_resp = ui
+                    .interact(
+                        close_rect,
+                        egui::Id::unique("floating_toast_dismiss"),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                let x_col = if close_resp.hovered() {
+                    Color32::from_rgb(0xF8, 0xFA, 0xFC)
+                } else {
+                    Color32::from_rgb(0x94, 0xA3, 0xB8)
+                };
+                let cc = close_rect.center();
+                ui.painter().line_segment(
+                    [cc + vec2(-3.8, -3.8), cc + vec2(3.8, 3.8)],
+                    Stroke::new(1.5, x_col),
+                );
+                ui.painter().line_segment(
+                    [cc + vec2(3.8, -3.8), cc + vec2(-3.8, 3.8)],
+                    Stroke::new(1.5, x_col),
+                );
+                if close_resp.clicked() {
+                    dismissed = true;
+                }
             });
+
+        if dismissed {
+            self.toast = None;
+        }
     }
 }
 
@@ -3269,6 +3754,7 @@ impl CineVaultApp {
                         is_loading_more: self.discover_loading_more,
                         error_message: self.discover_error.as_deref(),
                         library_statuses: &self.library_status_index,
+                        resolved_hero_backdrops: &self.resolved_hero_backdrops,
                     },
                     &mut self.image_cache,
                     &self.runtime,
@@ -3554,6 +4040,7 @@ impl CineVaultApp {
                         is_loading_more: false,
                         error_message: None,
                         library_statuses: &self.library_status_index,
+                        resolved_hero_backdrops: &self.resolved_hero_backdrops,
                     },
                     &mut self.image_cache,
                     &self.runtime,
@@ -3696,6 +4183,10 @@ impl eframe::App for CineVaultApp {
             self.post_maximize_strip_pending = true;
             self.start_imdb_ratings_sync_if_needed(&ctx);
             self.start_discover_or_search(&ctx, 1, false);
+            if self.needs_whats_new_tag_fetch {
+                self.needs_whats_new_tag_fetch = false;
+                self.start_whats_new_tag_fetch(&ctx);
+            }
             self.start_update_check(&ctx, true);
             if self.drive_connected && self.config.google_drive_auto_sync {
                 self.start_google_drive_sync(&ctx, false);
@@ -3713,7 +4204,7 @@ impl eframe::App for CineVaultApp {
         win32_frameless::set_allow_fullscreen(is_trailer_fullscreen);
 
         let search_id = egui::Id::unique("global_search_input");
-        if self.settings_modal.is_none()
+        if !self.has_blocking_modal()
             && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::K))
         {
             let old_idx = self.current_nav_page_index();
@@ -3829,11 +4320,11 @@ impl eframe::App for CineVaultApp {
                         ActiveTab::Discover => "Discover",
                         ActiveTab::Library => "My Library",
                     };
-                    let allow_escape = self.settings_modal.is_none()
+                    let allow_escape = !self.has_blocking_modal()
                         && !self.autocomplete_visible
                         && !self.genres_popover_open;
                     let allow_webview =
-                        self.settings_modal.is_none() && !details_state.is_trailer_suppressed();
+                        !self.has_blocking_modal() && !details_state.is_trailer_suppressed();
                     let webview_frame = if !allow_webview {
                         if details_state.is_trailer_suppressed() {
                             details_state.banner_video_enabled = false;
@@ -4161,7 +4652,10 @@ impl eframe::App for CineVaultApp {
                                 .get_cached("w500", &exit.artwork_url)
                                 .or_else(|| self.image_cache.get_cached("w342", &exit.artwork_url))
                                 .or_else(|| {
-                                    self.image_cache.get_cached("hero_wide", &exit.artwork_url)
+                                    self.image_cache.get_cached("w1280", &exit.artwork_url)
+                                })
+                                .or_else(|| {
+                                    self.image_cache.get_cached("banner", &exit.artwork_url)
                                 })
                                 .or_else(|| {
                                     self.image_cache.get_cached("w780", &exit.artwork_url)
@@ -4254,9 +4748,12 @@ impl eframe::App for CineVaultApp {
                             ref local_path,
                         } = self.update_status
                         {
-                            if let Err(err) =
-                                updater::launch_installer_and_exit(info, local_path, &ctx)
-                            {
+                            if let Err(err) = updater::launch_installer_and_exit(
+                                info,
+                                local_path,
+                                &self.config.base_dir,
+                                &ctx,
+                            ) {
                                 settings_state.error_message = Some(err.clone());
                                 self.set_toast(err, true);
                             }
@@ -4370,10 +4867,92 @@ impl eframe::App for CineVaultApp {
             }
         }
 
+        // Update / What's New Modals (shown cleanly after boot splash completes)
+        if self.boot_started_at.is_none() {
+            if self.active_update_modal.is_none() && self.settings_modal.is_none() {
+                if let Some(pending) = self.deferred_whats_new.take() {
+                    self.active_update_modal = Some(UpdateModalState::WhatsNew(pending));
+                } else if let Some(info) = self.deferred_update_available.take() {
+                    self.active_update_modal = Some(UpdateModalState::Available(info));
+                }
+            }
+
+            if let Some(modal_state) = self.active_update_modal.clone() {
+                if let Some(act) = render_update_modal(&ctx, &modal_state) {
+                    match act {
+                        UpdateModalAction::DownloadAndInstall(info) => {
+                            self.start_update_download(&ctx, info);
+                        }
+                        UpdateModalAction::RemindMeLater => {
+                            self.active_update_modal = None;
+                        }
+                        UpdateModalAction::SkipThisVersion(version) => {
+                            self.updater_state.skipped_version = Some(version);
+                            let _ = updater::save_updater_state(
+                                &self.config.base_dir,
+                                &self.updater_state,
+                            );
+                            self.active_update_modal = None;
+                        }
+                        UpdateModalAction::CancelDownload => {
+                            if let Some(flag) = self.update_download_cancel.take() {
+                                flag.store(true, Ordering::Relaxed);
+                            }
+                            if let UpdateStatus::Downloading { info, .. } =
+                                self.update_status.clone()
+                            {
+                                self.update_status = UpdateStatus::Available(info);
+                            }
+                            self.active_update_modal = None;
+                        }
+                        UpdateModalAction::DismissWhatsNew => {
+                            updater::clear_pending_whats_new(&self.config.base_dir);
+                            self.updater_state.last_seen_version =
+                                Some(updater::current_version().to_string());
+                            let _ = updater::save_updater_state(
+                                &self.config.base_dir,
+                                &self.updater_state,
+                            );
+                            self.active_update_modal = None;
+                        }
+                    }
+                }
+            }
+        }
+
         if let Some(boot_frame) = active_boot_frame {
             boot_splash::render_boot_splash(&ctx, &boot_frame, &self.boot_config);
         }
     }
+}
+
+fn pill_btn_ui_helper(ui: &mut egui::Ui, btn: egui::Button<'_>) -> egui::Response {
+    ui.add(btn).on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn init_startup_updater_state(
+    data_dir: &std::path::Path,
+    current_ver: &str,
+) -> (UpdaterPersistedState, Option<PendingWhatsNew>, bool) {
+    let mut updater_state = updater::load_updater_state(data_dir);
+    let current_norm = updater::normalize_version_str(current_ver);
+
+    if let Some(pending) = updater::load_pending_whats_new(data_dir) {
+        if updater::normalize_version_str(&pending.version) == current_norm {
+            return (updater_state, Some(pending), false);
+        }
+    }
+
+    if let Some(ref prev) = updater_state.last_seen_version {
+        if updater::is_newer_version(prev, current_ver) {
+            return (updater_state, None, true);
+        }
+    } else {
+        updater_state.last_seen_version = Some(current_ver.to_string());
+        let _ = updater::save_updater_state(data_dir, &updater_state);
+    }
+
+    (updater_state, None, false)
 }
 
 #[derive(Debug, Clone)]
@@ -4593,10 +5172,18 @@ mod tests {
             update_status: UpdateStatus::Idle,
             last_update_check: None,
             is_portable: true,
+            active_update_modal: None,
+            deferred_whats_new: None,
+            deferred_update_available: None,
+            update_download_cancel: None,
+            updater_state: UpdaterPersistedState::default(),
+            needs_whats_new_tag_fetch: false,
             hero_index: 0,
             hovered_card_id: None,
             genres_popover_open: false,
             spotlight_enriched_keys: HashSet::new(),
+            resolved_hero_backdrops: HashMap::new(),
+            hero_backdrop_in_flight: HashSet::new(),
             recommendation_shelves: Vec::new(),
             loaded_rec_signature: String::new(),
             pending_rec_signature: None,
@@ -5581,6 +6168,206 @@ mod tests {
         assert!(
             popup_texts.iter().any(|t| t.contains("Odyssey")),
             "expected Odyssey in popup_texts={popup_texts:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_updater_state_detects_first_install_pending_whats_new_and_manual_upgrade() {
+        let dir1 = std::env::temp_dir().join(format!(
+            "cinevault_startup_first_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir1);
+        std::fs::create_dir_all(&dir1).unwrap();
+
+        // 1. Brand-new first install records last_seen_version without showing What's New
+        let (st1, wn1, fetch1) = init_startup_updater_state(&dir1, "0.1.20");
+        assert_eq!(st1.last_seen_version.as_deref(), Some("0.1.20"));
+        assert!(wn1.is_none());
+        assert!(!fetch1);
+        assert_eq!(
+            updater::load_updater_state(&dir1).last_seen_version.as_deref(),
+            Some("0.1.20")
+        );
+
+        // 2. Subsequent launch on same version does not trigger fetch or modal
+        let (_st2, wn2, fetch2) = init_startup_updater_state(&dir1, "0.1.20");
+        assert!(wn2.is_none());
+        assert!(!fetch2);
+
+        // 3. Manual MSI upgrade without pending JSON triggers tag fetch
+        let (_st3, wn3, fetch3) = init_startup_updater_state(&dir1, "0.1.21");
+        assert!(wn3.is_none());
+        assert!(fetch3);
+
+        // 4. In-app upgrade with matching pending_update_whats_new.json shows What's New immediately
+        let pending = PendingWhatsNew {
+            version: "0.1.21".to_string(),
+            release_name: "CineVault v0.1.21".to_string(),
+            release_notes: "## Highlights\n- Seamless updates".to_string(),
+            published_at: "2026-12-29T00:00:00Z".to_string(),
+        };
+        updater::save_pending_whats_new(&dir1, &pending).unwrap();
+        let (_st4, wn4, fetch4) = init_startup_updater_state(&dir1, "0.1.21");
+        assert_eq!(wn4, Some(pending));
+        assert!(!fetch4);
+
+        let _ = std::fs::remove_dir_all(&dir1);
+    }
+
+    #[test]
+    fn skipped_version_suppresses_silent_popup_but_allows_manual_check_and_cancel() {
+        let (mut app, dir) = test_app("cinevault_updater_skip_cancel_test");
+        let ctx = egui::Context::default();
+
+        let info = ReleaseInfo {
+            version: "0.1.21".to_string(),
+            tag_name: "v0.1.21".to_string(),
+            release_name: "CineVault v0.1.21".to_string(),
+            release_notes: "## Fixes\n- Smoother updates".to_string(),
+            published_at: "2026-12-29T00:00:00Z".to_string(),
+            html_url: "https://example.com/release".to_string(),
+            asset_name: "CineVault-0.1.21-x64.msi".to_string(),
+            asset_download_url: "https://example.com/CineVault-0.1.21-x64.msi".to_string(),
+            asset_size_bytes: 7_500_000,
+            is_msi: true,
+        };
+
+        app.updater_state.skipped_version = Some("0.1.21".to_string());
+
+        // Silent startup check suppresses modal when skipped_version matches
+        let _ = app.tx.send(AppEvent::UpdateCheckFinished {
+            silent: true,
+            result: Ok(Some(info.clone())),
+        });
+        app.drain_events(&ctx);
+        assert!(app.active_update_modal.is_none());
+        assert_eq!(app.update_status, UpdateStatus::Available(info.clone()));
+
+        // Manual check opens modal even if version was previously skipped
+        let _ = app.tx.send(AppEvent::UpdateCheckFinished {
+            silent: false,
+            result: Ok(Some(info.clone())),
+        });
+        app.drain_events(&ctx);
+        assert_eq!(
+            app.active_update_modal,
+            Some(UpdateModalState::Available(info.clone()))
+        );
+
+        // Download cancelled event restores Available state with no error toast
+        app.update_status = UpdateStatus::Downloading {
+            info: info.clone(),
+            downloaded_bytes: 1_000_000,
+            total_bytes: 7_500_000,
+        };
+        app.active_update_modal = Some(UpdateModalState::Downloading {
+            info: info.clone(),
+            downloaded_bytes: 1_000_000,
+            total_bytes: 7_500_000,
+        });
+        app.toast = None;
+        let _ = app.tx.send(AppEvent::UpdateDownloadCancelled);
+        app.drain_events(&ctx);
+        assert!(app.active_update_modal.is_none());
+        assert_eq!(app.update_status, UpdateStatus::Available(info));
+        assert!(app.toast.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn floating_toast_renders_single_line_wide_pill_and_dismisses_on_close_click() {
+        let (mut app, dir) = test_app("cinevault_toast_pill_test");
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+
+        app.set_toast("Saved 'The Rockford Files' to My Library.", false);
+
+        let mut toast_rect = Rect::NOTHING;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.render_floating_toast(ui.ctx());
+                },
+            );
+            toast_rect = out
+                .shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    Shape::Rect(rs) if rs.stroke.width > 0.0 => Some(rs.rect),
+                    _ => None,
+                })
+                .max_by(|a, b| a.area().total_cmp(&b.area()))
+                .unwrap_or(Rect::NOTHING);
+            out.textures_delta.clear();
+        }
+
+        assert!(
+            toast_rect.width() >= 260.0,
+            "expected wide single-line toast rect >= 260px, got {toast_rect:?}"
+        );
+        assert!(
+            toast_rect.height() <= 54.0,
+            "expected single-line toast height <= 54px, got {toast_rect:?}"
+        );
+        assert!(
+            toast_rect.right() > 1200.0 && toast_rect.bottom() > 640.0,
+            "expected toast anchored bottom-right, got {toast_rect:?}"
+        );
+
+        // Click the right-aligned × dismiss button (18x18 centered inside pad_x=14)
+        let close_pos = Pos2::new(toast_rect.right() - 14.0 - 9.0, toast_rect.center().y);
+        let mut down_out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(viewport),
+                events: vec![
+                    egui::Event::PointerMoved(close_pos),
+                    egui::Event::PointerButton {
+                        pos: close_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                app.render_floating_toast(ui.ctx());
+            },
+        );
+        down_out.textures_delta.clear();
+
+        let mut up_out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(viewport),
+                events: vec![
+                    egui::Event::PointerMoved(close_pos),
+                    egui::Event::PointerButton {
+                        pos: close_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                app.render_floating_toast(ui.ctx());
+            },
+        );
+        up_out.textures_delta.clear();
+
+        assert!(
+            app.toast.is_none(),
+            "expected toast to clear cleanly when clicking × dismiss button"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

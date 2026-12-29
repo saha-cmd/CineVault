@@ -8,6 +8,12 @@ use std::sync::mpsc;
 
 const TMDB_IMAGE_BASE: &str = "https://image.tmdb.org/t/p";
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CachedTexture {
+    pub id: TextureId,
+    pub size: egui::Vec2,
+}
+
 pub struct ImageCache {
     cache_dir: PathBuf,
     http: reqwest::Client,
@@ -34,13 +40,25 @@ impl ImageCache {
     }
 
     pub fn get_cached(&self, size: &str, image_path_or_url: &str) -> Option<TextureId> {
+        self.get_cached_with_size(size, image_path_or_url)
+            .map(|c| c.id)
+    }
+
+    pub fn get_cached_with_size(
+        &self,
+        size: &str,
+        image_path_or_url: &str,
+    ) -> Option<CachedTexture> {
         let trimmed = image_path_or_url.trim();
         if trimmed.is_empty() {
             return None;
         }
         let (normalized_path, _) = resolve_image_url(size, trimmed);
         let cache_key = make_cache_key(size, &normalized_path);
-        self.textures.get(&cache_key).map(|handle| handle.id())
+        self.textures.get(&cache_key).map(|handle| CachedTexture {
+            id: handle.id(),
+            size: handle.resolution_vec2(),
+        })
     }
 
     pub fn cached_poster_disk_path_and_url(
@@ -72,6 +90,18 @@ impl ImageCache {
         runtime: &tokio::runtime::Runtime,
         tx: &mpsc::Sender<AppEvent>,
     ) -> Option<TextureId> {
+        self.get_or_request_with_size(ctx, size, image_path_or_url, runtime, tx)
+            .map(|c| c.id)
+    }
+
+    pub fn get_or_request_with_size(
+        &mut self,
+        ctx: &Context,
+        size: &str,
+        image_path_or_url: &str,
+        runtime: &tokio::runtime::Runtime,
+        tx: &mpsc::Sender<AppEvent>,
+    ) -> Option<CachedTexture> {
         let trimmed = image_path_or_url.trim();
         if trimmed.is_empty() {
             return None;
@@ -81,7 +111,10 @@ impl ImageCache {
         let cache_key = make_cache_key(size, &normalized_path);
 
         if let Some(handle) = self.textures.get(&cache_key) {
-            return Some(handle.id());
+            return Some(CachedTexture {
+                id: handle.id(),
+                size: handle.resolution_vec2(),
+            });
         }
 
         if self.in_flight.contains(&cache_key) || self.failed.contains(&cache_key) {
@@ -104,9 +137,10 @@ impl ImageCache {
         None
     }
 
-    pub fn get_or_request_hero_banner(
+    pub fn get_or_request_ambient_blur(
         &mut self,
         ctx: &Context,
+        size: &str,
         image_path_or_url: &str,
         runtime: &tokio::runtime::Runtime,
         tx: &mpsc::Sender<AppEvent>,
@@ -116,8 +150,8 @@ impl ImageCache {
             return None;
         }
 
-        let (normalized_path, url) = resolve_image_url("banner", trimmed);
-        let cache_key = format!("hero_wide:{normalized_path}");
+        let (normalized_path, url) = resolve_image_url(size, trimmed);
+        let cache_key = format!("ambient_blur:{normalized_path}");
 
         if let Some(handle) = self.textures.get(&cache_key) {
             return Some(handle.id());
@@ -129,18 +163,28 @@ impl ImageCache {
 
         self.in_flight.insert(cache_key.clone());
 
-        let disk_path = disk_cache_path(&self.cache_dir, "banner", &normalized_path);
+        // Check already-cached disk files across sizes before hitting network
+        let mut existing_disk_path: Option<PathBuf> = None;
+        for cand_size in ["hero", "w1280", "banner", "w780", "w500", "w342"] {
+            let (norm_s, _) = resolve_image_url(cand_size, trimmed);
+            let p = disk_cache_path(&self.cache_dir, cand_size, &norm_s);
+            if p.is_file() {
+                existing_disk_path = Some(p);
+                break;
+            }
+        }
+        let disk_path =
+            existing_disk_path.unwrap_or_else(|| disk_cache_path(&self.cache_dir, size, &normalized_path));
+
         let http = self.http.clone();
         let ctx_clone = ctx.clone();
         let tx_clone = tx.clone();
 
         runtime.spawn(async move {
             let result = match load_or_download_image(&http, &disk_path, &url).await {
-                Ok(decoded) => tokio::task::spawn_blocking(move || {
-                    compose_widescreen_hero_banner(&decoded)
-                })
-                .await
-                .map_err(|e| format!("Hero banner compose task failed: {e}")),
+                Ok(decoded) => tokio::task::spawn_blocking(move || generate_ambient_blur_image(&decoded))
+                    .await
+                    .map_err(|e| format!("Ambient blur task failed: {e}")),
                 Err(err) => Err(err),
             };
             let _ = tx_clone.send(AppEvent::ImageReady { cache_key, result });
@@ -194,9 +238,9 @@ pub fn is_remote_url(path: &str) -> bool {
     trimmed.starts_with("http://") || trimmed.starts_with("https://")
 }
 
-/// Rewrites IMDb / Amazon image URLs containing a `_V1_` resize token to `_V1_SX1080.jpg`
-/// so widescreen hero banners render crisply.
-pub fn resize_amazon_banner_url(url: &str) -> String {
+/// Rewrites IMDb / Amazon image URLs containing a `_V1_` resize token to the requested target width
+/// (e.g. `_V1_SX1080.jpg` or `_V1_SX1280.jpg`) so hero banners render crisply.
+pub fn resize_amazon_url_with_width(url: &str, target_sx: u32) -> String {
     let trimmed = url.trim();
     let lower = trimmed.to_ascii_lowercase();
     if (lower.starts_with("http://") || lower.starts_with("https://"))
@@ -207,9 +251,13 @@ pub fn resize_amazon_banner_url(url: &str) -> String {
             let tail_no_query = tail.split(['?', '#']).next().unwrap_or(tail);
             if !tail_no_query.contains('/') {
                 if let Some(q_idx) = tail.find(['?', '#']) {
-                    return format!("{}_V1_SX1080.jpg{}", &trimmed[..idx], &tail[q_idx..]);
+                    return format!(
+                        "{}_V1_SX{target_sx}.jpg{}",
+                        &trimmed[..idx],
+                        &tail[q_idx..]
+                    );
                 }
-                return format!("{}_V1_SX1080.jpg", &trimmed[..idx]);
+                return format!("{}_V1_SX{target_sx}.jpg", &trimmed[..idx]);
             }
         }
     }
@@ -219,8 +267,11 @@ pub fn resize_amazon_banner_url(url: &str) -> String {
 pub fn resolve_image_url(size: &str, image_path_or_url: &str) -> (String, String) {
     let trimmed = image_path_or_url.trim();
     if is_remote_url(trimmed) {
-        if matches!(size, "banner" | "w780") {
-            let banner_url = resize_amazon_banner_url(trimmed);
+        if matches!(size, "hero" | "w1280") {
+            let hero_url = resize_amazon_url_with_width(trimmed, 1280);
+            (hero_url.clone(), hero_url)
+        } else if matches!(size, "banner" | "w780") {
+            let banner_url = resize_amazon_url_with_width(trimmed, 1080);
             (banner_url.clone(), banner_url)
         } else {
             (trimmed.to_string(), trimmed.to_string())
@@ -231,7 +282,11 @@ pub fn resolve_image_url(size: &str, image_path_or_url: &str) -> (String, String
         } else {
             format!("/{trimmed}")
         };
-        let tmdb_size = if size == "banner" { "w780" } else { size };
+        let tmdb_size = match size {
+            "hero" | "w1280" => "w1280",
+            "banner" => "w780",
+            other => other,
+        };
         let url = format!("{TMDB_IMAGE_BASE}/{tmdb_size}{normalized_path}");
         (normalized_path, url)
     }
@@ -289,6 +344,15 @@ async fn load_or_download_image(
         if !resp.status().is_success() {
             return Err(format!("Image HTTP {}", resp.status().as_u16()));
         }
+        if let Some(ct) = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+        {
+            if !ct.trim().to_ascii_lowercase().starts_with("image/") {
+                return Err(format!("Unexpected non-image Content-Type: {ct}"));
+            }
+        }
         let downloaded = resp
             .bytes()
             .await
@@ -331,9 +395,66 @@ fn decode_rgba(bytes: &[u8]) -> Result<DecodedImage, String> {
     })
 }
 
-fn smoothstep01(t: f32) -> f32 {
-    let x = t.clamp(0.0, 1.0);
-    x * x * (3.0 - 2.0 * x)
+/// Generates a compact, smoothly blurred & darkened ambient backdrop RGBA image off-thread
+/// without baking any sharp foreground poster or text.
+pub fn generate_ambient_blur_image(src: &DecodedImage) -> DecodedImage {
+    if src.width == 0 || src.height == 0 || src.rgba.len() < src.width * src.height * 4 {
+        return DecodedImage {
+            width: 24,
+            height: 24,
+            rgba: [8_u8, 10, 15, 255].repeat(24 * 24),
+        };
+    }
+
+    let max_dim = src.width.max(src.height) as f32;
+    let scale = (96.0 / max_dim).min(1.0);
+    let amb_w = ((src.width as f32 * scale).round() as usize).clamp(24, 96);
+    let amb_h = ((src.height as f32 * scale).round() as usize).clamp(24, 96);
+
+    let mut amb = vec![0.0_f32; amb_w * amb_h * 3];
+    for y in 0..amb_h {
+        let v = (y as f32 + 0.5) / amb_h as f32;
+        let sy = v * (src.height - 1) as f32;
+        for x in 0..amb_w {
+            let u = (x as f32 + 0.5) / amb_w as f32;
+            let sx = u * (src.width - 1) as f32;
+            let px = sample_rgba_bilinear(&src.rgba, src.width, src.height, sx, sy);
+            let idx = (y * amb_w + x) * 3;
+            amb[idx] = px[0];
+            amb[idx + 1] = px[1];
+            amb[idx + 2] = px[2];
+        }
+    }
+
+    let blur_radius = (amb_w.min(amb_h) / 5).clamp(6, 8);
+    separable_box_blur_rgb(&mut amb, amb_w, amb_h, blur_radius, 3);
+
+    const BG_RGB: [f32; 3] = [8.0, 10.0, 15.0];
+    let mut out_rgba = vec![0_u8; amb_w * amb_h * 4];
+    for i in 0..(amb_w * amb_h) {
+        let r = amb[i * 3];
+        let g = amb[i * 3 + 1];
+        let b = amb[i * 3 + 2];
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let sat = [
+            r * 0.85 + luma * 0.15,
+            g * 0.85 + luma * 0.15,
+            b * 0.85 + luma * 0.15,
+        ];
+        let dst_idx = i * 4;
+        for c in 0..3 {
+            let darkened = sat[c] * 0.60;
+            let tinted = darkened * 0.85 + BG_RGB[c] * 0.15;
+            out_rgba[dst_idx + c] = tinted.clamp(0.0, 255.0).round() as u8;
+        }
+        out_rgba[dst_idx + 3] = 255;
+    }
+
+    DecodedImage {
+        width: amb_w,
+        height: amb_h,
+        rgba: out_rgba,
+    }
 }
 
 fn sample_rgba_bilinear(rgba: &[u8], w: usize, h: usize, sx: f32, sy: f32) -> [f32; 4] {
@@ -412,116 +533,6 @@ fn separable_box_blur_rgb(buf: &mut [f32], w: usize, h: usize, radius: usize, pa
                 buf[out_idx + 2] = sum[2] / diam;
             }
         }
-    }
-}
-
-/// Composes vertical/square posters into a seamless `1280 x 520` widescreen hero banner without
-/// cropping the poster, while passing through genuine widescreen (`aspect >= 1.35`) artwork intact.
-pub fn compose_widescreen_hero_banner(src: &DecodedImage) -> DecodedImage {
-    if src.width == 0 || src.height == 0 || src.rgba.len() < src.width * src.height * 4 {
-        return src.clone();
-    }
-    let src_aspect = src.width as f32 / (src.height.max(1) as f32);
-    if src_aspect >= 1.35 {
-        return src.clone();
-    }
-
-    const OUT_W: usize = 1280;
-    const OUT_H: usize = 520;
-    const AMB_W: usize = 96;
-    const AMB_H: usize = 144;
-    const BG_RGB: [f32; 3] = [8.0, 10.0, 15.0];
-
-    // 1. Downsample source to 96 x 144 and apply 3-pass separable box blur (radius = 12)
-    let mut amb = vec![0.0_f32; AMB_W * AMB_H * 3];
-    for y in 0..AMB_H {
-        let v = (y as f32 + 0.5) / AMB_H as f32;
-        let sy = v * (src.height - 1) as f32;
-        for x in 0..AMB_W {
-            let u = (x as f32 + 0.5) / AMB_W as f32;
-            let sx = u * (src.width - 1) as f32;
-            let px = sample_rgba_bilinear(&src.rgba, src.width, src.height, sx, sy);
-            let idx = (y * AMB_W + x) * 3;
-            amb[idx] = px[0];
-            amb[idx + 1] = px[1];
-            amb[idx + 2] = px[2];
-        }
-    }
-    separable_box_blur_rgb(&mut amb, AMB_W, AMB_H, 12, 3);
-
-    // 2. Upscale ambient canvas to 1280 x 520 at 48% brightness over #080A0F + left obsidian vignette (x = 0..580)
-    let mut out_rgba = vec![0_u8; OUT_W * OUT_H * 4];
-    for y in 0..OUT_H {
-        let fy = ((y as f32 + 0.5) / OUT_H as f32) * (AMB_H - 1) as f32;
-        let y0 = fy.floor() as usize;
-        let y1 = (y0 + 1).min(AMB_H - 1);
-        let ty = fy - y0 as f32;
-
-        for x in 0..OUT_W {
-            let fx = ((x as f32 + 0.5) / OUT_W as f32) * (AMB_W - 1) as f32;
-            let x0 = fx.floor() as usize;
-            let x1 = (x0 + 1).min(AMB_W - 1);
-            let tx = fx - x0 as f32;
-
-            let i00 = (y0 * AMB_W + x0) * 3;
-            let i10 = (y0 * AMB_W + x1) * 3;
-            let i01 = (y1 * AMB_W + x0) * 3;
-            let i11 = (y1 * AMB_W + x1) * 3;
-
-            let left_blend = smoothstep01(x as f32 / 580.0);
-            let dst_idx = (y * OUT_W + x) * 4;
-            for c in 0..3 {
-                let top = amb[i00 + c] + (amb[i10 + c] - amb[i00 + c]) * tx;
-                let bot = amb[i01 + c] + (amb[i11 + c] - amb[i01 + c]) * tx;
-                let blurred = top + (bot - top) * ty;
-                let ambient = BG_RGB[c] * 0.52 + blurred * 0.48;
-                let col = BG_RGB[c] + (ambient - BG_RGB[c]) * left_blend;
-                out_rgba[dst_idx + c] = col.clamp(0.0, 255.0).round() as u8;
-            }
-            out_rgba[dst_idx + 3] = 255;
-        }
-    }
-
-    // 3. Composite the complete, uncropped poster on the right (center_x = 920, fit_h = 448, top = 34)
-    let fit_h: usize = 448;
-    let fit_w = ((fit_h as f32 * src_aspect).round() as usize).clamp(1, OUT_W);
-    let poster_left = (920_isize - (fit_w as isize / 2)).clamp(0, (OUT_W - fit_w) as isize) as usize;
-    let poster_top: usize = 34;
-
-    for py in 0..fit_h {
-        let dst_y = poster_top + py;
-        if dst_y >= OUT_H {
-            break;
-        }
-        let ny = (py as f32 + 0.5) / fit_h as f32;
-        let edge_y = smoothstep01((ny.min(1.0 - ny)) / 0.10);
-        let sy = ny * (src.height - 1) as f32;
-
-        for px in 0..fit_w {
-            let dst_x = poster_left + px;
-            if dst_x >= OUT_W {
-                break;
-            }
-            let nx = (px as f32 + 0.5) / fit_w as f32;
-            let edge_x = smoothstep01((nx.min(1.0 - nx)) / 0.16);
-            let sx = nx * (src.width - 1) as f32;
-
-            let src_px = sample_rgba_bilinear(&src.rgba, src.width, src.height, sx, sy);
-            let alpha = edge_x * edge_y * (src_px[3] / 255.0);
-            let dst_idx = (dst_y * OUT_W + dst_x) * 4;
-            for c in 0..3 {
-                let bg = out_rgba[dst_idx + c] as f32;
-                let blended = bg * (1.0 - alpha) + src_px[c] * alpha;
-                out_rgba[dst_idx + c] = blended.clamp(0.0, 255.0).round() as u8;
-            }
-            out_rgba[dst_idx + 3] = 255;
-        }
-    }
-
-    DecodedImage {
-        width: OUT_W,
-        height: OUT_H,
-        rgba: out_rgba,
     }
 }
 
@@ -611,15 +622,38 @@ mod tests {
     }
 
     #[test]
-    fn compose_widescreen_hero_banner_synthesizes_vertical_poster_and_passes_landscape_through() {
-        // 500 x 750 vertical poster -> 1280 x 520 widescreen RGBA image
+    fn w1280_and_hero_resolve_1280px_amazon_and_tmdb_urls() {
+        let imdb_sx342 = "https://m.media-amazon.com/images/M/MV5BTEST._V1_SX342.jpg";
+        let (norm, url) = resolve_image_url("w1280", imdb_sx342);
+        assert_eq!(
+            url,
+            "https://m.media-amazon.com/images/M/MV5BTEST._V1_SX1280.jpg"
+        );
+        assert_eq!(norm, url);
+
+        let (_, tmdb_hero) = resolve_image_url("w1280", "/xyz.jpg");
+        assert_eq!(tmdb_hero, "https://image.tmdb.org/t/p/w1280/xyz.jpg");
+
+        let metahub = "https://images.metahub.space/background/medium/tt0903747/img";
+        assert_eq!(resolve_image_url("w1280", metahub).1, metahub);
+    }
+
+    #[test]
+    fn generate_ambient_blur_image_produces_compact_darkened_blurred_rgba_without_baked_poster() {
+        // Vertical 500x750 poster with sharp white stripe at center -> should blur smoothly and darken
         let mut poster_rgba = vec![0_u8; 500 * 750 * 4];
         for y in 0..750 {
             for x in 0..500 {
                 let idx = (y * 500 + x) * 4;
-                poster_rgba[idx] = 220;
-                poster_rgba[idx + 1] = 140;
-                poster_rgba[idx + 2] = 60;
+                if (200..300).contains(&x) && (300..450).contains(&y) {
+                    poster_rgba[idx] = 250;
+                    poster_rgba[idx + 1] = 250;
+                    poster_rgba[idx + 2] = 250;
+                } else {
+                    poster_rgba[idx] = 180;
+                    poster_rgba[idx + 1] = 110;
+                    poster_rgba[idx + 2] = 60;
+                }
                 poster_rgba[idx + 3] = 255;
             }
         }
@@ -628,35 +662,25 @@ mod tests {
             height: 750,
             rgba: poster_rgba,
         };
-        let composed = compose_widescreen_hero_banner(&vertical);
-        assert_eq!(composed.width, 1280);
-        assert_eq!(composed.height, 520);
-        assert_eq!(composed.rgba.len(), 1280 * 520 * 4);
+        let blurred = generate_ambient_blur_image(&vertical);
+        assert!(blurred.width >= 24 && blurred.width <= 96);
+        assert!(blurred.height >= 24 && blurred.height <= 96);
+        assert_eq!(blurred.rgba.len(), blurred.width * blurred.height * 4);
 
-        // Left edge at x=0 is pure Noir Obsidian RGB(8, 10, 15)
-        let left_idx = (260 * 1280) * 4;
-        assert_eq!(
-            &composed.rgba[left_idx..left_idx + 4],
-            &[8, 10, 15, 255]
-        );
+        // Every pixel has full alpha=255 and is darkened relative to bright white (250)
+        for px in blurred.rgba.chunks_exact(4) {
+            assert_eq!(px[3], 255);
+            assert!(px[0] <= 170 && px[1] <= 170 && px[2] <= 170);
+        }
 
-        // Center of right showcase poster (x=920, y=258) preserves poster color uncropped
-        let center_idx = (258 * 1280 + 920) * 4;
-        assert!(composed.rgba[center_idx] >= 210);
-        assert!(composed.rgba[center_idx + 1] >= 130);
-        assert!(composed.rgba[center_idx + 2] >= 50);
-        assert_eq!(composed.rgba[center_idx + 3], 255);
-
-        // Existing 1280 x 720 landscape backdrop passes through unchanged
-        let landscape = DecodedImage {
-            width: 1280,
-            height: 720,
-            rgba: vec![99_u8; 1280 * 720 * 4],
+        // Panoramic 1920x400 image also generates compact blurred ambient texture
+        let pano = DecodedImage {
+            width: 1920,
+            height: 400,
+            rgba: vec![160_u8; 1920 * 400 * 4],
         };
-        let passthrough = compose_widescreen_hero_banner(&landscape);
-        assert_eq!(passthrough.width, 1280);
-        assert_eq!(passthrough.height, 720);
-        assert_eq!(passthrough.rgba.len(), landscape.rgba.len());
-        assert_eq!(passthrough.rgba[0], 99);
+        let pano_blur = generate_ambient_blur_image(&pano);
+        assert_eq!(pano_blur.width, 96);
+        assert!(pano_blur.height >= 24 && pano_blur.height <= 96);
     }
 }
